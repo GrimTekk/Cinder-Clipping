@@ -32,6 +32,15 @@ impl Packet {
     }
 }
 
+/// Memory a packet costs besides its data: the `Packet` itself in the deque
+/// plus the allocator's header for its data. Counted so the RAM figure and
+/// the RAM limit reflect what the buffer really uses.
+pub const PACKET_OVERHEAD: u64 = std::mem::size_of::<Packet>() as u64 + 16;
+
+fn cost(p: &Packet) -> u64 {
+    p.data.len() as u64 + PACKET_OVERHEAD
+}
+
 /// A new segment file starts once the current one passes this size.
 const SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
 /// Per-packet header on disk: stream, keyframe, pts, dts, length.
@@ -167,6 +176,9 @@ pub struct PacketRing {
     max_bytes: u64,
     spill: Option<Spill>,
     max_disk_bytes: u64,
+    /// The time limit has been reached: from now on the buffer slides
+    /// (old footage leaves as new arrives) instead of growing.
+    full: bool,
 }
 
 impl PacketRing {
@@ -182,6 +194,7 @@ impl PacketRing {
             max_bytes,
             spill: None,
             max_disk_bytes: u64::MAX,
+            full: false,
         }
     }
 
@@ -215,12 +228,18 @@ impl PacketRing {
         self.packets.clear();
         self.keyframes.clear();
         self.bytes = 0;
+        self.full = false;
         if let Some(s) = &mut self.spill {
             s.clear();
         }
     }
 
-    /// Bytes held in RAM.
+    /// True once the buffer holds its full length and is sliding.
+    pub fn is_full(&self) -> bool {
+        self.full
+    }
+
+    /// Bytes held in RAM, packet bookkeeping included.
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -265,7 +284,7 @@ impl PacketRing {
         if packet.is_video_keyframe() {
             self.keyframes.push_back(self.popped + self.packets.len());
         }
-        self.bytes += packet.data.len() as u64;
+        self.bytes += cost(&packet);
         self.packets.push_back(packet);
         self.trim();
     }
@@ -275,7 +294,7 @@ impl PacketRing {
         let second = self.keyframes[1] - self.popped;
         let gop: Vec<Packet> = self.packets.drain(..second).collect();
         self.popped += second;
-        self.bytes -= gop.iter().map(|p| p.data.len() as u64).sum::<u64>();
+        self.bytes -= gop.iter().map(cost).sum::<u64>();
         self.keyframes.pop_front();
         gop
     }
@@ -301,10 +320,12 @@ impl PacketRing {
                 let sp = self.spill.as_mut().expect("checked above");
                 if over_time || sp.bytes > self.max_disk_bytes {
                     sp.pop_front();
+                    self.full |= over_time;
                     continue;
                 }
             } else if over_time && self.keyframes.len() > 1 {
                 self.take_front_gop();
+                self.full = true;
                 continue;
             }
 
@@ -384,7 +405,10 @@ mod tests {
         // Never over the limit, and at most one keyframe interval under it.
         assert!((4 * SEC..=5 * SEC).contains(&d), "duration {d}");
         assert!(ring.packets.front().unwrap().is_video_keyframe());
-        assert_eq!(ring.bytes(), ring.packets.iter().map(|p| p.data.len() as u64).sum::<u64>());
+        assert_eq!(ring.bytes(), ring.packets.iter().map(|p| p.data.len() as u64 + PACKET_OVERHEAD).sum::<u64>());
+        assert!(ring.is_full(), "sliding once the limit is reached");
+        ring.clear();
+        assert!(!ring.is_full());
     }
 
     #[test]

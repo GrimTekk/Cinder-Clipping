@@ -8,6 +8,7 @@ pub mod audio_enc;
 pub mod frame;
 pub mod mux;
 pub mod player;
+pub mod preview_audio;
 pub mod probe;
 pub mod render;
 pub mod thumbs;

@@ -18,6 +18,22 @@ pub struct Config {
     pub storage: Storage,
     pub appearance: Appearance,
     pub games: Games,
+    pub editor: EditorPrefs,
+}
+
+/// The Editor's own preferences.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorPrefs {
+    /// How loud the preview plays, 0 to 1. Exports are not affected.
+    pub preview_volume: f32,
+    pub preview_muted: bool,
+}
+
+impl Default for EditorPrefs {
+    fn default() -> Self {
+        Self { preview_volume: 0.8, preview_muted: false }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

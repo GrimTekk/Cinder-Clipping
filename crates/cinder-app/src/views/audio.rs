@@ -56,7 +56,9 @@ pub fn view(app: &Cinder) -> El<'_> {
     // The live input with the gate threshold on it: anything in the shaded
     // part is silenced, so the slider can be set by eye while talking.
     let sensitivity = column![
-        super::meter::meter(skin, "Input", m[2].level, m[2].peak, mic_live, a.mic_noise_gate_db),
+        // The raw input (after gain), so the threshold can be set while
+        // talking, even when muted or below the gate.
+        super::meter::meter(skin, "Mic input", &m[4], a.mic_enabled, a.mic_noise_gate_db),
         row![
             text("Noise gate").size(skin.type_size(Type::Label)).font(skin.weight(iced::font::Weight::Medium)).width(96),
             slider(-70.0..=-10.0, gate_db, |v| edit(move |c| c.audio.mic_noise_gate_db = Some(v.round())))
@@ -71,7 +73,7 @@ pub fn view(app: &Cinder) -> El<'_> {
         text(if !a.mic_enabled {
             "Turn the microphone on to see its level."
         } else if gate_on {
-            "Sound in the shaded part of the bar is silenced. Raise the gate until keyboard and fan noise stay inside it."
+            "This bar is your microphone as it comes in. Sound in the shaded part is silenced; raise the gate until keyboard and fan noise stay inside it while your voice goes past it."
         } else {
             "Turn the gate on to silence the mic between words."
         })
@@ -112,10 +114,10 @@ pub fn view(app: &Cinder) -> El<'_> {
     .spacing(skin.sp(1.5));
 
     let meters = column![
-        meter(skin, "1  Master", m[0].level, m[0].peak, a.master_enabled),
-        meter(skin, "2  Game", m[1].level, m[1].peak, true),
-        super::meter::meter(skin, "3  Mic", m[2].level, m[2].peak, mic_live, a.mic_noise_gate_db),
-        meter(skin, "4  Comms", m[3].level, m[3].peak, a.comms_enabled),
+        meter(skin, "1  Master", &m[0], a.master_enabled),
+        meter(skin, "2  Game", &m[1], true),
+        meter(skin, "3  Mic", &m[2], mic_live),
+        meter(skin, "4  Comms", &m[3], a.comms_enabled),
     ]
     .spacing(skin.sp(1.25));
 

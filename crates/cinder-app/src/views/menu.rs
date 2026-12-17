@@ -57,6 +57,27 @@ fn ed(m: EdMsg) -> Message {
 
 fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
     match target {
+        MenuTarget::LibraryItem(path) if app.marked.len() > 1 && app.marked.contains(path) => {
+            let n = app.marked.len();
+            let marked: Vec<_> = app.library.iter().filter(|i| app.marked.contains(&i.path)).collect();
+            let all_starred = marked.iter().all(|i| i.starred);
+            let mut v = vec![
+                Entry::Header(format!("{n} selected")),
+                item(Icon::Star, if all_starred { "Remove stars" } else { "Star all" }, Message::BulkStar(!all_starred)),
+                item(Icon::Folder, "Take out of folders", Message::BulkFolder(None)),
+            ];
+            for f in app.folders.iter().take(6) {
+                v.push(item(Icon::Folder, format!("Move to {f}"), Message::BulkFolder(Some(f.clone()))));
+            }
+            if marked.iter().any(|i| i.is_video()) {
+                v.push(item(Icon::Film, "Add to Editor", Message::BulkToEditor));
+            }
+            v.push(Entry::Separator);
+            v.push(keyed(Icon::X, "Clear selection", "Esc", Some(Message::ClearMarks)));
+            v.push(Entry::Separator);
+            v.push(danger(Icon::Trash2, format!("Move {n} to trash"), "Del", Message::BulkTrash));
+            v
+        }
         MenuTarget::LibraryItem(path) => {
             let Some(it) = app.library.iter().find(|i| &i.path == path) else { return vec![Entry::Header("That file is gone".into())] };
             let mut v = vec![Entry::Header(it.display_title().to_string()), item(Icon::Play, "Open", Message::OpenPath(path.clone()))];
@@ -87,7 +108,25 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
             let c = &tl.clips[i];
             let (a, b) = tl.clip_span(*id).unwrap_or_default();
             let under = app.editor.playhead > a + 0.05 && app.editor.playhead < b - 0.05;
-            let sel = |m: EdMsg| ed(EdMsg::Batch(vec![EdMsg::Select(Some(*id)), m]));
+            let sel = |m: EdMsg| ed(EdMsg::Batch(vec![EdMsg::Focus(*id), m]));
+            let many = app.editor.selected_count() > 1 && app.editor.is_selected(*id);
+            if many {
+                let n = app.editor.selected_count();
+                let speed = |s: f64| item(Icon::FastForward, format!("Speed {} for all", if (s - 0.5).abs() < 1e-9 { "½×".to_string() } else { format!("{s}×") }), ed(EdMsg::Speed(s)));
+                return vec![
+                    Entry::Header(format!("{n} selected")),
+                    keyed(Icon::CopyPlus, format!("Duplicate {n}"), "Ctrl D", Some(ed(EdMsg::Duplicate))),
+                    Entry::Separator,
+                    speed(0.5),
+                    speed(1.0),
+                    speed(2.0),
+                    Entry::Separator,
+                    item(Icon::Film, "Select only this one", ed(EdMsg::Select(Some(*id)))),
+                    item(Icon::Film, "Select none", ed(EdMsg::Select(None))),
+                    Entry::Separator,
+                    danger(Icon::Trash2, format!("Delete {n}"), "Del", ed(EdMsg::Delete)),
+                ];
+            }
             let speed = |s: f64| keyed(Icon::FastForward, format!("Speed {}", if (s - 0.5).abs() < 1e-9 { "½×".to_string() } else { format!("{s}×") }), "", ((c.speed - s).abs() > 1e-9).then(|| sel(EdMsg::Speed(s))));
             vec![
                 Entry::Header(c.name()),
@@ -109,13 +148,15 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
         MenuTarget::EditorMusic(id) => {
             let tl = &app.editor.timeline;
             let Some(m) = tl.music.iter().find(|m| m.id == *id) else { return vec![Entry::Header("That clip is gone".into())] };
-            let sel = |msg: EdMsg| ed(EdMsg::Batch(vec![EdMsg::Select(Some(*id)), msg]));
+            let sel = |msg: EdMsg| ed(EdMsg::Batch(vec![EdMsg::Focus(*id), msg]));
+            let n = app.editor.selected_count();
+            let many = n > 1 && app.editor.is_selected(*id);
             vec![
-                Entry::Header(m.name()),
+                Entry::Header(if many { format!("{n} selected") } else { m.name() }),
                 item(Icon::Music, "Select", ed(EdMsg::Select(Some(*id)))),
                 item(if tl.music_lane.muted { Icon::Volume2 } else { Icon::VolumeX }, if tl.music_lane.muted { "Unmute music" } else { "Mute music" }, ed(EdMsg::MusicMute)),
                 Entry::Separator,
-                danger(Icon::Trash2, "Delete", "Del", sel(EdMsg::Delete)),
+                danger(Icon::Trash2, if many { format!("Delete {n}") } else { "Delete".to_string() }, "Del", sel(EdMsg::Delete)),
             ]
         }
     }

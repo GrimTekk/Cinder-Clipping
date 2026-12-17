@@ -134,15 +134,36 @@ fn finish(rgb: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(c, 1.0);
 }
 
+// Shown smaller than its size (a 4K frame in a small viewer), one bilinear
+// tap per pixel skips texels and shimmers. Average four taps spread over
+// the pixel's footprint instead; when shown at size or larger the spread is
+// zero and this is plain bilinear.
+fn spread(uv: vec2<f32>, size: vec2<f32>) -> mat2x2<f32> {
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    let texels = max(length(dx * size), length(dy * size));
+    let k = clamp(texels - 1.0, 0.0, 1.0);
+    return mat2x2<f32>(dx * k, dy * k);
+}
+
+fn sample4(t: texture_2d<f32>, uv: vec2<f32>, m: mat2x2<f32>) -> vec4<f32> {
+    // A rotated grid: four taps, no two on a row or column.
+    let a = m * vec2<f32>(0.125, 0.375);
+    let b = m * vec2<f32>(-0.375, 0.125);
+    return 0.25 * (textureSample(t, smp, uv + a) + textureSample(t, smp, uv - a) + textureSample(t, smp, uv + b) + textureSample(t, smp, uv - b));
+}
+
 @fragment
 fn fs_bgrx(in: VsOut) -> @location(0) vec4<f32> {
-    return finish(textureSample(plane0, smp, in.uv).rgb);
+    let m = spread(in.uv, vec2<f32>(textureDimensions(plane0)));
+    return finish(sample4(plane0, in.uv, m).rgb);
 }
 
 @fragment
 fn fs_nv12(in: VsOut) -> @location(0) vec4<f32> {
-    var y = textureSample(plane0, smp, in.uv).r;
-    var uv = textureSample(plane1, smp, in.uv).rg - vec2<f32>(0.5);
+    let m = spread(in.uv, vec2<f32>(textureDimensions(plane0)));
+    var y = sample4(plane0, in.uv, m).r;
+    var uv = sample4(plane1, in.uv, m).rg - vec2<f32>(0.5);
     if ((params.flags & FULL_RANGE) == 0u) {
         y = (y - 16.0 / 255.0) * (255.0 / 219.0);
         uv = uv * (255.0 / 224.0);
@@ -463,6 +484,76 @@ mod tests {
                 assert!(pipeline.slots.is_empty(), "textures of a hidden surface are freed");
             }
         }
+    }
+
+    /// A frame shown five times smaller than its size: fine detail is
+    /// averaged, not picked one texel at a time (which shimmers).
+    #[test]
+    fn shrunk_frames_are_averaged_not_aliased() {
+        use cinder_engine::media::frame::FrameBuf;
+        use iced::widget::shader::{Pipeline as _, Primitive as _};
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Ok(adapter) = rt.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let (device, queue) = rt.block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        // One-texel black and white stripes, 80 wide, drawn 16 wide: a single
+        // bilinear tap per pixel lands on one stripe and reads 0 or 255.
+        let (sw, sh, w, h) = (80u32, 16u32, 16u32, 16u32);
+        let mut px = Vec::with_capacity((sw * sh * 4) as usize);
+        for _ in 0..sh {
+            for x in 0..sw {
+                let v = if x % 2 == 0 { 255 } else { 0 };
+                px.extend_from_slice(&[v, v, v, 0]);
+            }
+        }
+        let frame = VideoFrame { id: 9, width: sw, height: sh, layout: Layout::Bgrx, planes: vec![FrameBuf::owned(px)], strides: vec![(sw * 4) as usize], at: 0.0 };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut pipeline = Pipeline::new(&device, &queue, format);
+        let prim = Primitive { which: Surface::EditorViewer, frame: Arc::new(frame) };
+        let bounds = Rectangle { x: 0.0, y: 0.0, width: w as f32, height: h as f32 };
+        prim.prepare(&mut pipeline, &device, &queue, &bounds, &Viewport::with_physical_size(iced::Size::new(w, h), 1.0));
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            assert!(prim.draw(&pipeline, &mut pass));
+        }
+        let row = 256u32;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = buf.slice(..).get_mapped_range();
+        let line: Vec<u8> = (0..w).map(|x| data[(8 * row + x * 4) as usize]).collect();
+        // The ends touch the frame's edge, where clamping skews the average.
+        assert!(line[1..w as usize - 1].iter().all(|v| (64..=192).contains(v)), "stripes alias: {line:?}");
     }
 
     #[test]

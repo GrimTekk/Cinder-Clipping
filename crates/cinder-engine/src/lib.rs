@@ -23,7 +23,7 @@ pub mod source;
 pub mod windows;
 
 pub use engine::Backend;
-pub use protocol::{CaptureState, Command, EngineStatus, Event, PreviewSize, RecordingState, ScreenshotKind, TrackLevels};
+pub use protocol::{CaptureState, Command, EngineStatus, Event, Level, PreviewSize, RecordingState, ScreenshotKind, TrackLevels};
 
 use tokio::sync::mpsc;
 

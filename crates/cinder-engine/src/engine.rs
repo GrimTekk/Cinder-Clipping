@@ -69,7 +69,7 @@ pub enum Producer {
 pub enum EngineMsg {
     Cmd(Command),
     Packets(Producer, Vec<Packet>),
-    Levels([f32; 4]),
+    Levels(crate::protocol::TrackLevels),
     VideoReady { generation: u64, info: StreamInfo, encoder: String, size: (u32, u32), notes: Vec<String> },
     VideoFailed(u64, String),
     Preview(Arc<crate::media::frame::VideoFrame>),
@@ -180,6 +180,8 @@ pub struct Engine {
     picking_area: bool,
     counter: u32,
     last_status: Instant,
+    /// Refreshed with each periodic status.
+    app_memory: u64,
     error: Option<String>,
     detector_stop: Option<Arc<AtomicBool>>,
 }
@@ -235,6 +237,7 @@ impl Engine {
             picking_area: false,
             counter: 0,
             last_status: Instant::now(),
+            app_memory: 0,
             error: None,
             detector_stop: None,
         };
@@ -563,6 +566,7 @@ impl Engine {
         }
         if self.last_status.elapsed() >= Duration::from_millis(250) {
             self.last_status = Instant::now();
+            self.app_memory = crate::protocol::process_memory();
             self.emit(Event::Status(self.status()));
         }
     }
@@ -782,6 +786,7 @@ impl Engine {
             replay_enabled: self.replay_enabled,
             buffered: Duration::from_micros(self.ring.duration_us().max(0) as u64),
             buffer_target: Duration::from_secs(self.config.capture.replay_seconds as u64),
+            buffer_full: self.ring.is_full(),
             buffer_bytes: self.ring.bytes(),
             buffer_disk_bytes: self.ring.disk_bytes(),
             recording: match rec {
@@ -802,6 +807,7 @@ impl Engine {
             },
             resolution: (profile.width, profile.height),
             fps: profile.fps,
+            app_memory: self.app_memory,
         }
     }
 

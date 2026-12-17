@@ -62,8 +62,9 @@ pub fn segments(tl: &Timeline) -> Vec<Segment> {
 pub enum Request {
     /// Show the exact frame at timeline time `at`.
     Show { segments: Arc<Vec<Segment>>, at: f64, token: u64 },
-    /// Play from `from` in real time until the end or the next request.
-    Play { segments: Arc<Vec<Segment>>, from: f64, token: u64 },
+    /// Play from `from` in real time until the end or the next request,
+    /// with sound when `audio` is given.
+    Play { segments: Arc<Vec<Segment>>, from: f64, token: u64, audio: Option<Arc<super::preview_audio::AudioPlan>> },
     /// Stop playing; keep the decoders.
     Stop,
     /// Close the decoders and free their memory (the previewer stays).
@@ -318,7 +319,8 @@ fn is_hw_format(p: Pixel) -> bool {
 
 impl Converter {
     fn new(max_height: u32) -> Self {
-        Self { pool: BufPool::new(4), max_height, scaler: None, sw: ffmpeg::frame::Video::empty(), nv12: ffmpeg::frame::Video::empty() }
+        // Lookahead + two in flight to the UI + one on screen + one being made.
+        Self { pool: BufPool::new(LOOKAHEAD + 4), max_height, scaler: None, sw: ffmpeg::frame::Video::empty(), nv12: ffmpeg::frame::Video::empty() }
     }
 
     fn convert(&mut self, frame: &ffmpeg::frame::Video, at: f64) -> Result<VideoFrame, EncodeError> {
@@ -421,6 +423,27 @@ struct Worker<E: FnMut(Output) -> bool> {
     sources: HashMap<PathBuf, Source>,
     order: Vec<PathBuf>,
     conv: Converter,
+    /// The PipeWire output for preview sound, opened on first use.
+    audio_out: Option<Arc<super::preview_audio::AudioOut>>,
+    audio_tried: bool,
+}
+
+/// Frames decoded ahead of the one on screen, to ride out slow frames.
+const LOOKAHEAD: usize = 3;
+
+/// Stops the sound when playback ends, however it ends.
+struct SoundGuard {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    out: Option<Arc<super::preview_audio::AudioOut>>,
+}
+
+impl Drop for SoundGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(o) = &self.out {
+            o.clear();
+        }
+    }
 }
 
 /// At most this many files stay open.
@@ -429,7 +452,18 @@ const OPEN_FILES: usize = 2;
 impl<E: FnMut(Output) -> bool> Worker<E> {
     fn new(max_height: u32, max_fps: f64, emit: E) -> Self {
         super::init();
-        Self { emit, max_fps, hw: None, hw_tried: false, sw_only: Default::default(), sources: HashMap::new(), order: Vec::new(), conv: Converter::new(max_height.max(240)) }
+        Self {
+            emit,
+            max_fps,
+            hw: None,
+            hw_tried: false,
+            sw_only: Default::default(),
+            sources: HashMap::new(),
+            order: Vec::new(),
+            conv: Converter::new(max_height.max(240)),
+            audio_out: None,
+            audio_tried: false,
+        }
     }
 
     fn run(mut self, rx: Receiver<Request>) {
@@ -446,11 +480,13 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
             let req = latest(&rx, req);
             let res = match req {
                 Request::Show { segments, at, token } => self.show(&segments, at, token, &rx, &mut next),
-                Request::Play { segments, from, token } => self.play(&segments, from, token, &rx, &mut next),
+                Request::Play { segments, from, token, audio } => self.play(segments, from, token, audio, &rx, &mut next),
                 Request::Stop => true,
                 Request::Release => {
                     self.sources.clear();
                     self.order.clear();
+                    self.audio_out = None;
+                    self.audio_tried = false;
                     self.conv = Converter::new(self.conv.max_height);
                     true
                 }
@@ -533,86 +569,148 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
         }
     }
 
-    fn play(&mut self, segments: &[Segment], from: f64, token: u64, rx: &Receiver<Request>, next: &mut Option<Request>) -> bool {
-        self.forget_unused(segments);
-        let clock = Instant::now();
+    /// Real-time playback. A small queue of frames is decoded ahead while
+    /// waiting for each one's due time, so a frame that is slow to decode
+    /// (a keyframe in 4K footage, say) doesn't stall the picture; frames
+    /// that would show late are dropped before conversion. Sound, when
+    /// asked for, is mixed on its own thread against the same clock.
+    fn play(
+        &mut self,
+        segments: Arc<Vec<Segment>>,
+        from: f64,
+        token: u64,
+        audio: Option<Arc<super::preview_audio::AudioPlan>>,
+        rx: &Receiver<Request>,
+        next: &mut Option<Request>,
+    ) -> bool {
+        self.forget_unused(&segments);
+        // The clock starts once the first frame is ready (opening and seeking
+        // a file can take a while), plus a short pre-roll so the first sound
+        // is out on time too.
+        let clock = std::cell::Cell::new(Instant::now() + Duration::from_secs(3600));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut _sound = SoundGuard { cancel: cancel.clone(), out: None };
+        let mut audio = audio;
+        let due = |at: f64| clock.get() + Duration::from_secs_f64((at - from).max(0.0));
         let min_gap = 1.0 / self.max_fps.max(1.0);
-        let mut last_shown = f64::NEG_INFINITY;
-        let mut last_wall = clock;
-        for seg in segments {
-            if seg.start + seg.len() <= from {
+        let mut seg_i = segments.iter().position(|s| s.start + s.len() > from);
+        let mut positioned = false;
+        let mut last_queued = f64::NEG_INFINITY;
+        let mut last_wall = Instant::now();
+        let mut ahead: std::collections::VecDeque<VideoFrame> = std::collections::VecDeque::with_capacity(LOOKAHEAD);
+        let mut finished = seg_i.is_none();
+
+        loop {
+            if next.is_none()
+                && let Ok(r) = rx.try_recv() {
+                    *next = Some(r);
+                }
+            if next.is_some() {
+                return true;
+            }
+            // Decode ahead while the head frame isn't due yet.
+            while !finished && ahead.len() < LOOKAHEAD {
+                if let Some(h) = ahead.front()
+                    && Instant::now() + Duration::from_millis(3) >= due(h.at) {
+                        break;
+                    }
+                let Some(i) = seg_i else {
+                    finished = true;
+                    break;
+                };
+                let seg = segments[i].clone();
+                if !positioned {
+                    positioned = true;
+                    let src_from = seg.in_s + (from - seg.start).max(0.0) * seg.speed;
+                    let first = ahead.is_empty() && last_queued == f64::NEG_INFINITY;
+                    match self.decode_at(&seg.path, src_from, from.max(seg.start), rx, next) {
+                        Ok(Some(f)) => {
+                            last_queued = f.at;
+                            ahead.push_back(f);
+                            if first {
+                                clock.set(Instant::now() + Duration::from_millis(60));
+                                self.start_sound(audio.take(), &segments, from, clock.get(), &cancel, &mut _sound);
+                            }
+                        }
+                        Ok(None) if next.is_some() => return true,
+                        Ok(None) => {}
+                        Err(e) => return (self.emit)(Output::Error { token, message: e.to_string() }),
+                    }
+                    continue;
+                }
+                let decoded = match self.sources.get_mut(&seg.path).map(|s| s.next()) {
+                    Some(Ok(Some(v))) => Some(v),
+                    Some(Ok(None)) | None => None,
+                    Some(Err(e)) => return (self.emit)(Output::Error { token, message: e.to_string() }),
+                };
+                let Some((raw, src_t)) = decoded.filter(|(_, t)| *t < seg.out_s) else {
+                    // This clip is done; the next starts at its in point.
+                    seg_i = (i + 1 < segments.len()).then_some(i + 1);
+                    positioned = false;
+                    finished = seg_i.is_none();
+                    continue;
+                };
+                let at = seg.start + (src_t - seg.in_s) / seg.speed;
+                if at - last_queued < min_gap - 1e-4 {
+                    continue; // faster than the display can show
+                }
+                let now = Instant::now();
+                if now > due(at) + Duration::from_millis(40) && now.duration_since(last_wall) < Duration::from_millis(200) {
+                    continue; // would be late: skip it without converting
+                }
+                match self.conv.convert(&raw, at) {
+                    Ok(f) => {
+                        last_queued = at;
+                        ahead.push_back(f);
+                    }
+                    Err(e) => return (self.emit)(Output::Error { token, message: e.to_string() }),
+                }
+            }
+            let Some(frame) = ahead.pop_front() else {
+                if finished {
+                    break;
+                }
+                continue;
+            };
+            // Late and something newer is ready: drop this one.
+            if Instant::now() > due(frame.at) + Duration::from_millis(40) && !ahead.is_empty() && last_wall.elapsed() < Duration::from_millis(200) {
                 continue;
             }
-            let src_from = seg.in_s + (from - seg.start).max(0.0) * seg.speed;
-            let path = seg.path.clone();
-            // Position the decoder on the first frame to play.
-            let first = match self.decode_at(&path, src_from, from.max(seg.start), rx, next) {
-                Ok(Some(f)) => Some(f),
-                Ok(None) if next.is_some() => return true,
-                Ok(None) => None,
-                Err(e) => return (self.emit)(Output::Error { token, message: e.to_string() }),
-            };
-            let mut queued = first;
-            loop {
-                // Anything new from the UI ends this playback.
-                if next.is_none()
-                    && let Ok(r) = rx.try_recv() {
-                        *next = Some(r);
+            // Wait for its time in short steps, so a new request is noticed.
+            let when = due(frame.at);
+            while Instant::now() < when {
+                if next.is_none() {
+                    match rx.recv_timeout((when - Instant::now()).min(Duration::from_millis(8))) {
+                        Ok(r) => *next = Some(r),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
                     }
+                }
                 if next.is_some() {
                     return true;
                 }
-                let frame = match queued.take() {
-                    Some(f) => f,
-                    None => {
-                        let decoded = match self.sources.get_mut(&path).map(|s| s.next()) {
-                            Some(Ok(Some(v))) => v,
-                            Some(Ok(None)) | None => break,
-                            Some(Err(e)) => return (self.emit)(Output::Error { token, message: e.to_string() }),
-                        };
-                        let (raw, src_t) = decoded;
-                        if src_t >= seg.out_s {
-                            break;
-                        }
-                        let at = seg.start + (src_t - seg.in_s) / seg.speed;
-                        if at - last_shown < min_gap - 1e-4 {
-                            continue; // faster than the display can show
-                        }
-                        let due = clock + Duration::from_secs_f64((at - from).max(0.0));
-                        let now = Instant::now();
-                        // Late by more than a few frames: skip the conversion,
-                        // unless the picture would freeze for too long.
-                        if now > due + Duration::from_millis(50) && now.duration_since(last_wall) < Duration::from_millis(200) {
-                            continue;
-                        }
-                        match self.conv.convert(&raw, at) {
-                            Ok(f) => f,
-                            Err(e) => return (self.emit)(Output::Error { token, message: e.to_string() }),
-                        }
-                    }
-                };
-                let due = clock + Duration::from_secs_f64((frame.at - from).max(0.0));
-                // Sleep in short steps so a new request is noticed quickly.
-                while Instant::now() < due {
-                    if next.is_none() {
-                        match rx.recv_timeout((due - Instant::now()).min(Duration::from_millis(8))) {
-                            Ok(r) => *next = Some(r),
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
-                        }
-                    }
-                    if next.is_some() {
-                        return true;
-                    }
-                }
-                last_shown = frame.at;
-                last_wall = Instant::now();
-                if !(self.emit)(Output::Frame { token, frame: Arc::new(frame) }) {
-                    return false;
-                }
+            }
+            last_wall = Instant::now();
+            if !(self.emit)(Output::Frame { token, frame: Arc::new(frame) }) {
+                return false;
             }
         }
         (self.emit)(Output::Ended { token })
+    }
+}
+
+impl<E: FnMut(Output) -> bool> Worker<E> {
+    fn start_sound(&mut self, plan: Option<Arc<super::preview_audio::AudioPlan>>, segments: &Arc<Vec<Segment>>, from: f64, start: Instant, cancel: &Arc<std::sync::atomic::AtomicBool>, guard: &mut SoundGuard) {
+        let Some(plan) = plan else { return };
+        if !self.audio_tried {
+            self.audio_tried = true;
+            self.audio_out = super::preview_audio::AudioOut::open().map(Arc::new);
+        }
+        if let Some(out) = self.audio_out.clone() {
+            out.clear();
+            super::preview_audio::run(plan, segments.clone(), from, start, out.clone(), cancel.clone());
+            guard.out = Some(out);
+        }
     }
 }
 

@@ -16,7 +16,8 @@ use cinder_engine::media::{player, render, thumbs};
 use iced::futures::SinkExt;
 use iced::widget::image::Handle;
 use iced::{Subscription, Task};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Instant;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -70,7 +71,10 @@ pub struct EditorState {
     undo: Vec<Timeline>,
     redo: Vec<Timeline>,
     pub playhead: f64,
+    /// The clip the inspector shows: the last one clicked.
     pub selected: Option<u64>,
+    /// Everything selected (Ctrl or Shift click), the inspector's clip included.
+    pub selection: BTreeSet<u64>,
     /// 1 fits the whole timeline in view.
     pub zoom: f32,
     pub snap: bool,
@@ -85,6 +89,17 @@ pub struct EditorState {
     pending_show: Option<f64>,
     /// Token of the running playback.
     playing: Option<u64>,
+    /// While playing: when the first frame was shown and its time. The
+    /// playhead follows this clock every display frame, so it glides
+    /// smoothly whatever rate the footage decodes at.
+    play_clock: Option<(Instant, f64)>,
+    /// Bumped by every change the timeline's lanes draw, so their picture
+    /// is redrawn only when something changed.
+    pub revision: u64,
+    /// The lanes' still picture (stills, waveforms, ruler), drawn once and
+    /// reused until `revision`, the zoom, the size or the theme changes.
+    pub lanes_cache: iced::widget::canvas::Cache,
+    pub lanes_key: std::cell::Cell<(u64, u32, u32, u32)>,
     pub assets: HashMap<PathBuf, SourceAssets>,
     assets_pending: HashSet<PathBuf>,
     pub export: Option<ExportJob>,
@@ -99,6 +114,7 @@ impl Default for EditorState {
             redo: Vec::new(),
             playhead: 0.0,
             selected: None,
+            selection: BTreeSet::new(),
             zoom: 1.0,
             snap: true,
             panel: Panel::Clip,
@@ -107,6 +123,10 @@ impl Default for EditorState {
             token: 0,
             pending_show: None,
             playing: None,
+            play_clock: None,
+            revision: 0,
+            lanes_cache: Default::default(),
+            lanes_key: std::cell::Cell::new((u64::MAX, 0, 0, 0)),
             assets: HashMap::new(),
             assets_pending: HashSet::new(),
             export: None,
@@ -118,6 +138,46 @@ impl Default for EditorState {
 impl EditorState {
     pub fn is_playing(&self) -> bool {
         self.playing.is_some()
+    }
+    pub fn is_selected(&self, id: u64) -> bool {
+        self.selection.contains(&id)
+    }
+    /// How many clips are selected.
+    pub fn selected_count(&self) -> usize {
+        self.selection.len()
+    }
+
+    /// Select one clip (or nothing), dropping any other selection.
+    pub fn select_only(&mut self, id: Option<u64>) {
+        self.selection.clear();
+        self.selected = id;
+        if let Some(id) = id {
+            self.selection.insert(id);
+        }
+    }
+
+    /// Forget selected clips that no longer exist.
+    fn prune_selection(&mut self) {
+        let tl = &self.timeline;
+        self.selection.retain(|id| tl.index_of(*id).is_some() || tl.music.iter().any(|m| m.id == *id));
+        if self.selected.is_some_and(|id| !self.selection.contains(&id)) {
+            self.selected = self.selection.iter().next_back().copied();
+        }
+    }
+
+    /// Selected video clips, in timeline order.
+    fn selected_clips(&self) -> Vec<u64> {
+        self.timeline.clips.iter().filter(|c| self.selection.contains(&c.id)).map(|c| c.id).collect()
+    }
+
+    /// Advance the playhead with the playback clock (called every display
+    /// frame while playing).
+    pub fn tick(&mut self, now: Instant) {
+        if self.playing.is_some()
+            && let Some((at, t0)) = self.play_clock {
+                let t = t0 + now.saturating_duration_since(at).as_secs_f64();
+                self.playhead = t.min(self.timeline.duration());
+            }
     }
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
@@ -136,6 +196,7 @@ impl EditorState {
     }
 
     fn stop(&mut self) {
+        self.play_clock = None;
         if self.playing.take().is_some()
             && let Some(p) = &self.previewer {
                 p.0.send(player::Request::Stop);
@@ -194,6 +255,15 @@ pub enum EdMsg {
     TrimEndToPlayhead,
 
     Select(Option<u64>),
+    /// Ctrl-click: add or remove one clip from the selection.
+    SelectToggle(u64),
+    /// Shift-click: select every video clip from the last one clicked to this.
+    SelectRange(u64),
+    /// Select it unless it's already part of the selection (right-click).
+    Focus(u64),
+    SelectAll,
+    SetListen(f32),
+    ToggleListen,
     Panel(Panel),
     /// Snapshot for undo at the start of a drag.
     Checkpoint,
@@ -262,6 +332,9 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         e.checkpoint();
     }
     let changed = edits(&msg) || drags(&msg);
+    // Playback and seeking only move the playhead, which the lanes' overlay
+    // draws; everything else may change what the lanes show.
+    let redraw_lanes = !matches!(msg, EdMsg::Preview(_) | EdMsg::Seek(_) | EdMsg::Step(_) | EdMsg::TogglePlay | EdMsg::ExportProgress(_) | EdMsg::PreviewerReady(_));
     let task = match msg {
         EdMsg::Add(path) => {
             e.add_open = false;
@@ -282,10 +355,10 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             e.checkpoint();
             if info.width > 0 {
                 let id = e.timeline.add_clip(path.clone(), info.duration, info.width, info.height, info.fps, info.audio_tracks);
-                e.selected = Some(id);
+                e.select_only(Some(id));
             } else if info.audio_tracks > 0 {
                 let id = e.timeline.add_music(path.clone(), info.duration, e.playhead);
-                e.selected = Some(id);
+                e.select_only(Some(id));
             } else {
                 e.undo.pop();
                 app.toast(ToastKind::Error, "Nothing to edit in that file", &library::file_name(&path), None);
@@ -328,7 +401,11 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             if let Some(p) = e.previewer.clone() {
                 let token = e.next_token();
                 e.playing = Some(token);
-                p.0.send(player::Request::Play { segments: Arc::new(player::segments(&e.timeline)), from: e.playhead, token });
+                e.play_clock = None;
+                // Sound as the export mixes it; how loud it plays is the
+                // listening volume, set at the output.
+                let audio = Some(Arc::new(cinder_engine::media::preview_audio::AudioPlan::of(&e.timeline, 1.0)));
+                p.0.send(player::Request::Play { segments: Arc::new(player::segments(&e.timeline)), from: e.playhead, token, audio });
             }
             Task::none()
         }
@@ -341,7 +418,12 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             match out {
                 player::Output::Frame { token, frame } => {
                     if e.playing == Some(token) {
-                        e.playhead = frame.at;
+                        // The first frame starts the clock (and the sound
+                        // starts with it); later frames only change the picture.
+                        if e.play_clock.is_none() {
+                            e.play_clock = Some((Instant::now(), frame.at));
+                            e.playhead = frame.at;
+                        }
                         e.frame = Some(frame);
                     } else if token == e.token && e.playing.is_none() {
                         e.frame = Some(frame);
@@ -350,6 +432,11 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
                 player::Output::Ended { token } => {
                     if e.playing == Some(token) {
                         e.playing = None;
+                        e.play_clock = None;
+                        // Rest on the last frame shown.
+                        if let Some(f) = &e.frame {
+                            e.playhead = f.at.max(e.playhead.min(e.timeline.duration()));
+                        }
                     }
                 }
                 player::Output::Empty { token } => {
@@ -376,7 +463,7 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             let done = if start { e.timeline.trim_start_to(e.playhead) } else { e.timeline.trim_end_to(e.playhead) };
             match done {
                 Some(id) => {
-                    e.selected = Some(id);
+                    e.select_only(Some(id));
                     // Keep the playhead on the cut: the clip's new start, or its new end.
                     if let Some((a, b)) = e.timeline.clip_span(id) {
                         e.playhead = if start { a } else { (b - 1e-3).max(a) };
@@ -403,11 +490,68 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         }
 
         EdMsg::Select(id) => {
-            e.selected = id;
+            e.select_only(id);
             if id.is_some() {
                 e.panel = Panel::Clip;
             }
             Task::none()
+        }
+        EdMsg::SelectToggle(id) => {
+            if e.selection.remove(&id) {
+                if e.selected == Some(id) {
+                    e.selected = e.selection.iter().next_back().copied();
+                }
+            } else {
+                e.selection.insert(id);
+                e.selected = Some(id);
+            }
+            e.panel = Panel::Clip;
+            Task::none()
+        }
+        EdMsg::SelectRange(id) => {
+            let tl = &e.timeline;
+            match (e.selected.and_then(|a| tl.index_of(a)), tl.index_of(id)) {
+                (Some(a), Some(b)) => {
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    let ids: Vec<u64> = tl.clips[lo..=hi].iter().map(|c| c.id).collect();
+                    e.selection.extend(ids);
+                    e.selected = Some(id);
+                }
+                // Music, or nothing to start from: like a Ctrl-click.
+                _ => {
+                    e.selection.insert(id);
+                    e.selected = Some(id);
+                }
+            }
+            e.panel = Panel::Clip;
+            Task::none()
+        }
+        EdMsg::Focus(id) => {
+            if !e.is_selected(id) {
+                e.select_only(Some(id));
+            }
+            Task::none()
+        }
+        EdMsg::SelectAll => {
+            e.selection = e.timeline.clips.iter().map(|c| c.id).chain(e.timeline.music.iter().map(|m| m.id)).collect();
+            if e.selected.is_none() {
+                e.selected = e.timeline.clips.first().map(|c| c.id);
+            }
+            e.panel = Panel::Clip;
+            Task::none()
+        }
+        EdMsg::SetListen(v) => {
+            app.config.editor.preview_volume = v.clamp(0.0, 1.0);
+            app.config.editor.preview_muted = false;
+            apply_listen(&app.config);
+            app.save_config();
+            return Task::none();
+        }
+        EdMsg::ToggleListen => {
+            app.config.editor.preview_muted = !app.config.editor.preview_muted;
+            apply_listen(&app.config);
+            app.save_config();
+            return Task::none();
         }
         EdMsg::Panel(p) => {
             e.panel = p;
@@ -421,7 +565,7 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         EdMsg::Split => {
             e.stop();
             match e.timeline.split_at(e.playhead) {
-                Some(id) => e.selected = Some(id),
+                Some(id) => e.select_only(Some(id)),
                 None => {
                     e.undo.pop();
                 }
@@ -429,21 +573,31 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             Task::none()
         }
         EdMsg::Delete => {
-            if let Some(id) = e.selected.take() {
-                e.stop();
-                e.timeline.remove(id);
-                e.clamp_playhead();
-                want_frame(e, e.playhead)
-            } else {
+            let ids: Vec<u64> = std::mem::take(&mut e.selection).into_iter().collect();
+            e.selected = None;
+            if ids.is_empty() {
                 e.undo.pop();
                 Task::none()
+            } else {
+                e.stop();
+                for id in ids {
+                    e.timeline.remove(id);
+                }
+                e.clamp_playhead();
+                want_frame(e, e.playhead)
             }
         }
         EdMsg::Duplicate => {
-            if let Some(new) = e.selected.and_then(|id| e.timeline.duplicate(id)) {
-                e.selected = Some(new);
-            } else {
+            // Each selected clip gets its copy right after it; the copies
+            // become the selection.
+            let ids = e.selected_clips();
+            let copies: Vec<u64> = ids.iter().filter_map(|id| e.timeline.duplicate(*id)).collect();
+            if copies.is_empty() {
                 e.undo.pop();
+            } else {
+                let primary = e.selected.and_then(|p| ids.iter().position(|i| *i == p)).and_then(|k| copies.get(k).copied());
+                e.selection = copies.iter().copied().collect();
+                e.selected = primary.or(copies.last().copied());
             }
             Task::none()
         }
@@ -457,14 +611,19 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             if !e.timeline.move_to(id, index) {
                 e.undo.pop();
             }
-            e.selected = Some(id);
+            e.select_only(Some(id));
             want_frame(e, e.playhead)
         }
         EdMsg::Speed(s) => {
-            if let Some(id) = e.selected {
-                e.timeline.set_speed(id, s);
-                e.clamp_playhead();
+            // Every selected video clip, or the one being edited.
+            let mut ids = e.selected_clips();
+            if ids.is_empty() {
+                ids.extend(e.selected);
             }
+            for id in ids {
+                e.timeline.set_speed(id, s);
+            }
+            e.clamp_playhead();
             Task::none()
         }
         EdMsg::TrimIn(id, t) => {
@@ -517,6 +676,8 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             let (from, to) = if undo { (&mut e.undo, &mut e.redo) } else { (&mut e.redo, &mut e.undo) };
             if let Some(prev) = from.pop() {
                 to.push(std::mem::replace(&mut e.timeline, prev));
+                e.prune_selection();
+                e.revision += 1;
                 e.stop();
                 e.clamp_playhead();
                 save(&e.timeline);
@@ -529,7 +690,7 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             let export = e.timeline.export.clone();
             e.timeline = Timeline::default();
             e.timeline.export = export;
-            e.selected = None;
+            e.select_only(None);
             e.playhead = 0.0;
             e.frame = None;
             // Nothing left to show: close the files the previewer had open.
@@ -614,7 +775,16 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
     if changed {
         save(&app.editor.timeline);
     }
+    if redraw_lanes {
+        app.editor.revision += 1;
+    }
     task
+}
+
+/// Set the preview's listening volume from the settings.
+pub fn apply_listen(config: &Config) {
+    let ed = &config.editor;
+    cinder_engine::media::preview_audio::set_listen_gain(if ed.preview_muted { 0.0 } else { ed.preview_volume });
 }
 
 fn save(tl: &Timeline) {
@@ -695,17 +865,14 @@ pub fn release(e: &mut EditorState) {
     e.pending_show = None;
 }
 
-/// Previewer frames are decoded at most this tall: the viewer's size in
-/// real pixels, in steps so a window resize doesn't restart the thread.
-fn preview_height(app: &Cinder) -> u32 {
-    let px = (app.window_height * app.scale).max(1.0);
-    let step = 360.0;
-    ((px / step).ceil() * step).clamp(720.0, 2160.0) as u32
-}
+/// Previewer frames are decoded at most this tall. Frames up to 4K stay at
+/// their own size (the GPU scales them smoothly), and nothing depends on the
+/// window, so resizing never restarts playback.
+const PREVIEW_MAX_HEIGHT: u32 = 2160;
 
 /// The Editor's previewer thread, alive only while this subscription is.
-pub fn previewer_subscription(app: &Cinder) -> Subscription<Message> {
-    Subscription::run_with(preview_height(app), |max_h| previewer_stream(*max_h)).map(Message::Ed)
+pub fn previewer_subscription(_app: &Cinder) -> Subscription<Message> {
+    Subscription::run_with(PREVIEW_MAX_HEIGHT, |max_h| previewer_stream(*max_h)).map(Message::Ed)
 }
 
 fn previewer_stream(max_height: u32) -> impl iced::futures::Stream<Item = EdMsg> + use<> {

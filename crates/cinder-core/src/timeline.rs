@@ -364,6 +364,27 @@ impl Timeline {
         Some(id)
     }
 
+    /// Which lanes make up a single mixed track. Cinder captures carry a
+    /// Master track (everything mixed) beside the separate Game, Mic and
+    /// Comms tracks, so adding them all up would play everything twice.
+    /// The separate tracks are used when there are any left unmuted, so
+    /// their mute and volume still apply; otherwise Master on its own.
+    pub fn mix_lanes(&self) -> Vec<usize> {
+        let live = |i: usize| !self.lanes[i].muted;
+        let has_master = self.lanes.len() > 1 && self.lanes[0].name == LANE_NAMES[0];
+        if !has_master {
+            return (0..self.lanes.len()).filter(|&i| live(i)).collect();
+        }
+        let parts: Vec<usize> = (1..self.lanes.len()).filter(|&i| live(i)).collect();
+        if !parts.is_empty() {
+            parts
+        } else if live(0) {
+            vec![0]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Ripple-trim the clip under `t` so it starts at `t` (the part before
     /// the playhead is removed and later clips close the gap). Returns the
     /// clip's id, or None if `t` is too close to an edge.
@@ -639,6 +660,24 @@ mod tests {
         assert_eq!(tl.clip_span(a), Some((0.0, 4.0)));
         // Right on an edge there's nothing to trim.
         assert_eq!(tl.trim_start_to(0.0), None);
+    }
+
+
+    #[test]
+    fn mixes_do_not_count_master_twice() {
+        let mut tl = Timeline::default();
+        tl.add_clip(PathBuf::from("a.mkv"), 10.0, 1920, 1080, 60.0, 4);
+        assert_eq!(tl.lanes.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Master", "Game", "Mic", "Comms"]);
+        assert_eq!(tl.mix_lanes(), vec![1, 2, 3]);
+        tl.lanes[2].muted = true; // drop the mic from the mix
+        assert_eq!(tl.mix_lanes(), vec![1, 3]);
+        for k in 1..4 {
+            tl.lanes[k].muted = true;
+        }
+        assert_eq!(tl.mix_lanes(), vec![0]);
+        let mut one = Timeline::default();
+        one.add_clip(PathBuf::from("b.mp4"), 5.0, 1280, 720, 30.0, 1);
+        assert_eq!(one.mix_lanes(), vec![0]);
     }
 
 }

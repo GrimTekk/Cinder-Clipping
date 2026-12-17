@@ -209,12 +209,27 @@ fn viewer(app: &Cinder, h: f32) -> El<'_> {
         tip(skin, icon_button(skin, Icon::StepForward, Some(ed(EdMsg::Step(1.0)))), "Forward one frame", "→"),
         tip(skin, icon_button(skin, Icon::SkipForward, Some(ed(EdMsg::JumpCut(1)))), "Next cut", "Shift →"),
         space::horizontal(),
-        text("Silent preview").size(skin.type_size(Type::Caption)).style(skin.faint_text()),
+        listen_control(app),
     ]
     .spacing(4)
     .align_y(Alignment::Center)
     .height(40);
     card(skin, column![screen, transport].spacing(skin.sp(1.0)))
+}
+
+/// Preview sound: mute, and how loud it plays. Exports are not affected.
+fn listen_control(app: &Cinder) -> El<'_> {
+    let skin = app.skin;
+    let prefs = &app.config.editor;
+    let silent = prefs.preview_muted || prefs.preview_volume <= 0.001;
+    let level = if prefs.preview_muted { 0.0 } else { prefs.preview_volume };
+    row![
+        tip(skin, icon_button(skin, if silent { Icon::VolumeX } else { Icon::Volume2 }, Some(ed(EdMsg::ToggleListen))), if prefs.preview_muted { "Unmute preview" } else { "Mute preview" }, "M"),
+        slider(0.0..=1.0, level, |v| ed(EdMsg::SetListen(v))).step(0.01_f32).style(skin.slider()).width(84),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 // ---- inspector -------------------------------------------------------------------
@@ -265,6 +280,9 @@ fn clip_panel(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let e = &app.editor;
     let tl = &e.timeline;
+    if e.selected_count() > 1 {
+        return selection_panel(app);
+    }
     let Some(id) = e.selected else {
         return column![
             text("No clip selected").size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)),
@@ -276,7 +294,11 @@ fn clip_panel(app: &Cinder) -> El<'_> {
             shortcut(skin, "Space", "Play or pause"),
             shortcut(skin, "S", "Split at the playhead"),
             shortcut(skin, "Q / W", "Trim start / end to the playhead"),
-            shortcut(skin, "Delete", "Remove the selected clip"),
+            shortcut(skin, "Delete", "Remove the selected clips"),
+            shortcut(skin, "Ctrl click", "Add a clip to the selection"),
+            shortcut(skin, "Shift click", "Select a run of clips"),
+            shortcut(skin, "Ctrl A / Esc", "Select all / none"),
+            shortcut(skin, "M", "Mute or unmute the preview"),
             shortcut(skin, "Ctrl D", "Duplicate"),
             shortcut(skin, "← →", "Step one frame"),
             shortcut(skin, "Shift ← →", "Jump between cuts"),
@@ -386,6 +408,57 @@ fn clip_panel(app: &Cinder) -> El<'_> {
         .into();
     }
     text("That clip is gone.").style(skin.muted_text()).into()
+}
+
+/// Several clips selected: what they add up to, and what can be done to all.
+fn selection_panel(app: &Cinder) -> El<'_> {
+    let skin = app.skin;
+    let e = &app.editor;
+    let tl = &e.timeline;
+    let clips: Vec<_> = tl.clips.iter().filter(|c| e.is_selected(c.id)).collect();
+    let music = tl.music.iter().filter(|m| e.is_selected(m.id)).count();
+    let length: f64 = clips.iter().map(|c| c.duration()).sum();
+    let what = match (clips.len(), music) {
+        (v, 0) => format!("{v} clips"),
+        (0, m) => format!("{m} music clips"),
+        (v, m) => format!("{v} clips and {m} music"),
+    };
+    let common_speed = clips.first().map(|c| c.speed).filter(|s| clips.iter().all(|c| (c.speed - s).abs() < 1e-6));
+    let mut col = column![
+        column![
+            text(format!("{what} selected")).size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)),
+            text("Ctrl click adds or removes a clip, Shift click selects a run.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+        ]
+        .spacing(2),
+        column![kv(skin, "Video length", fmt_time(length)), kv(skin, "Speed", common_speed.map(speed_label).unwrap_or_else(|| "Mixed".into()))].spacing(4),
+    ]
+    .spacing(skin.sp(1.25));
+    if !clips.is_empty() {
+        let speed_row = Row::with_children(SPEED_STEPS.iter().map(|&s| {
+            pressable(text(speed_label(s)).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)))
+                .on_press(ed(EdMsg::Speed(s)))
+                .selected(common_speed.is_some_and(|c| (c - s).abs() < 1e-6))
+                .padding([5.0, 7.0])
+                .speed(skin.motion)
+                .style(skin.chip_i())
+                .into()
+        }))
+        .spacing(3)
+        .wrap();
+        col = col.push(divider(skin)).push(label(skin, "Speed for all")).push(speed_row);
+    }
+    col.push(divider(skin))
+        .push(
+            row![
+                button(skin, Kind::Secondary, Some(Icon::CopyPlus), "Duplicate", (!clips.is_empty()).then(|| ed(EdMsg::Duplicate)), BtnSize::Sm),
+                button(skin, Kind::Quiet, None, "Select none", Some(ed(EdMsg::Select(None))), BtnSize::Sm),
+                space::horizontal(),
+                button(skin, Kind::Danger, Some(Icon::Trash2), "Remove all", Some(ed(EdMsg::Delete)), BtnSize::Sm),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .into()
 }
 
 fn shortcut<'a>(skin: Skin, keys: &'a str, what: &'a str) -> El<'a> {
@@ -506,7 +579,9 @@ fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
     let skin = app.skin;
     let e = &app.editor;
     let tl = &e.timeline;
-    let has_sel = e.selected.is_some();
+    let has_sel = e.selected_count() > 0;
+    let n = e.selected_count();
+    let (dup_tip, del_tip) = if n > 1 { ("Duplicate the selected clips", "Remove the selected clips") } else { ("Duplicate the selected clip", "Remove the selected clip") };
 
     // Editing tools, grouped: cut, then clip actions, then view controls.
     let on_clip = tl.locate(e.playhead).is_some();
@@ -515,8 +590,8 @@ fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
         tip(skin, icon_button(skin, Icon::StepBack, on_clip.then_some(ed(EdMsg::TrimStartToPlayhead))), "Trim start to playhead", "Q"),
         tip(skin, icon_button(skin, Icon::StepForward, on_clip.then_some(ed(EdMsg::TrimEndToPlayhead))), "Trim end to playhead", "W"),
         toolbar_gap(skin),
-        tip(skin, button(skin, Kind::Quiet, Some(Icon::CopyPlus), "Duplicate", has_sel.then_some(ed(EdMsg::Duplicate)), BtnSize::Sm), "Duplicate the selected clip", "Ctrl D"),
-        tip(skin, button(skin, Kind::Quiet, Some(Icon::Trash2), "Delete", has_sel.then_some(ed(EdMsg::Delete)), BtnSize::Sm), "Remove the selected clip", "Del"),
+        tip(skin, button(skin, Kind::Quiet, Some(Icon::CopyPlus), "Duplicate", has_sel.then_some(ed(EdMsg::Duplicate)), BtnSize::Sm), dup_tip, "Ctrl D"),
+        tip(skin, button(skin, Kind::Quiet, Some(Icon::Trash2), if n > 1 { "Delete all" } else { "Delete" }, has_sel.then_some(ed(EdMsg::Delete)), BtnSize::Sm), del_tip, "Del"),
         space::horizontal(),
         pressable(row![icon(Icon::Magnet, 14.0, if e.snap { skin.accent } else { skin.muted }), text("Snap").size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium))].spacing(6).align_y(Alignment::Center))
             .on_press(ed(EdMsg::ToggleSnap))
@@ -622,6 +697,7 @@ struct LaneState {
     drag: Option<Drag>,
     hover: Option<Point>,
     ctrl: bool,
+    shift: bool,
 }
 
 impl Lanes<'_> {
@@ -702,6 +778,7 @@ impl canvas::Program<Message> for Lanes<'_> {
         }
         if let iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(m)) = event {
             state.ctrl = m.control();
+            state.shift = m.shift();
             return None;
         }
         let iced::Event::Mouse(event) = event else { return None };
@@ -728,9 +805,10 @@ impl canvas::Program<Message> for Lanes<'_> {
                     MenuTarget::EditorClip(id) | MenuTarget::EditorMusic(id) => id,
                     MenuTarget::LibraryItem(_) => return None,
                 };
-                // Select it too, so the inspector shows what the menu acts on.
+                // Select it too (keeping a selection it's part of), so the
+                // inspector shows what the menu acts on.
                 state.drag = None;
-                Some(Action::publish(Message::Batch(vec![ed(EdMsg::Select(Some(id))), Message::OpenMenu(target, at)])).and_capture())
+                Some(Action::publish(Message::Batch(vec![ed(EdMsg::Focus(id)), Message::OpenMenu(target, at)])).and_capture())
             }
             mouse::Event::ButtonPressed(mouse::Button::Left) => {
                 let p = cursor.position_in(bounds)?;
@@ -747,6 +825,11 @@ impl canvas::Program<Message> for Lanes<'_> {
                                 continue;
                             }
                             let c = &tl.clips[i];
+                            if (state.ctrl || state.shift) && p.x >= a && p.x <= b {
+                                state.drag = None;
+                                let m = if state.shift { EdMsg::SelectRange(id) } else { EdMsg::SelectToggle(id) };
+                                return Some(Action::publish(ed(m)).and_capture());
+                            }
                             if (p.x - a).abs() <= EDGE_PX && b - a > EDGE_PX * 3.0 {
                                 state.drag = Some(Drag::TrimIn { id, x0: p.x, orig: c.in_s, speed: c.speed });
                             } else if (p.x - b).abs() <= EDGE_PX && b - a > EDGE_PX * 3.0 {
@@ -767,6 +850,10 @@ impl canvas::Program<Message> for Lanes<'_> {
                             let (a, b) = (self.x(m.at), self.x(m.end()));
                             if p.x < a - EDGE_PX || p.x > b + EDGE_PX {
                                 continue;
+                            }
+                            if (state.ctrl || state.shift) && p.x >= a && p.x <= b {
+                                state.drag = None;
+                                return Some(Action::publish(ed(EdMsg::SelectToggle(m.id))).and_capture());
                             }
                             state.drag = Some(if (p.x - a).abs() <= EDGE_PX && b - a > EDGE_PX * 3.0 {
                                 Drag::TrimIn { id: m.id, x0: p.x, orig: m.in_s, speed: 1.0 }
@@ -854,12 +941,23 @@ impl canvas::Program<Message> for Lanes<'_> {
     }
 
     fn draw(&self, state: &LaneState, renderer: &Renderer, _theme: &Theme, bounds: Rectangle, _cursor: mouse::Cursor) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
         match self.layer {
-            Layer::Base => self.draw_base(&mut frame, bounds.width),
-            Layer::Overlay => self.draw_overlay(&mut frame, bounds.width, state),
+            Layer::Base => {
+                // Stills and waveforms are many shapes: draw them once and
+                // reuse the picture while only the playhead moves.
+                let key = (self.e.revision, self.pps.to_bits(), bounds.width.to_bits(), self.skin.accent.r.to_bits() ^ (self.skin.dark as u32));
+                if self.e.lanes_key.get() != key {
+                    self.e.lanes_key.set(key);
+                    self.e.lanes_cache.clear();
+                }
+                vec![self.e.lanes_cache.draw(renderer, bounds.size(), |frame| self.draw_base(frame, bounds.width))]
+            }
+            Layer::Overlay => {
+                let mut frame = Frame::new(renderer, bounds.size());
+                self.draw_overlay(&mut frame, bounds.width, state);
+                vec![frame.into_geometry()]
+            }
         }
-        vec![frame.into_geometry()]
     }
 
     fn mouse_interaction(&self, state: &LaneState, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
@@ -1004,7 +1102,8 @@ impl Lanes<'_> {
         for (id, a, b, i) in self.spans() {
             let c = &tl.clips[i];
             let cw = (b - a - 2.0).max(1.0);
-            let selected = self.e.selected == Some(id);
+            let selected = self.e.is_selected(id);
+            let primary = self.e.selected == Some(id);
             let moving = matches!(state.drag, Some(Drag::Move { id: m, .. }) if m == id);
             let rect = Path::rounded_rectangle(Point::new(a + 1.0, video_y), Size::new(cw, VIDEO_H), 6.0.into());
             if moving {
@@ -1043,7 +1142,7 @@ impl Lanes<'_> {
                     });
                 }
             }
-            if selected {
+            if selected && primary {
                 for x in [a + 1.0, a + cw - 4.0] {
                     frame.fill(&Path::rounded_rectangle(Point::new(x, video_y + VIDEO_H / 2.0 - 12.0), Size::new(5.0, 24.0), 2.5.into()), skin.accent);
                 }
@@ -1061,7 +1160,7 @@ impl Lanes<'_> {
         for m in &tl.music {
             let (a, b) = (self.x(m.at), self.x(m.end()));
             let cw = (b - a - 2.0).max(1.0);
-            let selected = self.e.selected == Some(m.id);
+            let selected = self.e.is_selected(m.id);
             frame.stroke(
                 &Path::rounded_rectangle(Point::new(a + 1.0, my), Size::new(cw, mh), 6.0.into()),
                 Stroke::default().with_color(if selected { skin.accent_alt } else { hair }).with_width(if selected { 2.0 } else { 1.0 }),

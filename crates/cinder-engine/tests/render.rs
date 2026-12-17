@@ -75,7 +75,7 @@ fn renders_a_timeline() {
     let (tx, rx) = std::sync::mpsc::sync_channel(2);
     let previewer = player::Previewer::spawn(1080, 60.0, move |o| tx.send(o).is_ok());
     let started = std::time::Instant::now();
-    previewer.send(player::Request::Play { segments: segs.clone(), from: 2.5, token: 7 });
+    previewer.send(player::Request::Play { segments: segs.clone(), from: 2.5, token: 7, audio: None });
     let mut seen = Vec::new();
     loop {
         match rx.recv_timeout(std::time::Duration::from_secs(10)).expect("previewer output") {
@@ -120,6 +120,31 @@ fn renders_a_timeline() {
     previewer.send(player::Request::Show { segments: segs.clone(), at: 99.0, token: 200 });
     assert!(matches!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), player::Output::Frame { .. } | player::Output::Empty { .. }));
     drop(previewer);
+
+    // Preview sound: the whole timeline mixes to exactly its length, the
+    // 2x part keeps its pitch, and the music lane is heard where it sits.
+    use cinder_engine::media::preview_audio::{AudioPlan, TimelineMixer, RATE};
+    let plan = std::sync::Arc::new(AudioPlan::of(&tl, 1.0));
+    let mut mixer = TimelineMixer::new(plan, segs.clone(), 0.0);
+    let mut all: Vec<f32> = Vec::new();
+    while let Some(b) = mixer.next_block() {
+        all.extend(b);
+    }
+    let secs = all.len() as f64 / 2.0 / RATE as f64;
+    assert!((secs - tl.duration()).abs() < 0.03, "mixed {secs} s of a {} s timeline", tl.duration());
+    let rms = |a: f64, b: f64| {
+        let s = &all[(a * RATE as f64) as usize * 2..(b * RATE as f64) as usize * 2];
+        (s.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / s.len() as f64).sqrt()
+    };
+    assert!(rms(0.1, 0.9) > 0.05, "clip sound at the start: {}", rms(0.1, 0.9));
+    assert!(rms(1.1, 1.9) > 0.05, "sped-up part still has sound: {}", rms(1.1, 1.9));
+    // The music (from 0.5 s) adds to the clip sound.
+    let mut quiet = TimelineMixer::new(std::sync::Arc::new(AudioPlan { music: vec![], ..AudioPlan::of(&tl, 1.0) }), segs.clone(), 0.0);
+    let mut no_music: Vec<f32> = Vec::new();
+    while let Some(b) = quiet.next_block() {
+        no_music.extend(b);
+    }
+    assert!(all[(2 * RATE as usize) * 2..(3 * RATE as usize) * 2] != no_music[(2 * RATE as usize) * 2..(3 * RATE as usize) * 2]);
 
     // Cancelling removes the partial file.
     let out = dir.join("cancel.mp4");

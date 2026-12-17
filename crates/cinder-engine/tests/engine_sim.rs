@@ -184,15 +184,29 @@ fn replay_buffer_never_overshoots_its_limit() {
     let (h, mut rx) = cinder_engine::spawn(cfg, Backend::Simulated);
     let deadline = Instant::now() + Duration::from_secs(7);
     let mut longest = Duration::ZERO;
+    let (mut full_since, mut flips, mut memory) = (None, 0, 0);
     while Instant::now() < deadline {
         match rx.try_recv() {
-            Ok(Event::Status(s)) => longest = longest.max(s.buffered),
+            Ok(Event::Status(s)) => {
+                longest = longest.max(s.buffered);
+                memory = memory.max(s.app_memory);
+                // Once full, it stays full: the window slides, it doesn't
+                // empty and refill.
+                match (full_since, s.buffer_full) {
+                    (None, true) => full_since = Some(Instant::now()),
+                    (Some(_), false) => flips += 1,
+                    _ => {}
+                }
+            }
             Ok(Event::Error(e)) => panic!("engine error: {e}"),
             _ => std::thread::sleep(Duration::from_millis(5)),
         }
     }
     assert!(longest <= Duration::from_secs(3), "buffer reached {longest:?}");
     assert!(longest >= Duration::from_millis(2400), "buffer filled to {longest:?}");
+    assert!(full_since.is_some(), "the buffer never reported full");
+    assert_eq!(flips, 0, "full flipped back to filling");
+    assert!(memory > 1 << 20, "memory reported as {memory}");
     h.send(Command::SaveClip);
     let Event::ClipSaved { duration, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaved { .. })) else { unreachable!() };
     assert!(duration <= Duration::from_secs(3), "clip is {duration:?}");

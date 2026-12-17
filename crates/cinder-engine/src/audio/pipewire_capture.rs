@@ -73,7 +73,7 @@ pub fn run(routing: AudioRouting, queues: Arc<super::MixerControls>, stop: Arc<A
         .expect("spawn audio thread");
 }
 
-fn audio_params() -> Vec<u8> {
+pub(crate) fn audio_params() -> Vec<u8> {
     let mut info = spa::param::audio::AudioInfoRaw::new();
     info.set_format(spa::param::audio::AudioFormat::F32LE);
     info.set_rate(crate::media::audio_enc::SAMPLE_RATE);

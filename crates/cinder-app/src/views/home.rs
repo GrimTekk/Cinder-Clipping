@@ -121,7 +121,7 @@ fn preview_overlay(app: &Cinder) -> El<'_> {
     let state_chip: El<'_> = match s.recording {
         RecordingState::Recording => chip_on_media(skin, Some(Color { a: 0.5 + 0.5 * pulse, ..skin.recording }), format!("REC  {}", fmt_duration(s.recording_elapsed))),
         RecordingState::Paused => chip_on_media(skin, Some(skin.warning), format!("PAUSED  {}", fmt_duration(s.recording_elapsed))),
-        RecordingState::Idle if s.replay_enabled => chip_on_media(skin, Some(skin.success), format!("REPLAY  {}", fmt_duration(s.buffered))),
+        RecordingState::Idle if s.replay_enabled => chip_on_media(skin, Some(skin.success), format!("REPLAY  {}", fmt_duration(crate::app::buffer_shown(s)))),
         RecordingState::Idle => chip_on_media(skin, None, "IDLE".into()),
     };
     let mut specs = Row::new().spacing(6);
@@ -152,24 +152,32 @@ fn buffer_card(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let s = &app.status;
     let on = s.replay_enabled;
-    let frac = if s.buffer_target.is_zero() { 0.0 } else { s.buffered.as_secs_f32() / s.buffer_target.as_secs_f32() };
+    let shown = crate::app::buffer_shown(s);
+    let frac = if s.buffer_target.is_zero() { 0.0 } else { shown.as_secs_f32() / s.buffer_target.as_secs_f32() };
     let big = row![
-        text(fmt_duration(s.buffered)).size(skin.type_size(Type::Display)).font(skin.weight(Weight::Semibold)).line_height(1.0),
+        text(fmt_duration(shown)).size(skin.type_size(Type::Display)).font(skin.weight(Weight::Semibold)).line_height(1.0),
         text(format!("/ {}", fmt_duration(s.buffer_target))).size(skin.type_size(Type::Body)).style(skin.muted_text()),
     ]
     .spacing(8)
     .align_y(Alignment::End);
     let facts = row![
-        text(if s.buffer_disk_bytes > 0 { format!("{} in memory · {} on disk", human_bytes(s.buffer_bytes), human_bytes(s.buffer_disk_bytes)) } else { format!("{} in memory", human_bytes(s.buffer_bytes)) })
+        text(if s.buffer_disk_bytes > 0 { format!("Buffer {} in RAM · {} on disk", human_bytes(s.buffer_bytes), human_bytes(s.buffer_disk_bytes)) } else { format!("Buffer {} in RAM", human_bytes(s.buffer_bytes)) })
             .size(skin.type_size(Type::Caption))
             .style(skin.muted_text()),
         space::horizontal(),
-        text(if on && frac >= 0.999 { "Full, oldest drops off" } else if on { "Filling" } else { "Paused" })
+        text(if on && s.buffer_full { "Full · oldest drops off" } else if on { "Filling" } else { "Paused" })
             .size(skin.type_size(Type::Caption))
             .style(skin.muted_text()),
     ];
+    let total = (s.app_memory > 0).then(|| {
+        text(format!("Cinder is using {} of memory in total", human_bytes(s.app_memory))).size(skin.type_size(Type::Caption)).style(skin.faint_text())
+    });
     let toggle = switch(skin, on, |_| Message::Run(Action::ToggleReplay));
-    card_titled(skin, "Replay buffer", Some(toggle), column![big, progress_bar(skin, if on { frac } else { 0.0 }, 6.0), facts].spacing(skin.sp(1.25)))
+    let mut body = column![big, progress_bar(skin, if on { frac } else { 0.0 }, 6.0), facts].spacing(skin.sp(1.25));
+    if let Some(t) = total {
+        body = body.push(t);
+    }
+    card_titled(skin, "Replay buffer", Some(toggle), body)
 }
 
 fn game_card(app: &Cinder) -> El<'_> {
@@ -220,10 +228,10 @@ fn audio_card(app: &Cinder) -> El<'_> {
     let m = &app.meters;
     let mic_on = a.mic_enabled && !app.status.mic_muted;
     let meters = column![
-        meter(skin, "Master", m[0].level, m[0].peak, a.master_enabled),
-        meter(skin, "Game", m[1].level, m[1].peak, true),
-        super::meter::meter(skin, "Mic", m[2].level, m[2].peak, mic_on, a.mic_noise_gate_db),
-        meter(skin, "Comms", m[3].level, m[3].peak, a.comms_enabled),
+        meter(skin, "Master", &m[0], a.master_enabled),
+        meter(skin, "Game", &m[1], true),
+        meter(skin, "Mic", &m[2], mic_on),
+        meter(skin, "Comms", &m[3], a.comms_enabled),
     ]
     .spacing(skin.sp(1.0));
     let mic = pressable(

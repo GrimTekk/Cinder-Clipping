@@ -26,6 +26,7 @@ pub type El<'a> = Element<'a, Message>;
 
 /// The Library's file name field, focused by "Rename…" in context menus.
 pub const RENAME_INPUT: &str = "library-rename";
+pub const SEARCH_INPUT: &str = "library-search";
 
 pub fn about_version() -> &'static str {
     about::VERSION
@@ -153,7 +154,7 @@ fn status_card(app: &Cinder, compact: bool) -> El<'_> {
         return container(dot).width(Length::Fill).align_x(Alignment::Center).padding([skin.sp(1.0), 0.0]).into();
     }
     let progress = if s.recording == RecordingState::Idle && s.replay_enabled && !s.buffer_target.is_zero() {
-        Some(s.buffered.as_secs_f32() / s.buffer_target.as_secs_f32())
+        Some(crate::app::buffer_shown(s).as_secs_f32() / s.buffer_target.as_secs_f32())
     } else {
         None
     };
@@ -183,8 +184,12 @@ pub fn status_line(app: &Cinder) -> (Color, String, String) {
         RecordingState::Idle if s.replay_enabled && s.backend.is_empty() => (skin.muted, "Starting".into(), "Waiting for the screen".into()),
         RecordingState::Idle if s.replay_enabled => (
             skin.success,
-            if s.buffered >= s.buffer_target { "Replay ready".into() } else { "Filling buffer".into() },
-            format!("{} of {} kept", fmt_duration(s.buffered), fmt_duration(s.buffer_target)),
+            if s.buffer_full { "Replay ready".into() } else { "Filling buffer".into() },
+            if s.buffer_full {
+                format!("Last {} always kept", fmt_duration(s.buffer_target))
+            } else {
+                format!("{} of {} kept", fmt_duration(crate::app::buffer_shown(s)), fmt_duration(s.buffer_target))
+            },
         ),
         RecordingState::Idle => (skin.muted, "Replay off".into(), "Nothing is being captured".into()),
     }
@@ -484,8 +489,8 @@ pub fn portion_bar<'a>(skin: Skin, fraction: f32, fg: Color, bg: Color, height: 
 }
 
 /// An audio meter row (see [`meter::meter`]).
-pub fn meter<'a>(skin: Skin, label: &'a str, level: f32, peak: f32, enabled: bool) -> El<'a> {
-    meter::meter(skin, label, level, peak, enabled, None)
+pub fn meter<'a>(skin: Skin, label: &'a str, m: &crate::app::Meter, enabled: bool) -> El<'a> {
+    meter::meter(skin, label, m, enabled, None)
 }
 
 /// A collapsible "Advanced" drawer. Content height animates open and closed.
@@ -531,4 +536,16 @@ pub fn empty_state<'a>(skin: Skin, glyph: Icon, title: &'a str, body: &'a str, a
         col = col.push(space::vertical().height(4)).push(a);
     }
     container(col).width(Length::Fill).padding(skin.sp(5.0)).align_x(Alignment::Center).into()
+}
+
+/// A control with a tooltip: what it does, and its key.
+pub fn tooltip_key<'a>(skin: Skin, control: El<'a>, what: &'a str, key: &'a str) -> El<'a> {
+    use iced::widget::tooltip;
+    let body = row![
+        text(what).size(skin.type_size(Type::Caption)).font(skin.weight(iced::font::Weight::Medium)),
+        container(text(key).size(skin.type_size(Type::Caption) - 0.5).font(skin.mono())).padding([1, 6]).style(skin.raised()),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    tooltip(control, container(body).padding([6, 10]).style(skin.popover()), tooltip::Position::Top).gap(6).into()
 }

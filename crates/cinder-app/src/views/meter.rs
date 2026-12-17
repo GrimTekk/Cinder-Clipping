@@ -27,12 +27,19 @@ pub fn bar_fraction(level: f32) -> f32 {
     ((to_db(level) - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0)
 }
 
+/// The dB value at a point along the bar (−∞ at the bottom).
+pub fn fraction_to_db(f: f32) -> f32 {
+    if f <= 0.0 { f32::NEG_INFINITY } else { FLOOR_DB + f * -FLOOR_DB }
+}
+
 struct Bar {
     skin: Skin,
+    /// Bar position, 0..1 (already smoothed).
     level: f32,
+    /// Peak-hold tick position, 0..1.
     peak: f32,
     enabled: bool,
-    /// Noise gate threshold, linear.
+    /// Noise gate threshold, 0..1 along the bar.
     threshold: Option<f32>,
 }
 
@@ -54,8 +61,8 @@ impl canvas::Program<Message> for Bar {
         }
 
         if self.enabled {
-            let frac = bar_fraction(self.level);
-            if frac > 0.0 {
+            let frac = self.level;
+            if frac > 0.003 {
                 // One gradient across the whole track, so a colour always
                 // means the same loudness: accent, then warm, then red.
                 let grad = gradient::Linear::new(Point::ORIGIN, Point::new(w, 0.0))
@@ -66,7 +73,7 @@ impl canvas::Program<Message> for Bar {
                 let fw = (frac * w).max(h);
                 f.fill(&Path::rounded_rectangle(Point::ORIGIN, Size::new(fw, h), r.into()), Fill::from(grad));
             }
-            let pf = bar_fraction(self.peak);
+            let pf = self.peak;
             if pf > 0.01 {
                 let x = (pf * w - 2.0).clamp(0.0, w - 2.0).round();
                 let hot = pf > 0.95;
@@ -75,7 +82,7 @@ impl canvas::Program<Message> for Bar {
         }
 
         if let Some(th) = self.threshold {
-            let x = (bar_fraction(th) * w).round();
+            let x = (th * w).round();
             // Shade the gated part, then mark the threshold.
             f.fill(&Path::rounded_rectangle(Point::ORIGIN, Size::new(x.max(0.0), h), r.into()), Color { a: if skin.dark { 0.38 } else { 0.22 }, ..skin.bg });
             f.fill(&Path::rounded_rectangle(Point::new((x - 1.0).max(0.0), -2.0), Size::new(2.0, h + 4.0), 1.0.into()), skin.warning);
@@ -85,18 +92,19 @@ impl canvas::Program<Message> for Bar {
 }
 
 /// A labelled meter row: name, bar, and the level in dB.
-pub fn meter<'a>(skin: Skin, label: &'a str, level: f32, peak: f32, enabled: bool, threshold_db: Option<f32>) -> El<'a> {
-    let threshold = threshold_db.map(|db| 10f32.powf(db / 20.0));
-    let bar = Canvas::new(Bar { skin, level: level.clamp(0.0, 1.0), peak: peak.clamp(level, 1.0), enabled, threshold }).width(Length::Fill).height(10);
-    let db = to_db(peak.max(level));
+pub fn meter<'a>(skin: Skin, label: &'a str, m: &crate::app::Meter, enabled: bool, threshold_db: Option<f32>) -> El<'a> {
+    let threshold = threshold_db.map(|db| ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0));
+    let bar = Canvas::new(Bar { skin, level: m.level.clamp(0.0, 1.0), peak: m.peak.clamp(m.level, 1.0), enabled, threshold }).width(Length::Fill).height(10);
+    let db = m.readout_db;
     let readout = if !enabled {
         "off".to_string()
-    } else if db < FLOOR_DB {
+    } else if !db.is_finite() || db < FLOOR_DB + 0.5 {
         "−∞".to_string()
     } else {
         format!("{:.0}", db.min(0.0)).replace('-', "−")
     };
-    let gated = threshold.is_some_and(|t| enabled && level < t && level > 1e-4);
+    // Below the gate: the readout says so in the warning colour.
+    let gated = threshold.is_some_and(|t| enabled && m.level < t && m.level > 0.05);
     row![
         text(label)
             .size(skin.type_size(Type::Caption))
@@ -109,7 +117,7 @@ pub fn meter<'a>(skin: Skin, label: &'a str, level: f32, peak: f32, enabled: boo
             .font(skin.mono())
             .width(44)
             .align_x(Alignment::End)
-            .style(Skin::colored(if gated { skin.warning } else if db > -1.0 { skin.recording } else { Color { a: 0.7, ..skin.muted } })),
+            .style(Skin::colored(if gated { skin.warning } else if m.peak > 0.985 { skin.recording } else { Color { a: 0.7, ..skin.muted } })),
     ]
     .spacing(12)
     .align_y(Alignment::Center)
@@ -127,5 +135,6 @@ mod tests {
         // -6 dB (half amplitude) sits at 90% of the bar, -30 dB in the middle.
         assert!((bar_fraction(0.5) - 0.9).abs() < 0.01);
         assert!((bar_fraction(10f32.powf(-30.0 / 20.0)) - 0.5).abs() < 1e-4);
+        assert!((fraction_to_db(0.5) + 30.0).abs() < 1e-4);
     }
 }

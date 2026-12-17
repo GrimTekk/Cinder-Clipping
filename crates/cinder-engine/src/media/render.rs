@@ -86,8 +86,12 @@ pub fn plan(tl: &Timeline, output: &Path) -> Result<RenderPlan, String> {
     let mut args: Vec<OsString> = vec!["-hide_banner".into(), "-nostdin".into(), "-loglevel".into(), "error".into(), "-y".into()];
     let mut g: Vec<String> = Vec::new();
 
-    // Lanes that make it into the file.
-    let live: Vec<usize> = tl.lanes.iter().enumerate().filter(|(_, l)| !l.muted).map(|(i, _)| i).collect();
+    // Lanes that make it into the file: every unmuted one as its own track,
+    // or, for one mix, only those that don't double up (see `mix_lanes`).
+    let live: Vec<usize> = match tl.export.audio {
+        AudioMode::Mix => tl.mix_lanes(),
+        AudioMode::Tracks => tl.lanes.iter().enumerate().filter(|(_, l)| !l.muted).map(|(i, _)| i).collect(),
+    };
 
     for (i, c) in tl.clips.iter().enumerate() {
         args.extend(["-ss".into(), secs(c.in_s).into(), "-t".into(), secs(c.out_s - c.in_s).into(), "-i".into(), c.source.clone().into_os_string()]);

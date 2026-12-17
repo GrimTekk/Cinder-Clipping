@@ -3,7 +3,7 @@
 
 use super::menu::{more_button, with_menu, MenuTarget};
 use super::{badge, button, divider, empty_state, icon, icon_button, overline, page_header, segmented, subtitle, El, Kind, Size};
-use crate::app::{Cinder, LibraryFilter, LibraryLayout, MetaField, Message};
+use crate::app::{Cinder, LibraryFilter, LibraryLayout, LibrarySort, MetaField, Message};
 use crate::icons::Icon;
 use crate::library::{human_age, human_bytes, LibraryItem, Meta, Totals};
 use crate::style::Type;
@@ -21,6 +21,7 @@ pub fn view(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let totals = Totals::of(&app.library);
     let search = text_input("Search titles, games, tags", &app.library_search)
+        .id(super::SEARCH_INPUT)
         .on_input(Message::LibrarySearch)
         .padding([9, 12])
         .size(skin.type_size(Type::Label))
@@ -33,19 +34,19 @@ pub fn view(app: &Cinder) -> El<'_> {
         subtitle(skin, format!("{} captures · {} on disk", totals.count(), human_bytes(totals.total_bytes()))),
         vec![
             search.into(),
+            pick_list(LibrarySort::ALL, Some(app.library_sort), Message::SetLibrarySort)
+                .text_size(skin.type_size(Type::Label))
+                .padding([8, 10])
+                .style(skin.pick())
+                .menu_style(skin.menu())
+                .into(),
             layout,
             icon_button(skin, Icon::RefreshCw, Some(Message::RefreshLibrary)),
             icon_button(skin, Icon::FolderOpen, Some(Message::OpenPath(app.config.storage.clips_dir.clone()))),
         ],
     );
 
-    let items: Vec<&LibraryItem> = app
-        .library
-        .iter()
-        .filter(|i| app.library_filter.matches(i))
-        .filter(|i| app.library_folder.as_ref().is_none_or(|f| i.folder.as_ref() == Some(f)))
-        .filter(|i| i.matches_search(&app.library_search))
-        .collect();
+    let items = app.visible_items();
 
     let content: El<'_> = if app.library.is_empty() {
         empty_state(
@@ -69,11 +70,77 @@ pub fn view(app: &Cinder) -> El<'_> {
     if show_rail {
         body = body.push(rail(app));
     }
-    body = body.push(container(content).width(Length::Fill).height(Length::Fill));
+    let mut main = Column::new().spacing(skin.sp(1.5)).width(Length::Fill).height(Length::Fill);
+    if let Some(bar) = undo_bar(app) {
+        main = main.push(bar);
+    }
+    if !app.marked.is_empty() {
+        main = main.push(bulk_bar(app));
+    }
+    body = body.push(main.push(container(content).width(Length::Fill).height(Length::Fill)));
     if let Some(item) = app.selected_item() {
         body = body.push(details(app, item));
     }
     column![header, body].spacing(skin.sp(2.5)).into()
+}
+
+// ---- bulk actions ----------------------------------------------------------------------
+
+/// Shown while several captures are selected: what can be done to all.
+fn bulk_bar(app: &Cinder) -> El<'_> {
+    let skin = app.skin;
+    let n = app.marked.len();
+    let marked: Vec<&LibraryItem> = app.library.iter().filter(|i| app.marked.contains(&i.path)).collect();
+    let bytes: u64 = marked.iter().map(|i| i.bytes).sum();
+    let all_starred = !marked.is_empty() && marked.iter().all(|i| i.starred);
+    let videos = marked.iter().filter(|i| i.is_video()).count();
+    let mut folder_opts = vec!["No folder".to_string()];
+    folder_opts.extend(app.folders.iter().cloned());
+    let r = row![
+        icon(Icon::CircleCheck, 16.0, skin.accent),
+        column![
+            text(format!("{n} selected")).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)),
+            text(format!("{} · Ctrl click to add or remove, Shift click for a run", human_bytes(bytes))).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+        ]
+        .spacing(1),
+        space::horizontal(),
+        button(skin, Kind::Quiet, Some(Icon::Star), if all_starred { "Unstar" } else { "Star" }, Some(Message::BulkStar(!all_starred)), Size::Sm),
+        pick_list(folder_opts, None::<String>, |f| Message::BulkFolder((f != "No folder").then_some(f)))
+            .placeholder("Move to folder")
+            .text_size(skin.type_size(Type::Label))
+            .padding([6, 10])
+            .style(skin.pick())
+            .menu_style(skin.menu()),
+        button(skin, Kind::Quiet, Some(Icon::Film), "Add to Editor", (videos > 0).then_some(Message::BulkToEditor), Size::Sm),
+        button(skin, Kind::Danger, Some(Icon::Trash2), "Move to trash", Some(Message::BulkTrash), Size::Sm),
+        super::tooltip_key(skin, icon_button(skin, Icon::X, Some(Message::ClearMarks)), "Clear selection", "Esc"),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    container(r).padding([8, 12]).width(Length::Fill).style(skin.raised()).into()
+}
+
+/// After moving captures to the trash: a way to put them back.
+fn undo_bar(app: &Cinder) -> Option<El<'_>> {
+    let skin = app.skin;
+    let n = app.last_trashed.len();
+    if n == 0 {
+        return None;
+    }
+    let what = if n == 1 { library_name(&app.last_trashed[0].original) } else { format!("{n} captures") };
+    let r = row![
+        icon(Icon::Trash2, 15.0, skin.muted),
+        text(format!("Moved {what} to the trash")).size(skin.type_size(Type::Label)).width(Length::Fill),
+        super::tooltip_key(skin, button(skin, Kind::Secondary, Some(Icon::Undo2), "Undo", Some(Message::UndoTrash), Size::Sm), "Put it back", "Ctrl Z"),
+        icon_button(skin, Icon::X, Some(Message::DismissUndo)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    Some(container(r).padding([6, 12]).width(Length::Fill).style(skin.well()).into())
+}
+
+fn library_name(p: &std::path::Path) -> String {
+    crate::library::file_name(p)
 }
 
 // ---- left rail: kinds and folders -----------------------------------------------------
@@ -177,10 +244,16 @@ fn grid<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
 
 fn card<'a>(app: &'a Cinder, item: &'a LibraryItem, thumb_h: f32) -> El<'a> {
     let skin = app.skin;
-    let selected = app.selected.as_ref() == Some(&item.path);
+    let marked = app.marked.contains(&item.path);
+    let selected = marked || app.selected.as_ref() == Some(&item.path);
     let meta = meta_line(item);
+    let picture: El<'a> = if marked {
+        stack![thumb(app, item, thumb_h, skin.radius), container(check_badge(app)).padding(8).align_bottom(thumb_h)].into()
+    } else {
+        thumb(app, item, thumb_h, skin.radius)
+    };
     let body = column![
-        thumb(app, item, thumb_h, skin.radius),
+        picture,
         column![
             text(item.display_title().to_string()).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).wrapping(iced::widget::text::Wrapping::None),
             text(meta).size(skin.type_size(Type::Caption)).style(skin.muted_text()).wrapping(iced::widget::text::Wrapping::None),
@@ -199,6 +272,15 @@ fn card<'a>(app: &'a Cinder, item: &'a LibraryItem, thumb_h: f32) -> El<'a> {
         .speed(skin.motion)
         .style(skin.tile_i());
     container(with_menu(tile, MenuTarget::LibraryItem(item.path.clone()))).width(Length::FillPortion(1)).into()
+}
+
+/// The tick on a selected capture.
+fn check_badge(app: &Cinder) -> El<'_> {
+    let skin = app.skin;
+    container(icon(Icon::Check, 13.0, skin.on_accent))
+        .padding(4)
+        .style(move |_| iced::widget::container::Style { background: Some(skin.accent.into()), border: Border { radius: 999.0.into(), ..Border::default() }, ..Default::default() })
+        .into()
 }
 
 fn meta_line(item: &LibraryItem) -> String {
@@ -255,7 +337,7 @@ pub fn thumb<'a>(app: &'a Cinder, item: &'a LibraryItem, height: f32, radius: f3
 fn list<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
     let skin = app.skin;
     let head = row![
-        space::horizontal().width(112),
+        space::horizontal().width(145),
         text("Name").width(Length::FillPortion(5)),
         text("Game").width(Length::FillPortion(3)),
         text("Length").width(80),
@@ -267,9 +349,11 @@ fn list<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
     .padding([0, 10]);
     let head = container(head).style(move |_| iced::widget::container::Style { text_color: Some(skin.muted), ..Default::default() });
     let rows = items.into_iter().map(|item| {
-        let selected = app.selected.as_ref() == Some(&item.path);
+        let marked = app.marked.contains(&item.path);
+        let selected = marked || app.selected.as_ref() == Some(&item.path);
         let len = item.duration.map(|d| crate::app::fmt_duration(std::time::Duration::from_secs_f64(d))).unwrap_or_else(|| if item.is_video() { "…".into() } else { "—".into() });
         let r = row![
+            container(if marked { check_badge(app) } else { space::horizontal().width(21).into() }).width(21),
             container(thumb(app, item, 56.0, skin.r_sm())).width(100),
             row![
                 text(item.display_title().to_string()).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)),

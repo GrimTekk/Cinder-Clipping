@@ -71,6 +71,9 @@ pub struct EngineStatus {
     /// How much footage is in the buffer right now.
     pub buffered: Duration,
     pub buffer_target: Duration,
+    /// The buffer has reached its length and now slides: old footage
+    /// leaves as new arrives. Steady once set (cleared with the buffer).
+    pub buffer_full: bool,
     /// In RAM.
     pub buffer_bytes: u64,
     /// Spilled to disk.
@@ -88,10 +91,40 @@ pub struct EngineStatus {
     pub encoder: String,
     pub resolution: (u32, u32),
     pub fps: u32,
+    /// All memory the app is using (resident set), for the UI.
+    pub app_memory: u64,
 }
 
-/// Peak levels per track, 0.0 to 1.0: master, game, mic, comms.
-pub type TrackLevels = [f32; 4];
+/// Resident memory of this process, from `/proc/self/statm`.
+pub fn process_memory() -> u64 {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()))
+        .map(|pages| pages * page)
+        .unwrap_or(0)
+}
+
+/// One meter reading over the last ~30 ms, linear 0.0 to 1.0.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Level {
+    /// Highest sample.
+    pub peak: f32,
+    /// Root mean square: how loud it sounds, steadier than the peak.
+    pub rms: f32,
+}
+
+/// Levels for the meters.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TrackLevels {
+    /// What each track records: master, game, mic, comms. The mic track is
+    /// after gain, suppression, the gate and mute, so it reads silent when
+    /// gated or muted, exactly like the file.
+    pub tracks: [Level; 4],
+    /// The microphone as it comes in (after gain, before suppression, the
+    /// gate and mute), for setting the gate threshold.
+    pub mic_input: Level,
+}
 
 #[derive(Debug, Clone)]
 pub enum Event {

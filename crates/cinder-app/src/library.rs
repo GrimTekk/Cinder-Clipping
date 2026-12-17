@@ -393,7 +393,7 @@ pub fn run_cleanup(config: &Config, items: &[LibraryItem]) -> Vec<String> {
     let mut removed = Vec::new();
     for (id, _reason) in cleanup::plan(&stored, rules, SystemTime::now()) {
         let item = &items[id as usize];
-        let res = if rules.use_trash { move_to_trash(&item.path) } else { std::fs::remove_file(&item.path) };
+        let res = if rules.use_trash { move_to_trash(&item.path).map(|_| ()) } else { std::fs::remove_file(&item.path) };
         match res {
             Ok(()) => removed.push(item.name.clone()),
             Err(e) => tracing::warn!("cleanup could not remove {}: {e}", item.path.display()),
@@ -402,13 +402,41 @@ pub fn run_cleanup(config: &Config, items: &[LibraryItem]) -> Vec<String> {
     removed
 }
 
+/// A file moved to the trash, with what's needed to put it back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trashed {
+    pub original: PathBuf,
+    pub file: PathBuf,
+    pub info: PathBuf,
+}
+
+/// Put a trashed file back where it was. Fails rather than overwrite a new
+/// file of the same name.
+pub fn restore_from_trash(t: &Trashed) -> std::io::Result<()> {
+    if t.original.exists() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} exists again", t.original.display())));
+    }
+    if let Some(dir) = t.original.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if std::fs::rename(&t.file, &t.original).is_err() {
+        std::fs::copy(&t.file, &t.original)?;
+        std::fs::remove_file(&t.file)?;
+    }
+    let _ = std::fs::remove_file(&t.info);
+    Ok(())
+}
+
 /// Move a file to the freedesktop trash (`~/.local/share/Trash`).
-pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
+pub fn move_to_trash(path: &Path) -> std::io::Result<Trashed> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .ok_or_else(|| std::io::Error::other("no home directory"))?;
-    let trash = data.join("Trash");
+    move_to_trash_in(path, &data.join("Trash"))
+}
+
+fn move_to_trash_in(path: &Path, trash: &Path) -> std::io::Result<Trashed> {
     let files = trash.join("files");
     let info = trash.join("info");
     std::fs::create_dir_all(&files)?;
@@ -422,6 +450,7 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
     }
     let abs = std::fs::canonicalize(path)?;
     let when = chrono_like_now();
+    let done = Trashed { original: abs.clone(), file: files.join(&target), info: info.join(format!("{target}.trashinfo")) };
     std::fs::write(
         info.join(format!("{target}.trashinfo")),
         format!("[Trash Info]\nPath={}\nDeletionDate={when}\n", percent_encode(&abs.to_string_lossy())),
@@ -431,7 +460,7 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
         std::fs::copy(path, files.join(&target))?;
         std::fs::remove_file(path)?;
     }
-    Ok(())
+    Ok(done)
 }
 
 fn percent_encode(s: &str) -> String {
@@ -521,6 +550,29 @@ pub fn reveal(path: &Path) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn trashed_files_can_be_put_back() {
+        let dir = std::env::temp_dir().join(format!("cinder-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("clips")).unwrap();
+        let clip = dir.join("clips/a b.mkv");
+        std::fs::write(&clip, b"x").unwrap();
+        let t = move_to_trash_in(&clip, &dir.join("Trash")).unwrap();
+        assert!(!clip.exists() && t.file.exists() && t.info.exists());
+        assert!(std::fs::read_to_string(&t.info).unwrap().contains("a%20b.mkv"));
+        // A second file of the same name gets its own trash entry.
+        std::fs::write(&clip, b"y").unwrap();
+        let t2 = move_to_trash_in(&clip, &dir.join("Trash")).unwrap();
+        assert_ne!(t.file, t2.file);
+        restore_from_trash(&t).unwrap();
+        assert_eq!(std::fs::read(&clip).unwrap(), b"x");
+        assert!(!t.info.exists());
+        // Never over a file that's back in its place.
+        assert!(restore_from_trash(&t2).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

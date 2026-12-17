@@ -162,7 +162,11 @@ pub fn start_mixer(
             let mut mic = vec![0f32; n];
             let mut comms = vec![0f32; n];
             let mut master = vec![0f32; n];
-            let mut peaks = [0f32; 4];
+            // Meter accumulators: peak and sum of squares per track, plus
+            // the raw mic input; sent about 33 times a second.
+            let mut peaks = [0f32; 5];
+            let mut squares = [0f64; 5];
+            let mut metered: usize = 0;
             let mut chunks: u64 = 0;
             let start = Instant::now();
             let start_us = epoch.elapsed().as_micros() as i64;
@@ -182,10 +186,21 @@ pub fn start_mixer(
                         Track::Master => {}
                     }
                 }
+                let metering = controls.metering.load(Ordering::Relaxed);
+                let g = controls.mic_gain_milli.load(Ordering::Relaxed) as f32 / 1000.0;
+                if metering {
+                    // The mic as it arrives (after gain), so the gate can be
+                    // set by eye even while muted or gated.
+                    let (p, sq) = mic.iter().fold((0f32, 0f64), |(p, sq), s| {
+                        let v = s * g;
+                        (p.max(v.abs()), sq + (v as f64) * (v as f64))
+                    });
+                    peaks[4] = peaks[4].max(p.min(1.0));
+                    squares[4] += sq;
+                }
                 if controls.mic_muted.load(Ordering::Relaxed) {
                     mic.iter_mut().for_each(|s| *s = 0.0);
                 } else {
-                    let g = controls.mic_gain_milli.load(Ordering::Relaxed) as f32 / 1000.0;
                     mic.iter_mut().for_each(|s| *s *= g);
                     // Suppression can be switched on and off live; the model
                     // is only kept while it is in use.
@@ -225,14 +240,21 @@ pub fn start_mixer(
                     break;
                 }
 
-                if controls.metering.load(Ordering::Relaxed) {
-                    for (p, b) in peaks.iter_mut().zip([&master, &game, &mic, &comms]) {
-                        *p = p.max(b.iter().fold(0f32, |a, s| a.max(s.abs())));
+                if metering {
+                    for (i, b) in [&master, &game, &mic, &comms].into_iter().enumerate() {
+                        let (p, sq) = b.iter().fold((0f32, 0f64), |(p, sq), s| (p.max(s.abs()), sq + (*s as f64) * (*s as f64)));
+                        peaks[i] = peaks[i].max(p.min(1.0));
+                        squares[i] += sq;
                     }
+                    metered += n;
                     // ~33 updates a second is plenty for meters.
-                    if chunks.is_multiple_of(3) {
-                        let _ = tx.send(EngineMsg::Levels(peaks));
-                        peaks = [0.0; 4];
+                    if chunks.is_multiple_of(3) && metered > 0 {
+                        let level = |i: usize| crate::protocol::Level { peak: peaks[i], rms: ((squares[i] / metered as f64).sqrt() as f32).min(1.0) };
+                        let levels = crate::protocol::TrackLevels { tracks: [level(0), level(1), level(2), level(3)], mic_input: level(4) };
+                        let _ = tx.send(EngineMsg::Levels(levels));
+                        peaks = [0.0; 5];
+                        squares = [0.0; 5];
+                        metered = 0;
                     }
                 }
                 chunks += 1;

@@ -134,6 +134,32 @@ pub enum LibraryFilter {
     Starred,
 }
 
+/// The order the Library lists captures in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibrarySort {
+    Newest,
+    Oldest,
+    Largest,
+    Longest,
+    Name,
+}
+
+impl LibrarySort {
+    pub const ALL: [LibrarySort; 5] = [LibrarySort::Newest, LibrarySort::Oldest, LibrarySort::Largest, LibrarySort::Longest, LibrarySort::Name];
+}
+
+impl fmt::Display for LibrarySort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            LibrarySort::Newest => "Newest first",
+            LibrarySort::Oldest => "Oldest first",
+            LibrarySort::Largest => "Largest first",
+            LibrarySort::Longest => "Longest first",
+            LibrarySort::Name => "Name",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibraryLayout {
     Grid,
@@ -213,32 +239,62 @@ impl Toast {
     pub const LIFETIME: Duration = Duration::from_millis(3500);
 }
 
-/// Smoothed meter level with peak hold.
+/// One audio meter, with meter ballistics so it reads smoothly instead of
+/// jumping with every 30 ms reading. Everything is in bar units (0.0 to 1.0
+/// along a -60..0 dB scale, see `views::meter`), which is how loudness is
+/// heard, so a quiet voice and a loud game both move it evenly.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Meter {
+    /// Where the bar is drawn.
     pub level: f32,
+    target: f32,
+    /// Peak-hold tick.
     pub peak: f32,
-    pub peak_age: f32,
+    peak_age: f32,
+    /// The number shown, in dB; refreshed a few times a second so it can
+    /// be read.
+    pub readout_db: f32,
+    readout_age: f32,
 }
 
 impl Meter {
-    fn feed(&mut self, target: f32) {
-        // Fast attack, handled per event; release happens in `decay`.
-        if target > self.level {
-            self.level = target;
-        }
-        if target >= self.peak {
-            self.peak = target;
+    /// Rise fast (but not instantly) and fall slowly, like a desk meter.
+    const ATTACK_S: f32 = 0.045;
+    const RELEASE_S: f32 = 0.30;
+    const PEAK_HOLD_S: f32 = 1.0;
+    const PEAK_FALL_PER_S: f32 = 0.35;
+
+    fn feed(&mut self, l: cinder_engine::Level) {
+        use crate::views::meter::bar_fraction;
+        // RMS is how loud it sounds; +3 dB so a full-scale tone reads 0 dB.
+        self.target = bar_fraction(l.rms * std::f32::consts::SQRT_2);
+        let p = bar_fraction(l.peak);
+        if p >= self.peak {
+            self.peak = p;
             self.peak_age = 0.0;
         }
     }
 
     fn decay(&mut self, dt: f32) {
-        self.level = (self.level - dt * 1.6).max(0.0);
-        self.peak_age += dt;
-        if self.peak_age > 1.0 {
-            self.peak = (self.peak - dt * 0.8).max(self.level);
+        let tau = if self.target > self.level { Self::ATTACK_S } else { Self::RELEASE_S };
+        self.level += (self.target - self.level) * (1.0 - (-dt / tau).exp());
+        if self.level < 0.002 && self.target <= 0.0 {
+            self.level = 0.0;
         }
+        self.peak_age += dt;
+        if self.peak_age > Self::PEAK_HOLD_S {
+            self.peak = (self.peak - dt * Self::PEAK_FALL_PER_S).max(self.level);
+        }
+        self.readout_age += dt;
+        if self.readout_age >= 0.25 {
+            self.readout_age = 0.0;
+            self.readout_db = crate::views::meter::fraction_to_db(self.level);
+        }
+    }
+
+    /// No signal and nothing left to animate.
+    pub fn idle(&self) -> bool {
+        self.level <= 0.001 && self.peak <= 0.001 && self.target <= 0.0
     }
 }
 
@@ -275,6 +331,19 @@ pub enum Message {
     SetLibraryLayout(LibraryLayout),
     LibrarySearch(String),
     SelectItem(Option<PathBuf>),
+    SetLibrarySort(LibrarySort),
+    /// Select every capture in view (Ctrl A).
+    MarkAll,
+    ClearMarks,
+    BulkStar(bool),
+    BulkFolder(Option<String>),
+    BulkTrash,
+    BulkToEditor,
+    /// Put back what was last moved to the trash.
+    UndoTrash,
+    DismissUndo,
+    /// Modifier keys, so a click knows about Ctrl and Shift.
+    Modifiers(iced::keyboard::Modifiers),
     MetaEdited(MetaField, String),
     SaveMeta,
     RenameDraft(String),
@@ -358,7 +427,8 @@ pub struct Cinder {
 
     pub engine: Option<EngineHandle>,
     pub status: EngineStatus,
-    pub meters: [Meter; 4],
+    /// Master, game, mic, comms, and (index 4) the raw mic input.
+    pub meters: [Meter; 5],
 
     pub toasts: Vec<Toast>,
     next_toast: u64,
@@ -392,6 +462,14 @@ pub struct Cinder {
     pub library_layout: LibraryLayout,
     pub library_search: String,
     pub selected: Option<PathBuf>,
+    /// Captures selected together (Ctrl or Shift click) for bulk actions.
+    pub marked: std::collections::BTreeSet<PathBuf>,
+    /// Where a Shift click's range starts.
+    mark_anchor: Option<PathBuf>,
+    pub library_sort: LibrarySort,
+    /// What the last trash action moved, for Undo.
+    pub last_trashed: Vec<library::Trashed>,
+    pub mods: iced::keyboard::Modifiers,
     pub meta_draft: library::Meta,
     pub rename_draft: String,
     pub new_folder: Option<String>,
@@ -455,6 +533,11 @@ impl Cinder {
             library_layout: LibraryLayout::Grid,
             library_search: String::new(),
             selected: None,
+            marked: Default::default(),
+            mark_anchor: None,
+            library_sort: LibrarySort::Newest,
+            last_trashed: Vec::new(),
+            mods: Default::default(),
             meta_draft: Default::default(),
             rename_draft: String::new(),
             new_folder: None,
@@ -466,6 +549,7 @@ impl Cinder {
             ipc_socket: None,
         };
         app.hotkeys_live = app.config.hotkeys.clone();
+        crate::editor::apply_listen(&app.config);
         if let Some(e) = load_error {
             app.toast(ToastKind::Error, "Settings file has an error", &format!("{e}. Using defaults; your file was not changed."), None);
         }
@@ -584,6 +668,56 @@ impl Cinder {
         Task::batch(tasks)
     }
 
+    /// The captures the Library shows: filtered by kind, folder and search,
+    /// in the chosen order.
+    pub fn visible_items(&self) -> Vec<&LibraryItem> {
+        let mut items: Vec<&LibraryItem> = self
+            .library
+            .iter()
+            .filter(|i| self.library_filter.matches(i))
+            .filter(|i| self.library_folder.as_ref().is_none_or(|f| i.folder.as_ref() == Some(f)))
+            .filter(|i| i.matches_search(&self.library_search))
+            .collect();
+        match self.library_sort {
+            LibrarySort::Newest => items.sort_by_key(|i| std::cmp::Reverse(i.modified)),
+            LibrarySort::Oldest => items.sort_by_key(|i| i.modified),
+            LibrarySort::Largest => items.sort_by_key(|i| std::cmp::Reverse(i.bytes)),
+            LibrarySort::Longest => items.sort_by(|a, b| b.duration.unwrap_or(0.0).total_cmp(&a.duration.unwrap_or(0.0))),
+            LibrarySort::Name => items.sort_by_key(|i| i.display_title().to_lowercase()),
+        }
+        items
+    }
+
+    /// Bulk actions apply to the marked captures, or the open one.
+    fn targets(&self) -> Vec<PathBuf> {
+        if self.marked.is_empty() { self.selected.iter().cloned().collect() } else { self.marked.iter().cloned().collect() }
+    }
+
+    fn trash(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
+        if paths.is_empty() {
+            return Task::none();
+        }
+        let mut moved = Vec::new();
+        let mut failed = Vec::new();
+        for p in &paths {
+            match library::move_to_trash(p) {
+                Ok(t) => moved.push(t),
+                Err(e) => failed.push(format!("{}: {e}", library::file_name(p))),
+            }
+        }
+        if self.selected.as_ref().is_some_and(|s| paths.contains(s)) {
+            self.selected = None;
+        }
+        self.marked.clear();
+        if !moved.is_empty() {
+            self.last_trashed = moved;
+        }
+        if !failed.is_empty() {
+            self.toast(ToastKind::Error, "Could not move to trash", &failed.join("\n"), None);
+        }
+        self.refresh_library()
+    }
+
     pub fn selected_item(&self) -> Option<&LibraryItem> {
         let sel = self.selected.as_ref()?;
         self.library.iter().find(|i| &i.path == sel)
@@ -604,7 +738,7 @@ impl Cinder {
         let (state, headline) = match s.recording {
             RecordingState::Recording => (tray::TrayState::Recording, format!("Recording {}", fmt_duration(s.recording_elapsed))),
             RecordingState::Paused => (tray::TrayState::Paused, format!("Paused at {}", fmt_duration(s.recording_elapsed))),
-            RecordingState::Idle if s.replay_enabled => (tray::TrayState::Buffering, format!("Replay ready · {}", fmt_duration(s.buffered))),
+            RecordingState::Idle if s.replay_enabled => (tray::TrayState::Buffering, format!("Replay ready · {}", fmt_duration(buffer_shown(s)))),
             RecordingState::Idle => (tray::TrayState::Idle, "Replay buffer off".into()),
         };
         tray::publish(tray::TrayView {
@@ -623,7 +757,7 @@ impl Cinder {
         self.theme = self.skin.iced_theme(&def.name);
     }
 
-    fn save_config(&mut self) {
+    pub(crate) fn save_config(&mut self) {
         if let Err(e) = self.config.save(&self.config_path) {
             self.toast(ToastKind::Error, "Could not save settings", &e.to_string(), None);
         }
@@ -637,7 +771,8 @@ impl Cinder {
                 || self.page_anim.is_animating(now)
                 || self.drawers.values().any(|d| d.is_animating(now))
                 || !self.toasts.is_empty()
-                || self.meters.iter().any(|m| m.level > 0.001 || m.peak > 0.001)
+                || self.meters.iter().any(|m| !m.idle())
+                || (self.tab == Tab::Editor && self.editor.is_playing())
                 || self.status.recording == RecordingState::Recording)
     }
 
@@ -696,6 +831,7 @@ impl Cinder {
                 for m in &mut self.meters {
                     m.decay(dt);
                 }
+                self.editor.tick(now);
                 for t in &mut self.toasts {
                     if t.visible.value() && now.duration_since(t.born) > Toast::LIFETIME {
                         t.visible.go_mut(false, now);
@@ -709,6 +845,9 @@ impl Cinder {
                 self.menu = None;
                 if tab != self.tab {
                     self.page_anim = Animation::new(false).duration(self.skin.ms(240)).easing(Easing::EaseOutCubic).go(true, self.now);
+                    if self.tab == Tab::Library {
+                        self.marked.clear();
+                    }
                     if self.tab == Tab::Editor {
                         // Leaving the Editor stops playback and frees its
                         // decoders and frames; they come back on return.
@@ -809,6 +948,8 @@ impl Cinder {
                     if self.selected.as_ref().is_some_and(|p| !self.library.iter().any(|i| &i.path == p)) {
                         self.selected = None;
                     }
+                    let lib = &self.library;
+                    self.marked.retain(|p| lib.iter().any(|i| &i.path == p));
                     self.thumbs.retain(|p, _| snap_contains(&self.library, p));
                     if !snap.removed.is_empty() {
                         let body = format!("{} file(s) removed by your storage rules.", snap.removed.len());
@@ -829,10 +970,83 @@ impl Cinder {
             }
             Message::SetLibraryLayout(l) => self.library_layout = l,
             Message::LibrarySearch(q) => self.library_search = q,
+            Message::SelectItem(Some(p)) if self.mods.control() || self.mods.shift() => {
+                // Ctrl click toggles one; Shift click takes the run from the
+                // last one clicked. The open item joins the selection.
+                if self.marked.is_empty()
+                    && let Some(open) = self.selected.clone() {
+                        self.marked.insert(open);
+                    }
+                let anchor = self.mark_anchor.clone().or_else(|| self.selected.clone());
+                if self.mods.shift()
+                    && let Some(a) = anchor {
+                        let order: Vec<PathBuf> = self.visible_items().iter().map(|i| i.path.clone()).collect();
+                        if let (Some(x), Some(y)) = (order.iter().position(|q| *q == a), order.iter().position(|q| *q == p)) {
+                            self.marked.extend(order[x.min(y)..=x.max(y)].iter().cloned());
+                        } else {
+                            self.marked.insert(p.clone());
+                        }
+                    } else if !self.marked.remove(&p) {
+                        self.marked.insert(p.clone());
+                        self.mark_anchor = Some(p);
+                    }
+                // Details of one capture make no sense for several.
+                if self.marked.len() > 1 {
+                    self.selected = None;
+                }
+            }
             Message::SelectItem(p) => {
+                self.marked.clear();
+                self.mark_anchor = p.clone();
                 let same = p.is_some() && p == self.selected;
                 self.select(if same { None } else { p });
             }
+            Message::SetLibrarySort(s) => self.library_sort = s,
+            Message::MarkAll => {
+                let all: Vec<PathBuf> = self.visible_items().iter().map(|i| i.path.clone()).collect();
+                self.marked = all.into_iter().collect();
+                self.selected = None;
+            }
+            Message::ClearMarks => self.marked.clear(),
+            Message::Modifiers(m) => self.mods = m,
+            Message::BulkStar(starred) => {
+                let paths = self.targets();
+                for item in self.library.iter_mut().filter(|i| paths.contains(&i.path)) {
+                    item.starred = starred;
+                }
+                return self.library_op(move |db| paths.iter().try_for_each(|p| library::set_starred(db, p, starred)).map_err(|e| e.to_string()));
+            }
+            Message::BulkFolder(folder) => {
+                let paths = self.targets();
+                return self.library_op(move |db| paths.iter().try_for_each(|p| library::set_folder(db, p, folder.as_deref())).map_err(|e| e.to_string()));
+            }
+            Message::BulkTrash => {
+                let paths = self.targets();
+                return self.trash(paths);
+            }
+            Message::BulkToEditor => {
+                let videos: Vec<PathBuf> = self.library.iter().filter(|i| i.is_video() && (self.marked.contains(&i.path) || (self.marked.is_empty() && self.selected.as_ref() == Some(&i.path)))).map(|i| i.path.clone()).collect();
+                // In the Library's order, so clips land on the timeline as listed.
+                let order: Vec<PathBuf> = self.visible_items().iter().map(|i| i.path.clone()).filter(|p| videos.contains(p)).collect();
+                self.marked.clear();
+                return Task::batch([crate::editor::update(self, crate::editor::EdMsg::Picked(Ok(order))), self.update(Message::SelectTab(Tab::Editor))]);
+            }
+            Message::UndoTrash => {
+                let items = std::mem::take(&mut self.last_trashed);
+                if items.is_empty() {
+                    return Task::none();
+                }
+                let failed: Vec<String> = items.iter().filter_map(|t| library::restore_from_trash(t).err().map(|e| format!("{}: {e}", library::file_name(&t.original)))).collect();
+                let back = items.len() - failed.len();
+                if back > 0 {
+                    self.toast(ToastKind::Info, "Restored from trash", &format!("{back} item{} put back", if back == 1 { "" } else { "s" }), None);
+                }
+                if !failed.is_empty() {
+                    self.toast(ToastKind::Error, "Could not restore", &failed.join("\n"), None);
+                }
+                return self.refresh_library();
+            }
+            Message::DismissUndo => self.last_trashed.clear(),
             Message::MetaEdited(field, v) => match field {
                 MetaField::Title => self.meta_draft.title = v,
                 MetaField::Game => self.meta_draft.game = v,
@@ -875,15 +1089,9 @@ impl Cinder {
                 return self.library_op(move |db| library::delete_folder(db, &name).map_err(|e| e.to_string()));
             }
             Message::TrashItem(path) => {
-                if self.selected.as_ref() == Some(&path) {
-                    self.selected = None;
-                }
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                match library::move_to_trash(&path) {
-                    Ok(()) => self.toast(ToastKind::Info, "Moved to trash", &name, None),
-                    Err(e) => self.toast(ToastKind::Error, "Could not move to trash", &e.to_string(), None),
-                }
-                return self.refresh_library();
+                // From a menu on one of several selected: all of them.
+                let paths = if self.marked.len() > 1 && self.marked.contains(&path) { self.marked.iter().cloned().collect() } else { vec![path] };
+                return self.trash(paths);
             }
             Message::ThumbReady(path, handle) => {
                 self.thumbs_pending.remove(&path);
@@ -927,6 +1135,30 @@ impl Cinder {
                 if let Some(action) = crate::hotkeys::match_in_window(&self.config.hotkeys, &key, mods) {
                     return self.fire_hotkey(action);
                 }
+                // Anywhere: Ctrl 1-5 for the pages.
+                if mods.control()
+                    && !mods.shift()
+                    && let Key::Character(c) = key.as_ref()
+                    && let Some(tab) = c.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| Tab::MAIN.get(i)) {
+                        return self.update(Message::SelectTab(*tab));
+                    }
+                if self.tab == Tab::Library {
+                    let msg = match (key.as_ref(), mods.control()) {
+                        (Key::Character("a"), true) => Message::MarkAll,
+                        (Key::Character("f"), true) => return iced::widget::operation::focus(crate::views::SEARCH_INPUT),
+                        (Key::Character("z"), true) => Message::UndoTrash,
+                        (Key::Named(Named::Escape), _) if !self.marked.is_empty() => Message::ClearMarks,
+                        (Key::Named(Named::Escape), _) => Message::SelectItem(None),
+                        (Key::Named(Named::Delete), _) => Message::BulkTrash,
+                        (Key::Named(Named::F5), _) => Message::RefreshLibrary,
+                        (Key::Named(Named::Enter), _) => match self.selected.clone() {
+                            Some(p) => Message::OpenPath(p),
+                            None => return Task::none(),
+                        },
+                        _ => return Task::none(),
+                    };
+                    return self.update(msg);
+                }
                 if self.tab != Tab::Editor {
                     return Task::none();
                 }
@@ -941,6 +1173,9 @@ impl Cinder {
                     (Key::Character("z"), true, false) => EdMsg::Undo,
                     (Key::Character("z"), true, true) | (Key::Character("y"), true, _) => EdMsg::Redo,
                     (Key::Character("d"), true, _) => EdMsg::Duplicate,
+                    (Key::Character("a"), true, _) => EdMsg::SelectAll,
+                    (Key::Named(Named::Escape), _, _) => EdMsg::Select(None),
+                    (Key::Character("m"), false, false) => EdMsg::ToggleListen,
                     (Key::Named(Named::ArrowLeft), _, false) => EdMsg::Step(-1.0),
                     (Key::Named(Named::ArrowRight), _, false) => EdMsg::Step(1.0),
                     (Key::Named(Named::ArrowLeft), _, true) => EdMsg::JumpCut(-1),
@@ -1179,7 +1414,7 @@ impl Cinder {
                 self.publish_tray();
             }
             Event::Levels(levels) => {
-                for (m, l) in self.meters.iter_mut().zip(levels) {
+                for (m, l) in self.meters.iter_mut().zip(levels.tracks.into_iter().chain([levels.mic_input])) {
                     m.feed(l);
                 }
             }
@@ -1239,6 +1474,7 @@ impl Cinder {
             }),
             iced::keyboard::listen().filter_map(|e| match e {
                 iced::keyboard::Event::KeyPressed { key, modifiers, repeat: false, .. } => Some(Message::KeyPressed(key, modifiers)),
+                iced::keyboard::Event::ModifiersChanged(m) => Some(Message::Modifiers(m)),
                 _ => None,
             }),
         ];
@@ -1335,7 +1571,78 @@ pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> +
     tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| Err(format!("worker stopped: {e}")))
 }
 
+/// The buffer length to show. Once the buffer is full it slides by whole
+/// keyframe intervals, so its exact length wobbles just under the limit;
+/// showing the limit then (it is what a saved clip holds, to within a
+/// second) keeps the display steady instead of ticking back and forth.
+pub fn buffer_shown(s: &EngineStatus) -> Duration {
+    if s.buffer_full { s.buffer_target } else { s.buffered.min(s.buffer_target) }
+}
+
 pub fn fmt_duration(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use super::Meter;
+    use cinder_engine::Level;
+
+    fn run(m: &mut Meter, secs: f32, mut level_at: impl FnMut(f32) -> f32, mut seen: impl FnMut(&Meter)) {
+        let dt = 1.0 / 60.0;
+        let mut t = 0.0;
+        while t < secs {
+            // Levels arrive about every 30 ms; the display ticks at 60 fps.
+            if (t / 0.03).fract() < dt / 0.03 {
+                let v = level_at(t);
+                m.feed(Level { peak: v, rms: v / std::f32::consts::SQRT_2 });
+            }
+            m.decay(dt);
+            seen(m);
+            t += dt;
+        }
+    }
+
+    #[test]
+    fn choppy_speech_moves_the_bar_smoothly() {
+        let mut m = Meter::default();
+        // Loud, silent, loud... every 60 ms: the raw level swings the bar
+        // nearly end to end.
+        let swing = |t: f32| if ((t / 0.06) as u32).is_multiple_of(2) { 0.5 } else { 0.0 };
+        run(&mut m, 1.0, swing, |_| {});
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        run(&mut m, 1.0, swing, |m| {
+            lo = lo.min(m.level);
+            hi = hi.max(m.level);
+        });
+        let raw = crate::views::meter::bar_fraction(0.5);
+        assert!(hi - lo < raw * 0.35, "bar jumps {lo}..{hi} for a raw swing of 0..{raw}");
+    }
+
+    #[test]
+    fn a_steady_tone_settles_and_silence_falls_back() {
+        let mut m = Meter::default();
+        run(&mut m, 0.4, |_| 0.5, |_| {});
+        let want = crate::views::meter::bar_fraction(0.5);
+        assert!((m.level - want).abs() < 0.01, "{} vs {want}", m.level);
+        assert!((m.peak - want).abs() < 0.01);
+        // The peak tick holds a second, then glides down.
+        run(&mut m, 4.0, |_| 0.0, |_| {});
+        assert!(m.idle(), "level {} peak {}", m.level, m.peak);
+    }
+
+    #[test]
+    fn the_number_changes_a_few_times_a_second_at_most() {
+        let mut m = Meter::default();
+        let mut last = m.readout_db;
+        let mut changes = 0;
+        run(&mut m, 2.0, |t| 0.1 + 0.4 * (t * 9.0).sin().abs(), |m| {
+            if m.readout_db != last {
+                changes += 1;
+                last = m.readout_db;
+            }
+        });
+        assert!(changes <= 9, "readout changed {changes} times in 2 s");
+    }
 }
