@@ -1,0 +1,157 @@
+# Cinder Capture
+
+A fast clipping, screen recording and editing app for Linux (Wayland),
+written in Rust with [Iced](https://iced.rs).
+
+- **Replay buffer**: always keeps the last 15 s to 30 min. Press a key and it is saved as a clip. The newest footage stays in RAM up to your limit, and older footage spills to disk instead of being dropped.
+- **Recording**: start and stop manually, or let Cinder record whole game sessions automatically.
+- **Screenshots** of a monitor, a region or a window, copied to the clipboard.
+- **Separate audio tracks** (Master, Game, Mic, Comms), with per-app isolation through PipeWire. The mic is off by default.
+- **Hardware encoding** with VAAPI on AMD and Intel and NVENC on NVIDIA, plus x264, x265 and SVT-AV1 in software. Up to 4K and 240 fps.
+- **Game detection** for Steam, Proton and Wine games, with per-game rules.
+- **Library** on SQLite: thumbnails, kinds and folders, search, stars, and editable title, game, tags and notes. One-click MKV to MP4, MP4 for sharing, or MOV, all without re-encoding.
+- **Timeline editor**: a video lane, one lane per audio track and a music lane. Split, reorder, trim, duplicate, 0.25x to 4x speed, import any video or audio, undo and redo, real-time preview, and export to H.264, HEVC or AV1 in MP4 or MKV, with separate tracks or one mix.
+- **Motion blur** on export: blends the frames inside each output frame's shutter (45° to 360°). Record with the Motion blur source preset (240 fps) for the smoothest result, or use Interpolated mode on any footage.
+- **Tray control centre** with live status and the actions you choose.
+- **Seven themes**, plus your own accent colour, corner radius, density, font size and motion settings.
+
+Status: **1.1.0-beta.1**. Everything above is built and covered by tests, and
+the editor, renderer and spill-to-disk buffer have been exercised on real
+files. Screen capture, hardware encoders and the portal hotkeys still need a
+run on real hardware: please run the doctor (below) and report what it says.
+
+## Install on Arch
+
+```sh
+sudo pacman -S --needed base-devel rust clang ffmpeg pipewire xdg-desktop-portal-hyprland slurp
+cd packaging/arch
+makepkg -si
+```
+
+Or run it straight from the source tree:
+
+```sh
+cargo run --release -p cinder-app
+```
+
+## First run
+
+1. Start **Cinder Capture** from your launcher, or run `cinder`.
+2. The first time the replay buffer starts, your desktop asks which screen to
+   share. Pick one and allow it to be remembered. Cinder keeps the permission,
+   so you are not asked again.
+3. Press **Alt+F10** to save the last 2 minutes.
+
+Closing the window keeps Cinder running in the tray. Use **Quit** in the tray
+menu to stop it.
+
+### Check your setup
+
+```sh
+cinder doctor              # GPUs, encoders, portals and folders
+cinder doctor --record 5   # also records 5 s of your screen to a test file
+```
+
+## Editing
+
+Open the **Editor** and add clips from your Library, import files, or drop
+them onto the window. Audio files land on the music lane at the playhead.
+
+| Key | Does |
+| --- | --- |
+| Space | Play or pause the preview (silent) |
+| S | Split the clip under the playhead |
+| Delete | Remove the selected clip |
+| Ctrl+D | Duplicate |
+| Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
+| ← → | Step one frame |
+| Shift+← → | Jump between cuts |
+| Ctrl+wheel | Zoom the timeline |
+
+Drag a clip to reorder it, drag its edges to trim, and drag music to place it.
+Edges and music snap to cuts and the playhead (toggle with Snap). The timeline
+saves itself as you work, so it is still there next time.
+
+Exports are saved in your Clips folder as `<first clip> (edit).mp4` and show
+up in the Library. Rendering uses the `ffmpeg` program from the same FFmpeg that
+Cinder links.
+
+## Hotkeys
+
+| Action | Default |
+| --- | --- |
+| Save clip | Alt+F10 |
+| Start or stop recording | Alt+F9 |
+| Pause or resume recording | Alt+F8 |
+| Screenshot | Alt+F12 |
+| Region screenshot | Alt+Shift+F12 |
+| Mic on or off | Alt+M |
+
+Cinder registers these through the desktop's GlobalShortcuts portal. On
+Hyprland you can bind them in your compositor instead. Settings > Hotkeys
+shows the exact lines; for example:
+
+```ini
+# ~/.config/hypr/hyprland.conf
+bind = ALT, F10, exec, cinder-ctl save-clip
+bind = ALT, F9, exec, cinder-ctl toggle-recording
+bind = ALT SHIFT, F12, exec, cinder-ctl screenshot-region
+```
+
+`cinder-ctl --help` lists every action, including `screenshot-window`,
+`toggle-replay`, `show` and `quit`.
+
+## Where things go
+
+| What | Where |
+| --- | --- |
+| Clips and edits | `~/Videos/Cinder/Clips` |
+| Sessions | `~/Videos/Cinder/Sessions` |
+| Screenshots | `~/Pictures/Cinder` |
+| Settings | `~/.config/cinder/config.toml` |
+| Your themes | `~/.config/cinder/themes/*.toml` |
+| Library database, editor timeline | `~/.local/share/cinder/` |
+| Thumbnails, spilled replay buffer | `~/.cache/cinder/` |
+
+All folders and file name templates can be changed in Settings > Storage.
+Spilled buffer files are deleted when Cinder closes.
+
+## Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `CINDER_SIM=1` | Use a built-in test pattern and test tones instead of real capture |
+| `CINDER_GPU=amd\|nvidia\|intel` | Override GPU detection |
+| `CINDER_VAAPI_DEVICE=/dev/dri/renderD129` | Pick a different VAAPI render node |
+| `CINDER_FFMPEG=/path/to/ffmpeg` | Render editor exports with a different ffmpeg |
+| `RUST_LOG=cinder=debug` | More logging |
+
+## Known limits in this beta
+
+- Capture copies frames through shared memory. Zero-copy DMA-BUF capture needs real GPU hardware to build and test, so it is not in this build.
+- Editor exports encode in software (x264, x265, SVT-AV1). Hardware export encoding is planned.
+- The editor preview is silent. Exports have full audio.
+- Window screenshots need Hyprland. Region screenshots work on any desktop with `slurp`.
+
+## Building and testing
+
+```sh
+sudo pacman -S clang ffmpeg pipewire   # headers come with the packages on Arch
+cargo test --workspace
+```
+
+The workspace has four crates:
+
+- `cinder-core`: config, presets, themes, file name templates, cleanup rules and the editor timeline. It has no system dependencies.
+- `cinder-engine`: capture, audio, encoders, the replay ring and its disk spill, muxing, the converter, thumbnails and waveforms, preview playback, timeline rendering, screenshots and game detection.
+- `cinder-app`: the Iced UI, tray, hotkeys, Library database and control socket. The binary is `cinder`.
+- `cinder-ctl`: a small client for scripts and compositor binds.
+
+## Credits
+
+- [Geist and Geist Mono](https://vercel.com/font) fonts, SIL Open Font License (`assets/fonts/OFL.txt`).
+- [Lucide](https://lucide.dev) icons, ISC License (`assets/icons/ui/LICENSE`).
+
+## License
+
+MIT

@@ -1,0 +1,621 @@
+//! The Library: a SQLite index of everything Cinder has captured, with the
+//! metadata people add (titles, games, tags, notes, folders, stars), plus
+//! thumbnails, safe deletion and a few formatting helpers.
+//!
+//! The files on disk stay the source of truth. Each refresh scans the
+//! capture folders, adds new files, forgets missing ones and keeps metadata
+//! for the rest. Video details (length, size, tracks) are probed once.
+
+use cinder_core::Config;
+use cinder_core::cleanup::{self, MediaKind, StoredItem};
+use rusqlite::{params, Connection};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LibraryItem {
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: MediaKind,
+    pub bytes: u64,
+    pub modified: SystemTime,
+    pub starred: bool,
+    pub title: String,
+    pub game: String,
+    pub tags: Vec<String>,
+    pub notes: String,
+    pub folder: Option<String>,
+    /// Filled in once the file has been probed.
+    pub duration: Option<f64>,
+    pub width: u32,
+    pub height: u32,
+    pub audio_tracks: u32,
+}
+
+impl LibraryItem {
+    /// The name to show: the title if one was given, else the file name
+    /// without its extension.
+    pub fn display_title(&self) -> &str {
+        if !self.title.trim().is_empty() {
+            return &self.title;
+        }
+        self.path.file_stem().and_then(|s| s.to_str()).unwrap_or(&self.name)
+    }
+
+    pub fn is_video(&self) -> bool {
+        matches!(self.kind, MediaKind::Clip | MediaKind::Session)
+    }
+
+    pub fn matches_search(&self, q: &str) -> bool {
+        let q = q.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        [self.name.as_str(), self.title.as_str(), self.game.as_str(), self.notes.as_str()]
+            .iter()
+            .any(|f| f.to_lowercase().contains(&q))
+            || self.tags.iter().any(|t| t.to_lowercase().contains(&q))
+    }
+}
+
+/// Fields the person can edit in the details panel.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Meta {
+    pub title: String,
+    pub game: String,
+    pub tags: String,
+    pub notes: String,
+}
+
+impl Meta {
+    pub fn of(item: &LibraryItem) -> Self {
+        Self { title: item.title.clone(), game: item.game.clone(), tags: item.tags.join(", "), notes: item.notes.clone() }
+    }
+}
+
+pub fn split_tags(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = s.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+    out.dedup();
+    out
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Totals {
+    pub clips: (u64, usize),
+    pub sessions: (u64, usize),
+    pub screenshots: (u64, usize),
+}
+
+impl Totals {
+    pub fn of(items: &[LibraryItem]) -> Self {
+        let mut t = Totals::default();
+        for i in items {
+            let slot = match i.kind {
+                MediaKind::Clip => &mut t.clips,
+                MediaKind::Session => &mut t.sessions,
+                MediaKind::Screenshot => &mut t.screenshots,
+                MediaKind::BufferTemp => continue,
+            };
+            slot.0 += i.bytes;
+            slot.1 += 1;
+        }
+        t
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.clips.0 + self.sessions.0 + self.screenshots.0
+    }
+
+    pub fn count(&self) -> usize {
+        self.clips.1 + self.sessions.1 + self.screenshots.1
+    }
+}
+
+const VIDEO_EXT: [&str; 4] = ["mkv", "mp4", "mov", "webm"];
+const IMAGE_EXT: [&str; 3] = ["png", "webp", "jpg"];
+
+fn kind_str(k: MediaKind) -> &'static str {
+    match k {
+        MediaKind::Clip => "clip",
+        MediaKind::Session => "session",
+        MediaKind::Screenshot => "screenshot",
+        MediaKind::BufferTemp => "temp",
+    }
+}
+
+fn kind_from(s: &str) -> MediaKind {
+    match s {
+        "session" => MediaKind::Session,
+        "screenshot" => MediaKind::Screenshot,
+        "temp" => MediaKind::BufferTemp,
+        _ => MediaKind::Clip,
+    }
+}
+
+// ---- database -------------------------------------------------------------------
+
+pub fn db_path() -> PathBuf {
+    Config::data_dir().join("library.db")
+}
+
+const SCHEMA_VERSION: i32 = 1;
+
+pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(3))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 1 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS media(
+                path TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                bytes INTEGER NOT NULL,
+                modified INTEGER NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                game TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                folder TEXT,
+                starred INTEGER NOT NULL DEFAULT 0,
+                duration REAL,
+                width INTEGER NOT NULL DEFAULT 0,
+                height INTEGER NOT NULL DEFAULT 0,
+                audio_tracks INTEGER NOT NULL DEFAULT 0,
+                added INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS media_modified ON media(modified DESC);
+            CREATE TABLE IF NOT EXISTS folders(name TEXT PRIMARY KEY, created INTEGER NOT NULL);",
+        )?;
+        // Carry stars over from the 1.0 stars.json.
+        for p in load_legacy_stars() {
+            conn.execute("UPDATE media SET starred = 1 WHERE path = ?1", params![p.to_string_lossy()])?;
+        }
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    Ok(conn)
+}
+
+fn secs(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+struct FileEntry {
+    path: PathBuf,
+    kind: MediaKind,
+    bytes: u64,
+    modified: SystemTime,
+}
+
+fn scan_dir(dir: &Path, kind: MediaKind, exts: &[&str], out: &mut Vec<FileEntry>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ok_ext = path.extension().and_then(|e| e.to_str()).is_some_and(|e| exts.contains(&e.to_ascii_lowercase().as_str()));
+        let Ok(meta) = entry.metadata() else { continue };
+        if !ok_ext || !meta.is_file() || path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+            continue;
+        }
+        out.push(FileEntry { kind, bytes: meta.len(), modified: meta.modified().unwrap_or(UNIX_EPOCH), path });
+    }
+}
+
+/// Scan the capture folders, bring the index up to date and return every
+/// item, newest first.
+pub fn sync(conn: &mut Connection, config: &Config) -> rusqlite::Result<Vec<LibraryItem>> {
+    let s = &config.storage;
+    let mut files = Vec::new();
+    scan_dir(&s.clips_dir, MediaKind::Clip, &VIDEO_EXT, &mut files);
+    if s.sessions_dir != s.clips_dir {
+        scan_dir(&s.sessions_dir, MediaKind::Session, &VIDEO_EXT, &mut files);
+    }
+    scan_dir(&s.screenshots_dir, MediaKind::Screenshot, &IMAGE_EXT, &mut files);
+
+    let tx = conn.transaction()?;
+    {
+        let now = secs(SystemTime::now());
+        let mut upsert = tx.prepare(
+            "INSERT INTO media(path, kind, bytes, modified, added) VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(path) DO UPDATE SET kind = excluded.kind,
+                 duration = CASE WHEN media.bytes != excluded.bytes OR media.modified != excluded.modified THEN NULL ELSE media.duration END,
+                 bytes = excluded.bytes, modified = excluded.modified",
+        )?;
+        for f in &files {
+            upsert.execute(params![f.path.to_string_lossy(), kind_str(f.kind), f.bytes as i64, secs(f.modified), now])?;
+        }
+        // Forget files that are gone.
+        let present: BTreeSet<String> = files.iter().map(|f| f.path.to_string_lossy().into_owned()).collect();
+        let known: Vec<String> = tx.prepare("SELECT path FROM media")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let mut del = tx.prepare("DELETE FROM media WHERE path = ?1")?;
+        for p in known.iter().filter(|p| !present.contains(*p)) {
+            del.execute(params![p])?;
+        }
+    }
+    tx.commit()?;
+    items(conn)
+}
+
+pub fn items(conn: &Connection) -> rusqlite::Result<Vec<LibraryItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT path, kind, bytes, modified, starred, title, game, tags, notes, folder, duration, width, height, audio_tracks
+         FROM media ORDER BY modified DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let path = PathBuf::from(r.get::<_, String>(0)?);
+        let tags: String = r.get(7)?;
+        Ok(LibraryItem {
+            name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            kind: kind_from(&r.get::<_, String>(1)?),
+            bytes: r.get::<_, i64>(2)? as u64,
+            modified: UNIX_EPOCH + Duration::from_secs(r.get::<_, i64>(3)?.max(0) as u64),
+            starred: r.get::<_, i64>(4)? != 0,
+            title: r.get(5)?,
+            game: r.get(6)?,
+            tags: split_tags(&tags),
+            notes: r.get(8)?,
+            folder: r.get(9)?,
+            duration: r.get(10)?,
+            width: r.get::<_, i64>(11)? as u32,
+            height: r.get::<_, i64>(12)? as u32,
+            audio_tracks: r.get::<_, i64>(13)? as u32,
+            path,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn set_meta(conn: &Connection, path: &Path, m: &Meta) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE media SET title = ?2, game = ?3, tags = ?4, notes = ?5 WHERE path = ?1",
+        params![path.to_string_lossy(), m.title.trim(), m.game.trim(), split_tags(&m.tags).join(", "), m.notes],
+    )?;
+    Ok(())
+}
+
+pub fn set_starred(conn: &Connection, path: &Path, starred: bool) -> rusqlite::Result<()> {
+    conn.execute("UPDATE media SET starred = ?2 WHERE path = ?1", params![path.to_string_lossy(), starred as i64])?;
+    Ok(())
+}
+
+pub fn set_game_if_empty(conn: &Connection, path: &Path, game: &str) -> rusqlite::Result<()> {
+    conn.execute("UPDATE media SET game = ?2 WHERE path = ?1 AND game = ''", params![path.to_string_lossy(), game])?;
+    Ok(())
+}
+
+pub fn set_folder(conn: &Connection, path: &Path, folder: Option<&str>) -> rusqlite::Result<()> {
+    conn.execute("UPDATE media SET folder = ?2 WHERE path = ?1", params![path.to_string_lossy(), folder])?;
+    Ok(())
+}
+
+pub fn set_probe(conn: &Connection, path: &Path, info: &cinder_engine::media::thumbs::MediaInfo) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE media SET duration = ?2, width = ?3, height = ?4, audio_tracks = ?5 WHERE path = ?1",
+        params![path.to_string_lossy(), info.duration, info.width as i64, info.height as i64, info.audio_tracks as i64],
+    )?;
+    Ok(())
+}
+
+pub fn folders(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    conn.prepare("SELECT name FROM folders ORDER BY name COLLATE NOCASE")?.query_map([], |r| r.get(0))?.collect()
+}
+
+pub fn add_folder(conn: &Connection, name: &str) -> rusqlite::Result<()> {
+    let name = name.trim();
+    if !name.is_empty() {
+        conn.execute("INSERT OR IGNORE INTO folders(name, created) VALUES(?1, ?2)", params![name, secs(SystemTime::now())])?;
+    }
+    Ok(())
+}
+
+pub fn delete_folder(conn: &Connection, name: &str) -> rusqlite::Result<()> {
+    conn.execute("UPDATE media SET folder = NULL WHERE folder = ?1", params![name])?;
+    conn.execute("DELETE FROM folders WHERE name = ?1", params![name])?;
+    Ok(())
+}
+
+/// Rename a file on disk and keep its metadata.
+pub fn rename_file(conn: &Connection, path: &Path, new_stem: &str) -> Result<PathBuf, String> {
+    let stem = cinder_core::template::sanitize(new_stem.trim());
+    if stem.is_empty() {
+        return Err("The name can't be empty.".into());
+    }
+    let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let target = path.with_file_name(if ext.is_empty() { stem } else { format!("{stem}.{ext}") });
+    if target == path {
+        return Ok(target);
+    }
+    if target.exists() {
+        return Err("A file with that name already exists.".into());
+    }
+    std::fs::rename(path, &target).map_err(|e| e.to_string())?;
+    conn.execute("UPDATE media SET path = ?2 WHERE path = ?1", params![path.to_string_lossy(), target.to_string_lossy()])
+        .map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
+// ---- thumbnails ---------------------------------------------------------------------
+
+/// Height of cached thumbnails, in pixels.
+pub const THUMB_H: u32 = 216;
+
+fn thumb_cache_path(item: &LibraryItem) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    item.path.hash(&mut h);
+    item.bytes.hash(&mut h);
+    secs(item.modified).hash(&mut h);
+    Config::cache_dir().join("thumbs").join(format!("{:016x}.png", h.finish()))
+}
+
+/// RGBA thumbnail for an item, from the cache or freshly made.
+pub fn thumbnail(item: &LibraryItem) -> Option<(u32, u32, Vec<u8>)> {
+    let cache = thumb_cache_path(item);
+    if let Ok(img) = image::open(&cache) {
+        let img = img.to_rgba8();
+        return Some((img.width(), img.height(), img.into_raw()));
+    }
+    let (w, h, rgba) = if item.is_video() {
+        let t = cinder_engine::media::thumbs::poster(&item.path, THUMB_H).ok()?;
+        (t.width, t.height, t.rgba)
+    } else {
+        let img = image::open(&item.path).ok()?;
+        let img = img.resize(THUMB_H * 4, THUMB_H, image::imageops::FilterType::Triangle).to_rgba8();
+        (img.width(), img.height(), img.into_raw())
+    };
+    if let Some(dir) = cache.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Some(buf) = image::RgbaImage::from_raw(w, h, rgba.clone()) {
+        let _ = buf.save(&cache);
+    }
+    Some((w, h, rgba))
+}
+
+fn legacy_stars_path() -> PathBuf {
+    Config::config_dir().join("stars.json")
+}
+
+fn load_legacy_stars() -> BTreeSet<PathBuf> {
+    std::fs::read_to_string(legacy_stars_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+pub fn run_cleanup(config: &Config, items: &[LibraryItem]) -> Vec<String> {
+    let stored: Vec<StoredItem> = items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| StoredItem { id: i as u64, kind: it.kind, bytes: it.bytes, created: it.modified, starred: it.starred })
+        .collect();
+    let rules = &config.storage.cleanup;
+    let mut removed = Vec::new();
+    for (id, _reason) in cleanup::plan(&stored, rules, SystemTime::now()) {
+        let item = &items[id as usize];
+        let res = if rules.use_trash { move_to_trash(&item.path) } else { std::fs::remove_file(&item.path) };
+        match res {
+            Ok(()) => removed.push(item.name.clone()),
+            Err(e) => tracing::warn!("cleanup could not remove {}: {e}", item.path.display()),
+        }
+    }
+    removed
+}
+
+/// Move a file to the freedesktop trash (`~/.local/share/Trash`).
+pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .ok_or_else(|| std::io::Error::other("no home directory"))?;
+    let trash = data.join("Trash");
+    let files = trash.join("files");
+    let info = trash.join("info");
+    std::fs::create_dir_all(&files)?;
+    std::fs::create_dir_all(&info)?;
+    let name = path.file_name().ok_or_else(|| std::io::Error::other("no file name"))?.to_string_lossy().into_owned();
+    let mut target = name.clone();
+    let mut n = 1;
+    while files.join(&target).exists() || info.join(format!("{target}.trashinfo")).exists() {
+        n += 1;
+        target = format!("{n}.{name}");
+    }
+    let abs = std::fs::canonicalize(path)?;
+    let when = chrono_like_now();
+    std::fs::write(
+        info.join(format!("{target}.trashinfo")),
+        format!("[Trash Info]\nPath={}\nDeletionDate={when}\n", percent_encode(&abs.to_string_lossy())),
+    )?;
+    if std::fs::rename(path, files.join(&target)).is_err() {
+        // Different filesystem: fall back to copy + delete.
+        std::fs::copy(path, files.join(&target))?;
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn chrono_like_now() -> String {
+    // Local time without pulling chrono into the UI crate's public surface.
+    let out = std::process::Command::new("date").arg("+%Y-%m-%dT%H:%M:%S").output();
+    out.ok().and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_owned()).unwrap_or_default()
+}
+
+pub fn human_bytes(b: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut u = 0;
+    while v >= 1000.0 && u < UNITS.len() - 1 {
+        v /= 1000.0;
+        u += 1;
+    }
+    if u == 0 { format!("{b} B") } else { format!("{v:.1} {}", UNITS[u]) }
+}
+
+pub fn human_age(t: SystemTime) -> String {
+    let secs = SystemTime::now().duration_since(t).unwrap_or_default().as_secs();
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86_400 => format!("{} h ago", secs / 3600),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
+/// Open a file with the desktop's default app, or reveal its folder.
+/// A free path next to `path`: same stem, optional " (suffix)", new extension,
+/// and " 2", " 3"... if that name is taken. Never overwrites anything.
+/// A path's file name for messages.
+pub fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+pub fn sibling_path(path: &Path, suffix: Option<&str>, ext: &str) -> PathBuf {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
+    let base = match suffix {
+        Some(s) => format!("{stem} ({s})"),
+        None => stem,
+    };
+    let mut candidate = dir.join(format!("{base}.{ext}"));
+    let mut n = 2;
+    while candidate.exists() {
+        candidate = dir.join(format!("{base} {n}.{ext}"));
+        n += 1;
+    }
+    candidate
+}
+
+pub fn open_path(path: &Path) {
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+pub fn reveal(path: &Path) {
+    // Ask the file manager to select the file; fall back to opening the folder.
+    let uri = format!("file://{}", percent_encode(&path.to_string_lossy()));
+    let ok = std::process::Command::new("dbus-send")
+        .args([
+            "--session",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+            &format!("array:string:{uri}"),
+            "string:",
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok
+        && let Some(dir) = path.parent() {
+            open_path(dir);
+        }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_bytes() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(2_580_000), "2.6 MB");
+        assert_eq!(human_bytes(200_000_000_000), "200.0 GB");
+    }
+
+    fn item(path: &str) -> LibraryItem {
+        LibraryItem {
+            path: PathBuf::from(path),
+            name: Path::new(path).file_name().unwrap().to_string_lossy().into_owned(),
+            kind: MediaKind::Clip,
+            bytes: 1,
+            modified: UNIX_EPOCH,
+            starred: false,
+            title: String::new(),
+            game: "Apex Legends".into(),
+            tags: vec!["clutch".into()],
+            notes: String::new(),
+            folder: None,
+            duration: None,
+            width: 0,
+            height: 0,
+            audio_tracks: 0,
+        }
+    }
+
+    #[test]
+    fn search_and_titles() {
+        let i = item("/v/Apex 2026-12-15.mkv");
+        assert_eq!(i.display_title(), "Apex 2026-12-15");
+        assert!(i.matches_search("apex legends"));
+        assert!(i.matches_search("CLUTCH"));
+        assert!(!i.matches_search("valorant"));
+        assert_eq!(split_tags(" a, b ,,a"), vec!["a", "b", "a"]);
+    }
+
+    #[test]
+    fn database_round_trip() {
+        let root = std::env::temp_dir().join(format!("cinder-db-{}", std::process::id()));
+        let mut config = Config::default();
+        config.storage.clips_dir = root.join("clips");
+        config.storage.sessions_dir = root.join("sessions");
+        config.storage.screenshots_dir = root.join("shots");
+        std::fs::create_dir_all(&config.storage.clips_dir).unwrap();
+        std::fs::create_dir_all(&config.storage.screenshots_dir).unwrap();
+        let clip = config.storage.clips_dir.join("a.mkv");
+        std::fs::write(&clip, b"x").unwrap();
+        std::fs::write(config.storage.screenshots_dir.join("s.png"), b"x").unwrap();
+        std::fs::write(config.storage.clips_dir.join("notes.txt"), b"x").unwrap();
+
+        let mut db = open_db(&root.join("lib.db")).unwrap();
+        let items = sync(&mut db, &config).unwrap();
+        assert_eq!(items.len(), 2);
+
+        set_meta(&db, &clip, &Meta { title: "Ace".into(), game: "Valorant".into(), tags: "ace, clutch".into(), notes: "n".into() }).unwrap();
+        set_starred(&db, &clip, true).unwrap();
+        add_folder(&db, "Best of").unwrap();
+        set_folder(&db, &clip, Some("Best of")).unwrap();
+        let renamed = rename_file(&db, &clip, "Ace round").unwrap();
+        assert_eq!(renamed.file_name().unwrap(), "Ace round.mkv");
+
+        let items = sync(&mut db, &config).unwrap();
+        let a = items.iter().find(|i| i.path == renamed).unwrap();
+        assert_eq!((a.title.as_str(), a.game.as_str(), a.starred), ("Ace", "Valorant", true));
+        assert_eq!(a.tags, vec!["ace", "clutch"]);
+        assert_eq!(a.folder.as_deref(), Some("Best of"));
+        assert_eq!(folders(&db).unwrap(), vec!["Best of"]);
+
+        // A file that disappears is forgotten.
+        std::fs::remove_file(&renamed).unwrap();
+        assert_eq!(sync(&mut db, &config).unwrap().len(), 1);
+        delete_folder(&db, "Best of").unwrap();
+        assert!(folders(&db).unwrap().is_empty());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn sibling_paths_never_collide() {
+        let dir = std::env::temp_dir().join(format!("cinder-sib-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("Game 2026-12-15.mkv");
+        std::fs::write(&src, b"x").unwrap();
+        assert_eq!(sibling_path(&src, None, "mp4"), dir.join("Game 2026-12-15.mp4"));
+        let trim = sibling_path(&src, Some("trim"), "mkv");
+        assert_eq!(trim, dir.join("Game 2026-12-15 (trim).mkv"));
+        std::fs::write(&trim, b"x").unwrap();
+        assert_eq!(sibling_path(&src, Some("trim"), "mkv"), dir.join("Game 2026-12-15 (trim) 2.mkv"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn encodes_paths() {
+        assert_eq!(percent_encode("/a b/ü.mkv"), "/a%20b/%C3%BC.mkv");
+    }
+}

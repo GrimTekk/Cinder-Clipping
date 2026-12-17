@@ -1,0 +1,134 @@
+use super::{card_titled, drawer, meter, page_header, section, segmented, setting, subtitle, switch, El};
+use crate::app::{edit, Cinder, Drawer, Message};
+use crate::style::Type;
+use cinder_core::config::AudioMode;
+use iced::widget::{column, row, scrollable, slider, text, text_input};
+use iced::Alignment;
+
+fn split_list(s: &str) -> Vec<String> {
+    s.split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect()
+}
+
+pub fn view(app: &Cinder) -> El<'_> {
+    let skin = app.skin;
+    let a = &app.config.audio;
+
+    let mode = segmented(skin, &[(AudioMode::AllSystem, "All system audio"), (AudioMode::AppIsolation, "Only chosen apps")], a.mode, |m| edit(move |c| c.audio.mode = m));
+
+    let mut capture = column![
+        setting(skin, "What to record", "Isolation skips browser tabs, notifications and anything you didn't pick.", mode),
+    ]
+    .spacing(skin.sp(1.5));
+    if a.mode == AudioMode::AppIsolation {
+        capture = capture.push(setting(
+            skin,
+            "Game track apps",
+            "Leave empty to use the detected game. Comma separated process names.",
+            text_input("detected game", &a.game_apps.join(", "))
+                .on_input(|s| edit(move |c| c.audio.game_apps = split_list(&s)))
+                .width(260)
+                .padding([7, 10])
+                .size(skin.type_size(Type::Label))
+                .style(skin.input()),
+        ));
+    }
+
+    let comms = column![
+        setting(skin, "Comms / background track", "A separate track 4 for voice chat and music.", switch(skin, a.comms_enabled, |v| edit(move |c| c.audio.comms_enabled = v))),
+        setting(
+            skin,
+            "Apps on this track",
+            "Comma separated, e.g. discord, vesktop, spotify",
+            text_input("discord, spotify", &a.comms_apps.join(", "))
+                .on_input(|s| edit(move |c| c.audio.comms_apps = split_list(&s)))
+                .width(260)
+                .padding([7, 10])
+                .size(skin.type_size(Type::Label))
+                .style(skin.input()),
+        ),
+    ]
+    .spacing(skin.sp(1.5));
+
+    let mic = column![
+        setting(skin, "Record microphone", "Off by default. Track 3 in every file when on.", switch(skin, a.mic_enabled, |v| edit(move |c| c.audio.mic_enabled = v))),
+        setting(
+            skin,
+            "Noise suppression",
+            "Removes fans, keyboard and background hum (RNNoise).",
+            switch(skin, a.mic_noise_suppression, |v| edit(move |c| c.audio.mic_noise_suppression = v)),
+        ),
+        setting(
+            skin,
+            "Gain",
+            "",
+            row![
+                slider(-20.0..=20.0, a.mic_gain_db, |v| edit(move |c| c.audio.mic_gain_db = (v * 2.0).round() / 2.0)).step(0.5_f32).width(200).style(skin.slider()),
+                text(format!("{:+.1} dB", a.mic_gain_db)).size(skin.type_size(Type::Label)).font(skin.mono()).width(70),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ),
+    ]
+    .spacing(skin.sp(1.5));
+
+    let gate_on = a.mic_noise_gate_db.is_some();
+    let advanced = column![
+        setting(skin, "Mixed master track", "Track 1, so normal players hear everything.", switch(skin, a.master_enabled, |v| edit(move |c| c.audio.master_enabled = v))),
+        setting(
+            skin,
+            "Noise gate",
+            "Silences the mic below a threshold.",
+            switch(skin, gate_on, |v| edit(move |c| c.audio.mic_noise_gate_db = v.then_some(-45.0))),
+        ),
+        setting(
+            skin,
+            "Gate threshold",
+            "",
+            row![
+                slider(-70.0..=-10.0, a.mic_noise_gate_db.unwrap_or(-45.0), |v| edit(move |c| {
+                    if c.audio.mic_noise_gate_db.is_some() {
+                        c.audio.mic_noise_gate_db = Some(v.round())
+                    }
+                }))
+                .width(200)
+                .style(skin.slider()),
+                text(format!("{:.0} dB", a.mic_noise_gate_db.unwrap_or(-45.0))).size(skin.type_size(Type::Label)).font(skin.mono()).width(70),
+            ]
+            .spacing(10),
+        ),
+        text("Each track is written with its name (Master, Game, Mic, Comms) so DaVinci Resolve and Premiere show them separately.")
+            .size(skin.type_size(Type::Caption))
+            .style(skin.muted_text()),
+    ]
+    .spacing(skin.sp(1.5));
+
+    let m = &app.meters;
+    let meters = column![
+        meter(skin, "1  Master", m[0].level, m[0].peak, a.master_enabled),
+        meter(skin, "2  Game", m[1].level, m[1].peak, true),
+        meter(skin, "3  Mic", m[2].level, m[2].peak, a.mic_enabled && !app.status.mic_muted),
+        meter(skin, "4  Comms", m[3].level, m[3].peak, a.comms_enabled),
+    ]
+    .spacing(skin.sp(1.25));
+
+    let live = if a.mic_enabled { "4 tracks: Master, Game, Mic and Comms" } else { "Mic is off. Turn it on below to add track 3" };
+    scrollable(
+        column![
+            page_header(skin, "Audio", subtitle(skin, live), vec![]),
+            card_titled(skin, "Live levels", None, meters),
+            section(skin, "Game and system audio", capture),
+            section(skin, "Microphone", mic),
+            section(skin, "Comms and music", comms),
+            drawer(app, Drawer::AudioAdvanced, "Tracks and processing", advanced),
+        ]
+        .spacing(skin.sp(2.0))
+        .padding(iced::Padding { right: 14.0, ..Default::default() }),
+    )
+    .style(skin.scroll())
+    .into()
+}
+
+#[allow(dead_code)]
+fn _assert_message_is_send(m: Message) -> impl Send {
+    m
+}

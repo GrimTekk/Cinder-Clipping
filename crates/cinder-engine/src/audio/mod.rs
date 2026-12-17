@@ -1,0 +1,290 @@
+//! Audio: sources push interleaved stereo f32 at 48 kHz into per-source
+//! queues; the mixer thread pulls 10 ms at a time on a steady clock, builds
+//! the Game / Mic / Comms tracks and the Master mix, measures levels and
+//! encodes each enabled track.
+
+#[cfg(target_os = "linux")]
+pub mod pipewire_capture;
+pub mod tone;
+
+use crate::engine::EngineMsg;
+use crate::media::audio_enc::{AudioEncoder, SAMPLE_RATE};
+use crate::media::StreamInfo;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Engine stream ids for audio tracks (0 is video).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Track {
+    Master = 1,
+    Game = 2,
+    Mic = 3,
+    Comms = 4,
+}
+
+impl Track {
+    pub fn title(self) -> &'static str {
+        match self {
+            Track::Master => "Master",
+            Track::Game => "Game",
+            Track::Mic => "Mic",
+            Track::Comms => "Comms",
+        }
+    }
+}
+
+/// Up to this much audio is queued per source before old samples are dropped.
+const MAX_QUEUE_SAMPLES: usize = (SAMPLE_RATE as usize / 5) * 2; // 200 ms stereo
+const CHUNK_FRAMES: usize = (SAMPLE_RATE / 100) as usize; // 10 ms
+
+/// A queue one capture stream writes into.
+#[derive(Clone)]
+pub struct SourceQueue {
+    pub track: Track,
+    pub buf: Arc<Mutex<VecDeque<f32>>>,
+}
+
+impl SourceQueue {
+    pub fn new(track: Track) -> Self {
+        Self { track, buf: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_QUEUE_SAMPLES))) }
+    }
+
+    /// Append interleaved stereo samples, dropping the oldest if the mixer is behind.
+    pub fn push(&self, samples: &[f32]) {
+        let mut q = self.buf.lock().expect("audio queue poisoned");
+        q.extend(samples.iter().copied());
+        let excess = q.len().saturating_sub(MAX_QUEUE_SAMPLES);
+        if excess > 0 {
+            q.drain(..excess + excess % 2);
+        }
+    }
+
+    fn take_into(&self, out: &mut [f32]) {
+        let mut q = self.buf.lock().expect("audio queue poisoned");
+        let n = out.len().min(q.len());
+        for (o, s) in out.iter_mut().zip(q.drain(..n)) {
+            *o += s;
+        }
+    }
+}
+
+/// Settings the mixer reads live.
+pub struct MixerControls {
+    pub mic_muted: AtomicBool,
+    /// Mic gain as a linear factor * 1000.
+    pub mic_gain_milli: std::sync::atomic::AtomicU32,
+    pub metering: AtomicBool,
+    /// Registered capture queues; sources can come and go while running.
+    pub sources: Mutex<Vec<SourceQueue>>,
+}
+
+impl MixerControls {
+    pub fn new(mic_muted: bool, mic_gain_db: f32) -> Arc<Self> {
+        Arc::new(Self {
+            mic_muted: AtomicBool::new(mic_muted),
+            mic_gain_milli: std::sync::atomic::AtomicU32::new((db_to_linear(mic_gain_db) * 1000.0) as u32),
+            metering: AtomicBool::new(true),
+            sources: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn add(&self, q: SourceQueue) {
+        self.sources.lock().expect("sources poisoned").push(q);
+    }
+
+    pub fn set_mic_gain_db(&self, db: f32) {
+        self.mic_gain_milli.store((db_to_linear(db) * 1000.0) as u32, Ordering::Relaxed);
+    }
+}
+
+pub fn db_to_linear(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+pub struct MixerConfig {
+    pub tracks: Vec<Track>,
+    pub bitrate_kbps: u32,
+    pub opus: bool,
+    pub noise_suppression: bool,
+    pub noise_gate_db: Option<f32>,
+}
+
+/// Open encoders for the enabled tracks and start the mixer thread. Returns
+/// the stream infos so the muxer knows what to expect.
+pub fn start_mixer(
+    cfg: MixerConfig,
+    controls: Arc<MixerControls>,
+    tx: Sender<EngineMsg>,
+    stop: Arc<AtomicBool>,
+    epoch: Instant,
+) -> Result<Vec<(u8, StreamInfo)>, String> {
+    let mut encoders = Vec::new();
+    for &t in &cfg.tracks {
+        let enc = AudioEncoder::open(t as u8, t.title(), cfg.bitrate_kbps, cfg.opus).map_err(|e| format!("{} track: {e}", t.title()))?;
+        encoders.push((t, enc));
+    }
+    let infos = encoders.iter().map(|(t, e)| (*t as u8, e.stream_info())).collect();
+
+    std::thread::Builder::new()
+        .name("cinder-mixer".into())
+        .spawn(move || {
+            let mut denoise = cfg.noise_suppression.then(crate::audio::Denoiser::new);
+            let gate = cfg.noise_gate_db.map(db_to_linear);
+            let n = CHUNK_FRAMES * 2;
+            let mut game = vec![0f32; n];
+            let mut mic = vec![0f32; n];
+            let mut comms = vec![0f32; n];
+            let mut master = vec![0f32; n];
+            let mut peaks = [0f32; 4];
+            let mut chunks: u64 = 0;
+            let start = Instant::now();
+            let start_us = epoch.elapsed().as_micros() as i64;
+            while !stop.load(Ordering::Relaxed) {
+                // Pace on the wall clock so audio and video share one timeline.
+                let due = start + Duration::from_micros(chunks * 10_000);
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+
+                for b in [&mut game, &mut mic, &mut comms] {
+                    b.iter_mut().for_each(|s| *s = 0.0);
+                }
+                for q in controls.sources.lock().expect("sources poisoned").iter() {
+                    match q.track {
+                        Track::Game => q.take_into(&mut game),
+                        Track::Mic => q.take_into(&mut mic),
+                        Track::Comms => q.take_into(&mut comms),
+                        Track::Master => {}
+                    }
+                }
+                if controls.mic_muted.load(Ordering::Relaxed) {
+                    mic.iter_mut().for_each(|s| *s = 0.0);
+                } else {
+                    let g = controls.mic_gain_milli.load(Ordering::Relaxed) as f32 / 1000.0;
+                    mic.iter_mut().for_each(|s| *s *= g);
+                    if let Some(d) = denoise.as_mut() {
+                        d.process(&mut mic);
+                    }
+                    if let Some(th) = gate {
+                        let peak = mic.iter().fold(0f32, |a, s| a.max(s.abs()));
+                        if peak < th {
+                            mic.iter_mut().for_each(|s| *s = 0.0);
+                        }
+                    }
+                }
+                for i in 0..n {
+                    master[i] = (game[i] + mic[i] + comms[i]).clamp(-1.0, 1.0);
+                }
+
+                let pts_us = start_us + (chunks as i64) * 10_000;
+                let mut packets = Vec::new();
+                for (t, enc) in encoders.iter_mut() {
+                    let buf = match t {
+                        Track::Master => &master,
+                        Track::Game => &game,
+                        Track::Mic => &mic,
+                        Track::Comms => &comms,
+                    };
+                    match enc.push(buf, pts_us) {
+                        Ok(p) => packets.extend(p),
+                        Err(e) => tracing::warn!("audio encode {}: {e}", t.title()),
+                    }
+                }
+                if !packets.is_empty() && tx.send(EngineMsg::Packets(packets)).is_err() {
+                    break;
+                }
+
+                if controls.metering.load(Ordering::Relaxed) {
+                    for (p, b) in peaks.iter_mut().zip([&master, &game, &mic, &comms]) {
+                        *p = p.max(b.iter().fold(0f32, |a, s| a.max(s.abs())));
+                    }
+                    // ~33 updates a second is plenty for meters.
+                    if chunks.is_multiple_of(3) {
+                        let _ = tx.send(EngineMsg::Levels(peaks));
+                        peaks = [0.0; 4];
+                    }
+                }
+                chunks += 1;
+            }
+            let mut tail = Vec::new();
+            for (_, enc) in encoders.iter_mut() {
+                tail.extend(enc.flush().unwrap_or_default());
+            }
+            let _ = tx.send(EngineMsg::Packets(tail));
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(infos)
+}
+
+/// RNNoise-based noise suppression (via `nnnoiseless`), stereo in/out.
+pub struct Denoiser {
+    state: Box<nnnoiseless::DenoiseState<'static>>,
+    input: Vec<f32>,
+    output: VecDeque<f32>,
+}
+
+impl Denoiser {
+    pub fn new() -> Self {
+        Self { state: nnnoiseless::DenoiseState::new(), input: Vec::new(), output: VecDeque::new() }
+    }
+
+    /// Denoise in place. Works on the mono sum (mics are mono) and writes it
+    /// back to both channels. Adds one RNNoise frame (10 ms) of latency.
+    pub fn process(&mut self, stereo: &mut [f32]) {
+        const FRAME: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+        for s in stereo.chunks_exact(2) {
+            // RNNoise expects 16-bit range samples.
+            self.input.push((s[0] + s[1]) * 0.5 * 32767.0);
+        }
+        let mut out = [0f32; FRAME];
+        while self.input.len() >= FRAME {
+            let frame: Vec<f32> = self.input.drain(..FRAME).collect();
+            self.state.process_frame(&mut out, &frame);
+            self.output.extend(out.iter().map(|v| v / 32767.0));
+        }
+        for s in stereo.chunks_exact_mut(2) {
+            let v = self.output.pop_front().unwrap_or(0.0);
+            s[0] = v;
+            s[1] = v;
+        }
+    }
+}
+
+impl Default for Denoiser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_drops_oldest_when_full() {
+        let q = SourceQueue::new(Track::Game);
+        q.push(&vec![1.0; MAX_QUEUE_SAMPLES]);
+        q.push(&[2.0, 2.0]);
+        let buf = q.buf.lock().unwrap();
+        assert_eq!(buf.len(), MAX_QUEUE_SAMPLES);
+        assert_eq!(*buf.back().unwrap(), 2.0);
+    }
+
+    #[test]
+    fn take_mixes_additively_and_zero_fills() {
+        let q = SourceQueue::new(Track::Game);
+        q.push(&[0.25, 0.25]);
+        let mut out = [0.5f32; 4];
+        q.take_into(&mut out);
+        assert_eq!(out, [0.75, 0.75, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn denoiser_keeps_length() {
+        let mut d = Denoiser::new();
+        let mut buf = vec![0.1f32; CHUNK_FRAMES * 2];
+        d.process(&mut buf);
+        assert_eq!(buf.len(), CHUNK_FRAMES * 2);
+    }
+}

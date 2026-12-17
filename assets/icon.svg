@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<defs><linearGradient id="ember" x1="0.15" y1="0.9" x2="0.85" y2="0.1"><stop offset="0" stop-color="#E8336E"/><stop offset="0.55" stop-color="#FF5A2C"/><stop offset="1" stop-color="#FFB443"/></linearGradient>
+<radialGradient id="glow" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#FFC861" stop-opacity="0.7"/><stop offset="1" stop-color="#FF6A2C" stop-opacity="0"/></radialGradient>
+<radialGradient id="core" cx="0.4" cy="0.35" r="0.75"><stop offset="0" stop-color="#FFF3D0"/><stop offset="0.45" stop-color="#FFC24D"/><stop offset="1" stop-color="#FF7A2E"/></radialGradient>
+<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2A161C"/><stop offset="1" stop-color="#120B10"/></linearGradient>
+<linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.10"/><stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>
+</defs>
+<rect x="8" y="8" width="240" height="240" rx="58" fill="url(#bg)"/>
+<rect x="8" y="8" width="240" height="240" rx="58" fill="url(#sheen)"/>
+<rect x="8.75" y="8.75" width="238.5" height="238.5" rx="57.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1.5"/>
+<path d="M167.10,93.19 A58,58 0 1 0 167.10,170.81" fill="none" stroke="url(#ember)" stroke-width="36" stroke-linecap="round"/><circle cx="182" cy="132" r="34" fill="url(#glow)"/><path transform="rotate(20 182 135)" d="M182,99.00 C187.25,112.68 197,121.50 197,135 A15,15 0 1 1 167,135 C167,121.50 176.75,112.68 182,99.00 Z" fill="url(#core)"/>
+</svg>

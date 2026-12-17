@@ -1,0 +1,94 @@
+//! Renders a real timeline through ffmpeg: two sources with different sizes,
+//! rates and track counts, a split, a speed change, music and motion blur.
+
+use cinder_core::config::Container;
+use cinder_core::timeline::{AudioMode, Timeline};
+use cinder_engine::media::{player, render, thumbs};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+
+fn make(path: &Path, args: &[&str]) {
+    let ok = Command::new("ffmpeg").args(["-hide_banner", "-loglevel", "error", "-y"]).args(args).arg(path).status().map(|s| s.success()).unwrap_or(false);
+    assert!(ok, "could not make {}", path.display());
+}
+
+#[test]
+fn renders_a_timeline() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        eprintln!("ffmpeg not installed, skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("cinder-render-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.mkv");
+    let b = dir.join("b.mp4");
+    let m = dir.join("music.ogg");
+    // Two audio tracks at 120 fps.
+    make(&a, &["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=120:duration=3", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-f", "lavfi", "-i", "sine=frequency=660:duration=3", "-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-g", "120", "-c:a", "libopus"]);
+    // Smaller, 30 fps, one track.
+    make(&b, &["-f", "lavfi", "-i", "mandelbrot=size=160x120:rate=30", "-f", "lavfi", "-i", "sine=frequency=220", "-t", "2", "-c:v", "libx264", "-c:a", "aac"]);
+    make(&m, &["-f", "lavfi", "-i", "sine=frequency=330:duration=5", "-c:a", "libvorbis"]);
+
+    // Outlines and exact frames for the Editor.
+    let wave = thumbs::waveform(&a, 1, 20).unwrap();
+    assert!(wave.len() >= 59 && wave.len() <= 61, "{}", wave.len());
+    assert!(wave[10..50].iter().all(|&p| p > 0.1), "sine (amplitude 1/8) should show: {:?}", &wave[..20]);
+    assert!(thumbs::waveform(&b, 1, 20).is_err());
+    let f = thumbs::frame_at(&a, 1.5, 90).unwrap();
+    assert!((f.at - 1.5).abs() < 0.02, "{}", f.at);
+    assert_eq!((f.width, f.height), (160, 90));
+
+    let mut tl = Timeline::default();
+    let ia = thumbs::info(&a).unwrap();
+    assert_eq!(ia.audio_tracks, 2);
+    tl.add_clip(a.clone(), ia.duration, ia.width, ia.height, ia.fps, ia.audio_tracks);
+    let ib = thumbs::info(&b).unwrap();
+    tl.add_clip(b.clone(), ib.duration, ib.width, ib.height, ib.fps, ib.audio_tracks);
+    let right = tl.split_at(1.0).unwrap();
+    tl.set_speed(right, 2.0); // 2 s of source in 1 s
+    tl.add_music(m, 5.0, 0.5);
+    tl.export.fps = Some(30);
+    tl.export.motion_blur.enabled = true;
+    tl.export.quality = cinder_core::timeline::ExportQuality::Draft;
+    let expect = tl.duration();
+    assert!((expect - 4.0).abs() < 0.05, "{expect}");
+
+    for (container, audio, ext) in [(Container::Mp4, AudioMode::Tracks, "mp4"), (Container::Mkv, AudioMode::Mix, "mkv")] {
+        tl.export.container = container;
+        tl.export.audio = audio;
+        let out = dir.join(format!("out.{ext}"));
+        let plan = render::plan(&tl, &out).unwrap();
+        let mut last = 0.0;
+        render::run(&plan, |p| last = p, &AtomicBool::new(false)).unwrap_or_else(|e| panic!("{e}\n{}", plan.graph));
+        assert!(last > 0.9, "progress reached {last}");
+        let info = thumbs::info(&out).unwrap();
+        assert_eq!((info.width, info.height), (320, 180));
+        assert!((info.fps - 30.0).abs() < 0.5, "{}", info.fps);
+        assert!((info.duration - expect).abs() < 0.25, "{} vs {expect}", info.duration);
+        assert_eq!(info.audio_tracks, if audio == AudioMode::Tracks { 2 } else { 1 });
+    }
+
+    // Playback from 2.5 s walks the split, sped-up clip and the second file in order.
+    let segs = player::segments(&tl);
+    assert_eq!(segs.len(), 3);
+    let mut seen = Vec::new();
+    let started = std::time::Instant::now();
+    player::play(&segs, 2.5, 90, 30.0, &AtomicBool::new(false), |f| {
+        seen.push(f.at);
+        true
+    })
+    .unwrap();
+    let took = started.elapsed().as_secs_f64();
+    assert!(seen.windows(2).all(|w| w[1] > w[0]), "{seen:?}");
+    assert!(seen.first().unwrap() - 2.5 < 0.1 && *seen.last().unwrap() > 3.8, "{seen:?}");
+    assert!((1.2..2.5).contains(&took), "played 1.5 s in {took}");
+
+    // Cancelling removes the partial file.
+    let out = dir.join("cancel.mp4");
+    let plan = render::plan(&tl, &out).unwrap();
+    let err = render::run(&plan, |_| {}, &AtomicBool::new(true)).unwrap_err();
+    assert!(err.contains("cancel"), "{err}");
+    assert!(!out.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}

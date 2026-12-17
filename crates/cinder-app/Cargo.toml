@@ -1,0 +1,25 @@
+[package]
+name = "cinder-app"
+description = "Cinder Capture: desktop UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cinder"
+path = "src/main.rs"
+
+[dependencies]
+cinder-core.workspace = true
+cinder-engine.workspace = true
+iced = { version = "0.14", features = ["tokio", "canvas", "svg", "image-without-codecs", "advanced"] }
+ksni = "0.3"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "global_shortcuts", "file_chooser"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }

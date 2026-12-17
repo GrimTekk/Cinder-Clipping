@@ -1,0 +1,593 @@
+//! The Editor's timeline: a video lane of clips played back to back, the
+//! audio lanes those clips carry, and a music lane of imported audio placed
+//! at any time.
+//!
+//! This is only the document and its edits. Rendering lives in
+//! `cinder_engine::media::render`, which turns a [`Timeline`] into one
+//! FFmpeg filter graph.
+
+use crate::config::Container;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Slowest and fastest playback speeds a clip can have.
+pub const MIN_SPEED: f64 = 0.25;
+pub const MAX_SPEED: f64 = 4.0;
+/// Shortest piece of source a clip may keep, in seconds.
+pub const MIN_CLIP: f64 = 0.1;
+/// Speeds offered as one-tap choices.
+pub const SPEED_STEPS: [f64; 7] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0];
+
+/// One piece of a video file on the video lane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Clip {
+    pub id: u64,
+    pub source: PathBuf,
+    /// Length of the whole source file, in seconds.
+    pub source_duration: f64,
+    /// The kept range of the source, in source seconds.
+    pub in_s: f64,
+    pub out_s: f64,
+    /// Playback speed, 0.25 to 4.
+    pub speed: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    /// How many audio streams the source has. Lane `k` plays stream `k`.
+    pub audio_tracks: u32,
+}
+
+impl Clip {
+    /// Length on the timeline, after speed.
+    pub fn duration(&self) -> f64 {
+        (self.out_s - self.in_s).max(0.0) / self.speed
+    }
+
+    pub fn name(&self) -> String {
+        file_label(&self.source)
+    }
+
+    /// Source time shown at `offset` seconds into the clip on the timeline.
+    pub fn source_at(&self, offset: f64) -> f64 {
+        (self.in_s + offset.clamp(0.0, self.duration()) * self.speed).min(self.out_s)
+    }
+}
+
+/// Imported audio on the music lane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioClip {
+    pub id: u64,
+    pub source: PathBuf,
+    pub source_duration: f64,
+    pub in_s: f64,
+    pub out_s: f64,
+    /// Where it starts on the timeline.
+    pub at: f64,
+    pub gain_db: f32,
+}
+
+impl AudioClip {
+    pub fn duration(&self) -> f64 {
+        (self.out_s - self.in_s).max(0.0)
+    }
+    pub fn end(&self) -> f64 {
+        self.at + self.duration()
+    }
+    pub fn name(&self) -> String {
+        file_label(&self.source)
+    }
+}
+
+/// Mixer settings of one audio lane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lane {
+    pub name: String,
+    pub muted: bool,
+    pub gain_db: f32,
+}
+
+/// Output resolution of an export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Resolution {
+    #[default]
+    Source,
+    P720,
+    P1080,
+    P1440,
+    P2160,
+}
+
+impl Resolution {
+    pub const ALL: [Resolution; 5] = [Resolution::Source, Resolution::P720, Resolution::P1080, Resolution::P1440, Resolution::P2160];
+    pub fn height(self) -> Option<u32> {
+        match self {
+            Resolution::Source => None,
+            Resolution::P720 => Some(720),
+            Resolution::P1080 => Some(1080),
+            Resolution::P1440 => Some(1440),
+            Resolution::P2160 => Some(2160),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Resolution::Source => "Source",
+            Resolution::P720 => "720p",
+            Resolution::P1080 => "1080p",
+            Resolution::P1440 => "1440p",
+            Resolution::P2160 => "4K",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExportCodec {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl ExportCodec {
+    pub const ALL: [ExportCodec; 3] = [ExportCodec::H264, ExportCodec::Hevc, ExportCodec::Av1];
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportCodec::H264 => "H.264",
+            ExportCodec::Hevc => "HEVC",
+            ExportCodec::Av1 => "AV1",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExportQuality {
+    Draft,
+    #[default]
+    Good,
+    High,
+}
+
+impl ExportQuality {
+    pub const ALL: [ExportQuality; 3] = [ExportQuality::Draft, ExportQuality::Good, ExportQuality::High];
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportQuality::Draft => "Draft",
+            ExportQuality::Good => "Good",
+            ExportQuality::High => "High",
+        }
+    }
+}
+
+/// What happens to the audio lanes on export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AudioMode {
+    /// Every unmuted lane becomes its own track. Music joins the first one.
+    #[default]
+    Tracks,
+    /// Everything unmuted is mixed into one track, for sharing.
+    Mix,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlurQuality {
+    /// Blend the real frames. Needs high frame rate footage to look smooth.
+    #[default]
+    Blend,
+    /// Synthesise in-between frames with motion estimation first. Smooth from
+    /// any frame rate, but several times slower.
+    Interpolated,
+}
+
+/// Cinematic motion blur, made by averaging the frames inside each output
+/// frame's shutter.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MotionBlur {
+    pub enabled: bool,
+    /// Shutter angle in degrees: 180 is the film look, 360 is the most blur.
+    pub shutter: f32,
+    pub quality: BlurQuality,
+}
+
+impl Default for MotionBlur {
+    fn default() -> Self {
+        Self { enabled: false, shutter: 180.0, quality: BlurQuality::Blend }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportSettings {
+    pub resolution: Resolution,
+    /// Output frame rate. `None` follows the first clip.
+    pub fps: Option<u32>,
+    pub codec: ExportCodec,
+    pub quality: ExportQuality,
+    pub container: Container,
+    pub audio: AudioMode,
+    pub motion_blur: MotionBlur,
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        Self {
+            resolution: Resolution::Source,
+            fps: None,
+            codec: ExportCodec::H264,
+            quality: ExportQuality::Good,
+            container: Container::Mp4,
+            audio: AudioMode::Tracks,
+            motion_blur: MotionBlur::default(),
+        }
+    }
+}
+
+/// Names Cinder gives its own recordings' audio tracks.
+const LANE_NAMES: [&str; 4] = ["Master", "Game", "Mic", "Comms"];
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Timeline {
+    pub clips: Vec<Clip>,
+    pub music: Vec<AudioClip>,
+    pub lanes: Vec<Lane>,
+    pub music_lane: Lane,
+    pub export: ExportSettings,
+    next_id: u64,
+}
+
+impl Default for Lane {
+    fn default() -> Self {
+        Self { name: "Music".into(), muted: false, gain_db: 0.0 }
+    }
+}
+
+/// Where a timeline time falls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hit {
+    pub index: usize,
+    /// Seconds into the clip on the timeline.
+    pub offset: f64,
+    /// The matching source time.
+    pub source: f64,
+}
+
+impl Timeline {
+    pub fn load(path: &Path) -> Option<Self> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
+        std::fs::rename(tmp, path)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.clips.is_empty() && self.music.is_empty()
+    }
+
+    /// Length of the video lane.
+    pub fn duration(&self) -> f64 {
+        self.clips.iter().map(Clip::duration).sum()
+    }
+
+    /// Where clip `index` starts on the timeline.
+    pub fn start_of(&self, index: usize) -> f64 {
+        self.clips.iter().take(index).map(Clip::duration).sum()
+    }
+
+    /// Every clip boundary, including 0 and the end. Edits snap to these.
+    pub fn cuts(&self) -> Vec<f64> {
+        let mut t = 0.0;
+        let mut out = vec![0.0];
+        for c in &self.clips {
+            t += c.duration();
+            out.push(t);
+        }
+        out
+    }
+
+    pub fn locate(&self, t: f64) -> Option<Hit> {
+        let mut start = 0.0;
+        let last = self.clips.len().checked_sub(1)?;
+        for (index, c) in self.clips.iter().enumerate() {
+            let d = c.duration();
+            if t < start + d || index == last {
+                let offset = (t - start).clamp(0.0, d);
+                return Some(Hit { index, offset, source: c.source_at(offset) });
+            }
+            start += d;
+        }
+        None
+    }
+
+    fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.clips.iter().position(|c| c.id == id)
+    }
+
+    /// Append a whole video file. Returns the new clip's id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_clip(&mut self, source: PathBuf, duration: f64, width: u32, height: u32, fps: f64, audio_tracks: u32) -> u64 {
+        let id = self.id();
+        self.clips.push(Clip { id, source, source_duration: duration, in_s: 0.0, out_s: duration, speed: 1.0, width, height, fps, audio_tracks });
+        self.sync_lanes();
+        id
+    }
+
+    /// Place an audio file on the music lane at `at`.
+    pub fn add_music(&mut self, source: PathBuf, duration: f64, at: f64) -> u64 {
+        let id = self.id();
+        self.music.push(AudioClip { id, source, source_duration: duration, in_s: 0.0, out_s: duration, at: at.max(0.0), gain_db: -6.0 });
+        id
+    }
+
+    /// One lane per audio stream of the clip with the most.
+    pub fn sync_lanes(&mut self) {
+        let n = self.clips.iter().map(|c| c.audio_tracks).max().unwrap_or(0) as usize;
+        while self.lanes.len() < n {
+            let i = self.lanes.len();
+            let name = if n > 1 { LANE_NAMES.get(i).map(|s| s.to_string()).unwrap_or_else(|| format!("Track {}", i + 1)) } else { "Audio".to_string() };
+            self.lanes.push(Lane { name, muted: false, gain_db: 0.0 });
+        }
+        self.lanes.truncate(n);
+        if n == 1 {
+            self.lanes[0].name = "Audio".into();
+        }
+    }
+
+    /// Cut the clip under `t` in two. Returns the id of the right half.
+    pub fn split_at(&mut self, t: f64) -> Option<u64> {
+        let hit = self.locate(t)?;
+        let c = &self.clips[hit.index];
+        if hit.offset * c.speed < MIN_CLIP || (c.duration() - hit.offset) * c.speed < MIN_CLIP {
+            return None;
+        }
+        let mut right = c.clone();
+        right.id = self.id();
+        right.in_s = hit.source;
+        self.clips[hit.index].out_s = hit.source;
+        let id = right.id;
+        self.clips.insert(hit.index + 1, right);
+        Some(id)
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool {
+        let before = self.clips.len() + self.music.len();
+        self.clips.retain(|c| c.id != id);
+        self.music.retain(|c| c.id != id);
+        self.sync_lanes();
+        before != self.clips.len() + self.music.len()
+    }
+
+    /// Copy a clip in right after itself.
+    pub fn duplicate(&mut self, id: u64) -> Option<u64> {
+        let i = self.index_of(id)?;
+        let mut copy = self.clips[i].clone();
+        copy.id = self.id();
+        let new = copy.id;
+        self.clips.insert(i + 1, copy);
+        Some(new)
+    }
+
+    /// Move a clip `by` places along the video lane.
+    pub fn shift(&mut self, id: u64, by: isize) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        let j = (i as isize + by).clamp(0, self.clips.len() as isize - 1) as usize;
+        if i == j {
+            return false;
+        }
+        let c = self.clips.remove(i);
+        self.clips.insert(j, c);
+        true
+    }
+
+    /// Move a clip so it sits at `index`.
+    pub fn move_to(&mut self, id: u64, index: usize) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        let j = index.min(self.clips.len() - 1);
+        if i == j {
+            return false;
+        }
+        let c = self.clips.remove(i);
+        self.clips.insert(j, c);
+        true
+    }
+
+    pub fn set_speed(&mut self, id: u64, speed: f64) {
+        if let Some(c) = self.clips.iter_mut().find(|c| c.id == id) {
+            c.speed = speed.clamp(MIN_SPEED, MAX_SPEED);
+        }
+    }
+
+    /// Move a clip's in point, in source seconds.
+    pub fn set_in(&mut self, id: u64, in_s: f64) {
+        if let Some(c) = self.clips.iter_mut().find(|c| c.id == id) {
+            c.in_s = in_s.clamp(0.0, c.out_s - MIN_CLIP);
+        } else if let Some(m) = self.music.iter_mut().find(|m| m.id == id) {
+            let old = m.in_s;
+            m.in_s = in_s.clamp(0.0, m.out_s - MIN_CLIP);
+            // Trimming the head keeps the rest where it was in time.
+            m.at = (m.at + (m.in_s - old)).max(0.0);
+        }
+    }
+
+    /// Move a clip's out point, in source seconds.
+    pub fn set_out(&mut self, id: u64, out_s: f64) {
+        if let Some(c) = self.clips.iter_mut().find(|c| c.id == id) {
+            c.out_s = out_s.clamp(c.in_s + MIN_CLIP, c.source_duration);
+        } else if let Some(m) = self.music.iter_mut().find(|m| m.id == id) {
+            m.out_s = out_s.clamp(m.in_s + MIN_CLIP, m.source_duration);
+        }
+    }
+
+    pub fn set_music_at(&mut self, id: u64, at: f64) {
+        if let Some(m) = self.music.iter_mut().find(|m| m.id == id) {
+            m.at = at.max(0.0);
+        }
+    }
+
+    pub fn set_music_gain(&mut self, id: u64, gain_db: f32) {
+        if let Some(m) = self.music.iter_mut().find(|m| m.id == id) {
+            m.gain_db = gain_db.clamp(-40.0, 12.0);
+        }
+    }
+
+    /// Output size: the chosen height at the first clip's aspect ratio,
+    /// rounded to even numbers.
+    pub fn output_size(&self) -> (u32, u32) {
+        let (w, h) = self.clips.first().map(|c| (c.width.max(2), c.height.max(2))).unwrap_or((1920, 1080));
+        match self.export.resolution.height() {
+            None => (w & !1, h & !1),
+            Some(oh) => {
+                let ow = ((w as f64 * oh as f64 / h as f64).round() as u32).max(2);
+                (ow & !1, oh)
+            }
+        }
+    }
+
+    pub fn output_fps(&self) -> u32 {
+        self.export.fps.unwrap_or_else(|| {
+            let f = self.clips.first().map(|c| c.fps).unwrap_or(60.0);
+            if f.is_finite() && f >= 1.0 { (f.round() as u32).min(240) } else { 60 }
+        })
+    }
+}
+
+/// A file's name without its extension.
+pub fn file_label(path: &Path) -> String {
+    path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The chain of `atempo` steps for a speed. Each step must stay within
+/// 0.5 to 2, which every FFmpeg version accepts.
+pub fn atempo_chain(speed: f64) -> Vec<f64> {
+    let mut left = speed.clamp(MIN_SPEED, MAX_SPEED);
+    let mut out = Vec::new();
+    while left > 2.0 + 1e-9 {
+        out.push(2.0);
+        left /= 2.0;
+    }
+    while left < 0.5 - 1e-9 {
+        out.push(0.5);
+        left /= 0.5;
+    }
+    if (left - 1.0).abs() > 1e-9 || out.is_empty() {
+        out.push(left);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tl() -> Timeline {
+        let mut t = Timeline::default();
+        t.add_clip("/v/a.mkv".into(), 10.0, 1920, 1080, 60.0, 4);
+        t.add_clip("/v/b.mkv".into(), 6.0, 1280, 720, 30.0, 1);
+        t
+    }
+
+    #[test]
+    fn lanes_follow_the_richest_clip() {
+        let t = tl();
+        assert_eq!(t.lanes.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Master", "Game", "Mic", "Comms"]);
+        let mut one = Timeline::default();
+        one.add_clip("/v/b.mkv".into(), 6.0, 1280, 720, 30.0, 1);
+        assert_eq!(one.lanes[0].name, "Audio");
+    }
+
+    #[test]
+    fn split_speed_and_locate() {
+        let mut t = tl();
+        assert_eq!(t.duration(), 16.0);
+        let right = t.split_at(4.0).unwrap();
+        assert_eq!(t.clips.len(), 3);
+        assert_eq!((t.clips[0].in_s, t.clips[0].out_s), (0.0, 4.0));
+        assert_eq!((t.clips[1].in_s, t.clips[1].out_s), (4.0, 10.0));
+        assert_eq!(t.clips[1].id, right);
+        // Twice as fast: the 6 s piece now lasts 3 s.
+        t.set_speed(right, 2.0);
+        assert_eq!(t.duration(), 13.0);
+        let hit = t.locate(5.0).unwrap();
+        assert_eq!(hit.index, 1);
+        assert!((hit.source - 6.0).abs() < 1e-9);
+        assert_eq!(t.cuts(), vec![0.0, 4.0, 7.0, 13.0]);
+        // Splitting right at a cut does nothing.
+        assert!(t.split_at(4.0).is_none());
+        t.set_speed(right, 99.0);
+        assert_eq!(t.clips[1].speed, MAX_SPEED);
+    }
+
+    #[test]
+    fn reorder_duplicate_remove_and_trim() {
+        let mut t = tl();
+        let (a, b) = (t.clips[0].id, t.clips[1].id);
+        assert!(t.shift(b, -1));
+        assert_eq!(t.clips[0].id, b);
+        let c = t.duplicate(a).unwrap();
+        assert_eq!(t.clips.len(), 3);
+        assert!(t.remove(c));
+        t.set_in(a, 9.99);
+        assert!((t.clips[1].in_s - (10.0 - MIN_CLIP)).abs() < 1e-9);
+        t.set_out(a, 100.0);
+        assert_eq!(t.clips[1].out_s, 10.0);
+        assert!(t.remove(b));
+        assert_eq!(t.lanes.len(), 4);
+        assert!(t.remove(a));
+        assert!(t.lanes.is_empty());
+    }
+
+    #[test]
+    fn music_trims_from_the_head_in_place() {
+        let mut t = tl();
+        let m = t.add_music("/m/song.flac".into(), 30.0, 2.0);
+        t.set_in(m, 5.0);
+        assert_eq!((t.music[0].at, t.music[0].duration()), (7.0, 25.0));
+        t.set_music_at(m, -3.0);
+        assert_eq!(t.music[0].at, 0.0);
+    }
+
+    #[test]
+    fn output_size_keeps_aspect() {
+        let mut t = tl();
+        assert_eq!(t.output_size(), (1920, 1080));
+        t.export.resolution = Resolution::P720;
+        assert_eq!(t.output_size(), (1280, 720));
+        assert_eq!(t.output_fps(), 60);
+    }
+
+    #[test]
+    fn atempo_stays_in_range() {
+        assert_eq!(atempo_chain(1.0), vec![1.0]);
+        assert_eq!(atempo_chain(4.0), vec![2.0, 2.0]);
+        assert_eq!(atempo_chain(0.25), vec![0.5, 0.5]);
+        let c = atempo_chain(3.0);
+        assert!(c.iter().all(|s| (0.5..=2.0).contains(s)));
+        assert!((c.iter().product::<f64>() - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn saves_and_loads() {
+        let dir = std::env::temp_dir().join(format!("cinder-tl-{}", std::process::id()));
+        let path = dir.join("timeline.json");
+        let mut t = tl();
+        t.export.motion_blur.enabled = true;
+        t.save(&path).unwrap();
+        assert_eq!(Timeline::load(&path).unwrap(), t);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

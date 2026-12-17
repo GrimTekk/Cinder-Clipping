@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Cinder Capture
+GenericName=Screen recorder
+Comment=Replay buffer, recording, screenshots and a timeline editor
+Exec=cinder
+Icon=cinder
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=clip;record;replay;screenshot;capture;editor;
+StartupWMClass=cinder
+Actions=SaveClip;Screenshot;
+
+[Desktop Action SaveClip]
+Name=Save clip
+Exec=cinder-ctl save-clip
+
+[Desktop Action Screenshot]
+Name=Screenshot
+Exec=cinder-ctl screenshot

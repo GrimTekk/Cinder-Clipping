@@ -1,0 +1,9 @@
+[package]
+name = "cinder-ctl"
+description = "Control a running Cinder instance from scripts and compositor keybinds"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cinder-core.workspace = true

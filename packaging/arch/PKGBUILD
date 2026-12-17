@@ -1,0 +1,55 @@
+# Builds Cinder Capture from this source tree.
+#   cd packaging/arch && makepkg -si
+pkgname=cinder-capture
+pkgver=1.1.0beta1
+pkgrel=1
+pkgdesc="Replay buffer, screen recording, screenshots and a timeline editor for Wayland"
+arch=('x86_64')
+license=('MIT')
+depends=('ffmpeg' 'pipewire' 'xdg-desktop-portal' 'dbus' 'gcc-libs' 'glibc' 'libxkbcommon' 'vulkan-icd-loader')
+optdepends=(
+  'xdg-desktop-portal-hyprland: screen capture and global shortcuts on Hyprland'
+  'slurp: region and window screenshots'
+  'libva-mesa-driver: hardware encoding on AMD (VAAPI)'
+  'nvidia-utils: hardware encoding on NVIDIA (NVENC)'
+)
+provides=('cinder-clipping')
+conflicts=('cinder-clipping')
+replaces=('cinder-clipping')
+makedepends=('cargo' 'clang' 'pkgconf')
+options=('!lto')
+
+_root="$(realpath "$startdir/../..")"
+
+prepare() {
+  cd "$_root"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_root"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --frozen --release -p cinder-app -p cinder-ctl
+}
+
+check() {
+  cd "$_root"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --frozen --release -p cinder-core -p cinder-app
+}
+
+package() {
+  install -Dm755 "$srcdir/target/release/cinder" "$pkgdir/usr/bin/cinder"
+  install -Dm755 "$srcdir/target/release/cinder-ctl" "$pkgdir/usr/bin/cinder-ctl"
+  install -Dm644 "$_root/assets/cinder.desktop" "$pkgdir/usr/share/applications/cinder.desktop"
+  install -Dm644 "$_root/assets/icon.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/cinder.svg"
+  for size in 16 24 32 48 64 128 256 512; do
+    install -Dm644 "$_root/assets/icons/hicolor/${size}x${size}/apps/cinder.png" \
+      "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/cinder.png"
+  done
+  install -Dm644 "$_root/assets/fonts/OFL.txt" "$pkgdir/usr/share/licenses/$pkgname/Geist-OFL.txt"
+  install -Dm644 "$_root/assets/icons/ui/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/Lucide-LICENSE"
+  install -Dm644 "$_root/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
