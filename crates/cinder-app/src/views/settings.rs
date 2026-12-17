@@ -8,7 +8,7 @@ use crate::icons::Icon;
 use crate::library::{human_bytes, Totals};
 use crate::style::{c, mix, Skin, Type};
 use crate::widgets::{pill_track, pressable};
-use cinder_core::config::{Capture, Config, Container, GameAction, GameRule, General, ImageFormat};
+use cinder_core::config::{Capture, Config, Container, GameAction, GameRule, General, HotkeyBackend, ImageFormat};
 use cinder_core::ipc::Action;
 use cinder_core::preset::{Codec, ColorRange, ColorSpace, EncoderBackend, EncoderProfile, Preset, RateControl};
 use cinder_core::template::{self, CaptureKind, TemplateContext};
@@ -356,12 +356,31 @@ fn capture(app: &Cinder) -> El<'_> {
         _ => "",
     };
     let ram_hint = if cap.replay_spill_to_disk { "The newest footage stays in RAM; older footage spills to disk." } else { "Footage past this is dropped." };
+    let (screen_color, screen_text) = match app.status.capture {
+        cinder_engine::CaptureState::Live => (skin.success, "Sharing your screen"),
+        cinder_engine::CaptureState::Paused => (skin.muted, "Shared, paused while nothing is recording"),
+        cinder_engine::CaptureState::Starting => (skin.accent, "Waiting for your desktop"),
+        cinder_engine::CaptureState::Off => (skin.muted, "Not sharing"),
+    };
+    let screen = row![
+        status_dot(skin, screen_color, 8.0),
+        text(screen_text).size(skin.type_size(Type::Label)),
+        button(skin, Kind::Secondary, Some(Icon::Monitor), "Choose screen…", Some(Message::ReselectScreen), Size::Sm),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
     let recording = section(
         skin,
         "Replay and recording",
         rows(
             skin,
             vec![
+                setting(
+                    skin,
+                    "Screen",
+                    "Your desktop asks once; changing settings never asks again. Use this to share a different screen or window.",
+                    screen,
+                ),
                 setting(skin, "Replay buffer", "Always keep the last few minutes ready to save.", switch(skin, cap.replay_enabled, |v| edit(move |c| c.capture.replay_enabled = v))),
                 setting(
                     skin,
@@ -475,8 +494,10 @@ fn encoder_pro<'a>(app: &'a Cinder, p: &EncoderProfile) -> El<'a> {
 
 #[allow(clippy::type_complexity)]
 fn hotkeys(app: &Cinder) -> El<'_> {
+    use crate::hotkeys::{keys::Combo, BackendState};
     let skin = app.skin;
     let h = &app.config.hotkeys;
+    let st = &app.hotkeys;
     let rows_def: Vec<(&str, &str, &String, fn(&mut Config, String))> = vec![
         ("Save clip", "save-clip", &h.save_clip, |c, v| c.hotkeys.save_clip = v),
         ("Start / stop recording", "toggle-recording", &h.toggle_recording, |c, v| c.hotkeys.toggle_recording = v),
@@ -489,20 +510,91 @@ fn hotkeys(app: &Cinder) -> El<'_> {
         skin,
         rows_def
             .iter()
-            .map(|(label, _, value, set)| {
+            .map(|(label, action, value, set)| {
                 let set = *set;
-                setting(skin, label, "", row![keycaps(skin, value), input(skin, "unbound", value, 150.0, move |s| edit(move |c| set(c, s.clone())))].spacing(12).align_y(Alignment::Center))
+                let valid = value.trim().is_empty() || Combo::parse(value).is_some();
+                // What the desktop actually bound, when it says.
+                let bound = cinder_core::ipc::Action::parse(action).and_then(|a| st.bound.iter().find(|(b, _)| *b == a)).map(|(_, t)| t.clone()).filter(|t| !t.is_empty());
+                let hint: &str = if !valid { "Not a key combination Cinder understands, e.g. Alt+F10 or Ctrl+Shift+S." } else { "" };
+                let mut right = Row::new().spacing(12).align_y(Alignment::Center);
+                if let Some(b) = bound {
+                    right = right.push(text(format!("Desktop: {b}")).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
+                }
+                right = right.push(keycaps(skin, value)).push(input(skin, "unbound", value, 150.0, move |s| edit(move |c| set(c, s.clone()))));
+                setting(skin, label, hint, right)
             })
             .collect(),
     );
 
-    let mut snippet = String::from("# ~/.config/hypr/hyprland.conf\n");
+    // How each backend is doing, in plain words.
+    fn state_row<'a>(skin: Skin, title: &'a str, what: &'a str, s: &'a BackendState) -> El<'a> {
+        let (color, word) = match s {
+            BackendState::Active(_) => (skin.success, "Working"),
+            BackendState::Partial(_) => (skin.warning, "Partly working"),
+            BackendState::Starting(_) => (skin.accent, "Starting"),
+            BackendState::NeedsPermission(_) => (skin.warning, "Needs permission"),
+            BackendState::Unavailable(_) => (skin.muted, "Unavailable"),
+            BackendState::Off => (skin.muted, "Not in use"),
+        };
+        let mut col = column![
+            row![
+                status_dot(skin, color, 8.0),
+                text(title).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)).width(Length::Fill),
+                badge(skin, word, color),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            text(what).size(skin.type_size(Type::Caption)).style(skin.faint_text()),
+        ]
+        .spacing(4);
+        if !matches!(s, BackendState::Off) {
+            col = col.push(text(s.detail()).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
+        }
+        if let BackendState::NeedsPermission(_) = s {
+            let user = std::env::var("USER").unwrap_or_else(|_| "$USER".into());
+            col = col.push(container(text(format!("sudo usermod -aG input {user}")).font(skin.mono()).size(skin.type_size(Type::Caption))).padding([6, 10]).style(skin.well()));
+        }
+        col.into()
+    }
+    let working = st.working();
+    let summary: El<'_> = if working {
+        row![icon(Icon::CircleCheck, 16.0, skin.success), text("Shortcuts work everywhere, including over fullscreen games.").size(skin.type_size(Type::Label))].spacing(8).align_y(Alignment::Center).into()
+    } else {
+        row![icon(Icon::CircleAlert, 16.0, skin.warning), text("Shortcuts only work while Cinder's window is focused. See below for how to make them global.").size(skin.type_size(Type::Label))]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+    };
+    let mut status = column![
+        summary,
+        setting(skin, "How shortcuts are caught", "Automatic picks the best method this desktop offers.", pick(skin, &HotkeyBackend::ALL[..], Some(h.backend), |v| edit(move |c| c.hotkeys.backend = v))),
+        divider(skin),
+        state_row(skin, "Desktop shortcuts portal", "The standard way on Wayland desktops (KDE, GNOME, Hyprland and others).", &st.portal),
+        state_row(skin, "X11 key grabs", "Used on X11 sessions.", &st.x11),
+        state_row(skin, "Keyboard devices", "Reads the keyboard directly, so it works on any desktop and over fullscreen games.", &st.evdev),
+    ]
+    .spacing(skin.sp(1.5));
+    for bad in &st.invalid {
+        status = status.push(row![icon(Icon::CircleAlert, 14.0, skin.warning), text(format!("\"{bad}\" isn't a key combination; that shortcut is off.")).size(skin.type_size(Type::Caption))].spacing(8).align_y(Alignment::Center));
+    }
+    if let Some(n) = &st.note {
+        status = status.push(text(n.clone()).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
+    }
+    if app.hotkeys_can_configure() {
+        status = status.push(row![space::horizontal(), button(skin, Kind::Secondary, Some(Icon::Keyboard), "Change them in desktop settings", Some(Message::ConfigureShortcuts), Size::Sm)]);
+    }
+
+    let mut snippet = String::from("# Any desktop or compositor: bind a key to run, e.g.\n");
+    for (_, action, value, _) in &rows_def {
+        snippet.push_str(&format!("#   {value:<16} cinder-ctl {action}\n"));
+    }
+    snippet.push_str("\n# Hyprland example (~/.config/hypr/hyprland.conf)\n");
     for (_, action, value, _) in &rows_def {
         let (mods, key) = hypr_bind(value);
         snippet.push_str(&format!("bind = {mods}, {key}, exec, cinder-ctl {action}\n"));
     }
     let pro = column![
-        text("Prefer your compositor? These lines match the shortcuts above.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+        text("Every action is also a command, so any desktop's own keyboard settings (GNOME, KDE, Sway, i3, Hyprland…) can run it.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
         container(text(snippet).font(skin.mono()).size(skin.type_size(Type::Caption))).padding(skin.sp(1.5)).width(Length::Fill).style(skin.well()),
     ]
     .spacing(skin.sp(1.0));
@@ -511,10 +603,11 @@ fn hotkeys(app: &Cinder) -> El<'_> {
         card_titled(
             skin,
             "Global shortcuts",
-            Some(badge(skin, "PORTAL", skin.accent)),
-            column![list, text("These register through the desktop's Global Shortcuts portal. Your desktop may ask you to confirm them once.").size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(skin.sp(2.0)),
+            None,
+            column![list, text("They do exactly what the buttons in Cinder do, and also work while Cinder's window is focused.").size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(skin.sp(2.0)),
         ),
-        drawer(app, Drawer::Hotkeys, "Compositor keybinds", pro),
+        section(skin, "Status", status),
+        drawer(app, Drawer::Hotkeys, "Desktop keybinds", pro),
     ]
     .spacing(skin.sp(2.0))
     .into()
@@ -701,7 +794,12 @@ fn games(app: &Cinder) -> El<'_> {
             skin,
             vec![
                 setting(skin, "Detect games automatically", "Names files and tags clips by game.", switch(skin, g.detection_enabled, |v| edit(move |c| c.games.detection_enabled = v))),
-                setting(skin, "Treat launcher games as games", "Steam, Proton, Wine, Lutris, Heroic and Gamescope.", switch(skin, g.detect_launchers, |v| edit(move |c| c.games.detect_launchers = v))),
+                setting(
+                    skin,
+                    "Find games automatically",
+                    "Steam (native and Proton), Wine, Lutris, Heroic and Bottles games, plus anything installed as a game, including Flatpak and Snap ones like Sober.",
+                    switch(skin, g.detect_launchers, |v| edit(move |c| c.games.detect_launchers = v)),
+                ),
                 setting(skin, "When a game starts", "Per-game rules override this.", segmented(skin, &actions, g.default_action, |a| edit(move |c| c.games.default_action = a))),
             ],
         ),
@@ -716,7 +814,7 @@ fn games(app: &Cinder) -> El<'_> {
                 input(skin, "Name", &r.name, 180.0, move |s| edit(move |c| if let Some(r) = c.games.rules.get_mut(i) {
                     r.name = s.clone()
                 })),
-                input(skin, "process or window class", &r.matcher, 200.0, move |s| edit(move |c| if let Some(r) = c.games.rules.get_mut(i) {
+                input(skin, "program, Flatpak id or window class", &r.matcher, 220.0, move |s| edit(move |c| if let Some(r) = c.games.rules.get_mut(i) {
                     r.matcher = s.clone()
                 })),
                 space::horizontal(),
@@ -734,14 +832,28 @@ fn games(app: &Cinder) -> El<'_> {
             .into()
         })
         .collect();
-    let add = button(skin, Kind::Secondary, Some(Icon::Plus), "Add rule", Some(edit(|c| c.games.rules.push(GameRule { name: "New game".into(), matcher: String::new(), action: GameAction::AutoRecord }))), Size::Sm);
+    let add = button(skin, Kind::Ghost, Some(Icon::Plus), "Add by name", Some(edit(|c| c.games.rules.push(GameRule { name: "New game".into(), matcher: String::new(), action: GameAction::AutoRecord }))), Size::Sm);
     let rules_body: El<'_> = if rule_rows.is_empty() {
         text("No rules yet. Rules decide per game whether to record whole sessions, keep only the buffer, or ignore it.").size(skin.type_size(Type::Caption)).style(skin.muted_text()).into()
     } else {
         rows(skin, rule_rows)
     };
-    let rules = card_titled(skin, "Per-game rules", Some(add), rules_body);
-    column![now, detection, rules].spacing(skin.sp(2.0)).into()
+    let rules = card_titled(skin, "Your games and rules", Some(add), rules_body);
+    let add_game = card_titled(
+        skin,
+        "Add a game",
+        None,
+        column![
+            text("For games Cinder doesn't spot on its own. Pick one that's running, choose its program file, or type a name above.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+            row![
+                button(skin, Kind::Primary, Some(Icon::AppWindow), "Choose a running app…", Some(Message::OpenAppPicker), Size::Md),
+                button(skin, Kind::Secondary, Some(Icon::FolderOpen), "Browse for a program…", Some(Message::PickGameExecutable), Size::Md),
+            ]
+            .spacing(8),
+        ]
+        .spacing(skin.sp(1.25)),
+    );
+    column![now, detection, add_game, rules].spacing(skin.sp(2.0)).into()
 }
 
 fn appearance(app: &Cinder) -> El<'_> {
@@ -833,6 +945,65 @@ fn theme_card<'a>(skin: Skin, t: ThemeDef, a: &cinder_core::theme::Appearance) -
     let label = row![text(t.name.clone()).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).width(Length::Fill), if selected { icon(Icon::CircleCheck, 15.0, skin.accent) } else { space::horizontal().width(0).into() }]
         .align_y(Alignment::Center);
     pressable(column![mini, label].spacing(8)).on_press(edit(move |c| c.appearance.theme = name.clone())).selected(selected).padding(8).speed(skin.motion).style(skin.tile_i()).into()
+}
+
+/// The "choose a running app" dialog for Settings > Games.
+pub fn app_picker_layer(app: &Cinder) -> Option<El<'_>> {
+    let picker = app.app_picker.as_ref()?;
+    let skin = app.skin;
+    let q = picker.search.to_ascii_lowercase();
+    let body: El<'_> = match &picker.apps {
+        None => container(text("Looking at what's running…").size(skin.type_size(Type::Body)).style(skin.muted_text())).padding(skin.sp(3.0)).center_x(Length::Fill).into(),
+        Some(apps) => {
+            let shown: Vec<_> = apps.iter().filter(|a| q.is_empty() || a.name.to_ascii_lowercase().contains(&q) || a.detail.to_ascii_lowercase().contains(&q)).collect();
+            if shown.is_empty() {
+                container(text("Nothing matches. Start the game first, or use Browse for a program.").size(skin.type_size(Type::Body)).style(skin.muted_text())).padding(skin.sp(3.0)).center_x(Length::Fill).into()
+            } else {
+                let rows = Column::with_children(shown.into_iter().map(|a| {
+                    let mut name = Row::new().spacing(8).align_y(Alignment::Center).push(text(a.name.clone()).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)));
+                    if a.likely_game {
+                        name = name.push(badge(skin, "GAME", skin.accent));
+                    }
+                    let added = app.config.games.rules.iter().any(|r| r.matcher.eq_ignore_ascii_case(&a.matcher));
+                    let (n, m) = (a.name.clone(), a.matcher.clone());
+                    row![
+                        icon(if a.windowed { Icon::AppWindow } else { Icon::Gamepad2 }, 16.0, skin.muted),
+                        column![name, text(a.detail.clone()).size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(2).width(Length::Fill),
+                        if added {
+                            badge(skin, "ADDED", skin.success)
+                        } else {
+                            button(skin, Kind::Secondary, Some(Icon::Plus), "Add", Some(Message::AddGameRule(n, m)), Size::Sm)
+                        },
+                    ]
+                    .spacing(12)
+                    .padding([8, 6])
+                    .align_y(Alignment::Center)
+                    .into()
+                }))
+                .spacing(2);
+                scrollable(rows.padding(iced::Padding { right: 12.0, ..Default::default() })).style(skin.scroll()).height(Length::Fill).into()
+            }
+        }
+    };
+    let dialog = container(
+        column![
+            row![
+                text("Choose a running app").size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)).width(Length::Fill),
+                super::icon_button(skin, Icon::X, Some(Message::CloseAppPicker)),
+            ]
+            .align_y(Alignment::Center),
+            text_input("Search", &picker.search).on_input(Message::AppPickerSearch).padding([8, 12]).size(skin.type_size(Type::Label)).style(skin.input()),
+            body,
+        ]
+        .spacing(skin.sp(1.5)),
+    )
+    .padding(skin.sp(2.5))
+    .width(560)
+    .height((app.window_height * 0.7).clamp(320.0, 640.0))
+    .style(skin.popover());
+    let backdrop = iced::widget::mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: 0.45, ..Color::BLACK }, 0.0)))
+        .on_press(Message::CloseAppPicker);
+    Some(iced::widget::stack![backdrop, container(iced::widget::opaque(dialog)).center(Length::Fill)].into())
 }
 
 #[cfg(test)]

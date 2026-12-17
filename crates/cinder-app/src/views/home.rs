@@ -16,8 +16,8 @@ use cinder_core::config::GameAction;
 use cinder_core::ipc::Action;
 use cinder_engine::{RecordingState, ScreenshotKind};
 use iced::font::Weight;
-use iced::widget::{column, container, image, responsive, row, scrollable, space, stack, text, Row};
-use iced::{Alignment, Color, ContentFit, Length};
+use iced::widget::{column, container, responsive, row, scrollable, space, stack, text, Row};
+use iced::{Alignment, Color, Length};
 
 /// Below this width the side column moves under the preview.
 const STACK_BELOW: f32 = 1240.0;
@@ -67,11 +67,17 @@ fn hero(app: &Cinder) -> El<'_> {
     let preview = responsive(move |size| {
         let h = (size.width * 9.0 / 16.0).min(520.0);
         let media: El<'_> = match &app.preview {
-            Some(handle) => image(handle.clone()).content_fit(ContentFit::Contain).width(Length::Fill).height(Length::Fill).into(),
+            // Drawn straight from a GPU texture at the preview's real size.
+            Some(frame) => crate::video::surface(crate::video::Surface::HomePreview, frame.clone()),
             None => container(
                 column![
                     super::brand_glyph(44.0),
-                    text(if s.replay_enabled { "Waiting for the first frame" } else { "Preview appears while Cinder is capturing" })
+                    text(match s.capture {
+                        cinder_engine::CaptureState::Starting => "Waiting for your desktop to share the screen",
+                        cinder_engine::CaptureState::Paused => "Capture is paused. Turn the replay buffer on to resume",
+                        _ if s.replay_enabled => "Waiting for the first frame",
+                        _ => "Preview appears while Cinder is capturing",
+                    })
                         .size(skin.type_size(Type::Caption))
                         .style(skin.muted_text()),
                 ]
@@ -190,7 +196,7 @@ fn game_card(app: &Cinder) -> El<'_> {
             container(icon(Icon::Gamepad2, 20.0, skin.muted)).padding(10).style(skin.fill(skin.wash(0.05), skin.radius)),
             column![
                 text("No game running").size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)),
-                text("Steam, Proton and Wine games are picked up automatically.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+                text("Steam, Proton, Wine, Flatpak and installed games are picked up automatically.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
             ]
             .spacing(2),
         ]
@@ -204,7 +210,7 @@ fn game_card(app: &Cinder) -> El<'_> {
         .align_y(Alignment::Center)
         .into(),
     };
-    let manage = button(skin, Kind::Ghost, None, "Rules", Some(Message::SelectTab(Tab::Settings)), Size::Sm);
+    let manage = button(skin, Kind::Ghost, None, "Rules", Some(Message::OpenGamesSettings), Size::Sm);
     card_titled(skin, "Game", Some(manage), body)
 }
 
@@ -216,7 +222,7 @@ fn audio_card(app: &Cinder) -> El<'_> {
     let meters = column![
         meter(skin, "Master", m[0].level, m[0].peak, a.master_enabled),
         meter(skin, "Game", m[1].level, m[1].peak, true),
-        meter(skin, "Mic", m[2].level, m[2].peak, mic_on),
+        super::meter::meter(skin, "Mic", m[2].level, m[2].peak, mic_on, a.mic_noise_gate_db),
         meter(skin, "Comms", m[3].level, m[3].peak, a.comms_enabled),
     ]
     .spacing(skin.sp(1.0));
@@ -278,7 +284,7 @@ fn recent_tile<'a>(app: &'a Cinder, item: &'a LibraryItem) -> El<'a> {
     ]
     .spacing(8);
     let path = item.path.clone();
-    pressable(body)
+    let tile = pressable(body)
         .on_press(Message::OpenInLibrary(path))
         .padding(4)
         .width(Length::FillPortion(1))
@@ -287,7 +293,7 @@ fn recent_tile<'a>(app: &'a Cinder, item: &'a LibraryItem) -> El<'a> {
             let mut s = skin.row_i()(i);
             s.border.radius = skin.r_lg().into();
             s
-        })
-        .into()
+        });
+    container(super::menu::with_menu(tile, super::menu::MenuTarget::LibraryItem(item.path.clone()))).width(Length::FillPortion(1)).into()
 }
 

@@ -7,6 +7,8 @@ mod audio;
 mod editor;
 mod home;
 mod library;
+pub mod menu;
+pub mod meter;
 mod settings;
 
 use crate::app::{Cinder, Message, Tab, Toast, ToastKind};
@@ -21,6 +23,9 @@ use iced::widget::{column, container, row, space, stack, svg, text, Column, Row}
 use iced::{Alignment, Border, Color, Element, Length, Padding, Shadow};
 
 pub type El<'a> = Element<'a, Message>;
+
+/// The Library's file name field, focused by "Rename…" in context menus.
+pub const RENAME_INPUT: &str = "library-rename";
 
 pub fn about_version() -> &'static str {
     about::VERSION
@@ -57,7 +62,14 @@ pub fn root(app: &Cinder) -> El<'_> {
 
     let body: El<'_> = if app.config.appearance.sidebar_right { row![page, sidebar(app)].into() } else { row![sidebar(app), page].into() };
     let window = container(body).width(Length::Fill).height(Length::Fill).style(skin.window());
-    stack![window, toasts(app)].into()
+    let mut layers = stack![window, toasts(app)];
+    if let Some(picker) = settings::app_picker_layer(app) {
+        layers = layers.push(picker);
+    }
+    if let Some(menu) = menu::layer(app) {
+        layers = layers.push(menu);
+    }
+    layers.into()
 }
 
 // ---- sidebar ---------------------------------------------------------------------
@@ -471,31 +483,12 @@ pub fn portion_bar<'a>(skin: Skin, fraction: f32, fg: Color, bg: Color, height: 
     container(r).width(Length::Fill).style(skin.fill(bg, height / 2.0)).into()
 }
 
-/// An audio meter: segmented LED-style bar with peak hold.
+/// An audio meter row (see [`meter::meter`]).
 pub fn meter<'a>(skin: Skin, label: &'a str, level: f32, peak: f32, enabled: bool) -> El<'a> {
-    const SEGS: usize = 28;
-    let level = level.clamp(0.0, 1.0);
-    let peak = peak.clamp(level, 1.0);
-    let lit = (level * SEGS as f32).round() as usize;
-    let peak_i = ((peak * SEGS as f32).round() as usize).min(SEGS);
-    let off = skin.wash(0.07);
-    let bar = Row::with_children((0..SEGS).map(|i| {
-        let pos = i as f32 / SEGS as f32;
-        let hot = if pos > 0.9 { skin.recording } else if pos > 0.72 { skin.warning } else { mix(skin.accent, skin.accent_alt, pos / 0.72) };
-        let on = enabled && (i < lit || (peak_i > 0 && i == peak_i - 1));
-        container(space::horizontal()).width(Length::Fill).height(8).style(skin.fill(if on { hot } else { off }, 1.5)).into()
-    }))
-    .spacing(2)
-    .width(Length::Fill);
-    let label = text(if enabled { label.to_string() } else { format!("{label} · off") })
-        .size(skin.type_size(Type::Caption))
-        .font(skin.weight(Weight::Medium))
-        .width(96)
-        .style(Skin::colored(if enabled { skin.muted } else { Color { a: 0.7, ..skin.muted } }));
-    row![label, bar].spacing(12).align_y(Alignment::Center).into()
+    meter::meter(skin, label, level, peak, enabled, None)
 }
 
-/// A collapsible "Pro" drawer. Content height animates open and closed.
+/// A collapsible "Advanced" drawer. Content height animates open and closed.
 pub fn drawer<'a>(app: &'a Cinder, which: crate::app::Drawer, title: &'a str, content: impl Into<El<'a>>) -> El<'a> {
     let skin = app.skin;
     let progress = app.drawer_progress(which);
@@ -505,7 +498,7 @@ pub fn drawer<'a>(app: &'a Cinder, which: crate::app::Drawer, title: &'a str, co
             icon(Icon::SlidersHorizontal, 16.0, skin.accent),
             text(title).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)),
             space::horizontal(),
-            badge(skin, "PRO", skin.accent),
+            badge(skin, "ADVANCED", skin.accent),
             icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, 16.0, skin.muted),
         ]
         .spacing(10)

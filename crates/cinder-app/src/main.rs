@@ -9,6 +9,7 @@ mod ipc;
 mod library;
 mod style;
 mod tray;
+mod video;
 mod views;
 mod widgets;
 

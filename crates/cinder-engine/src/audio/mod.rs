@@ -71,12 +71,16 @@ impl SourceQueue {
     }
 }
 
-/// Settings the mixer reads live.
+/// Settings the mixer reads live, so changing them never restarts capture.
 pub struct MixerControls {
     pub mic_muted: AtomicBool,
     /// Mic gain as a linear factor * 1000.
     pub mic_gain_milli: std::sync::atomic::AtomicU32,
     pub metering: AtomicBool,
+    /// RNNoise on the mic.
+    pub noise_suppression: AtomicBool,
+    /// Noise gate threshold as a linear level * 1_000_000; 0 is off.
+    pub gate_micro: std::sync::atomic::AtomicU32,
     /// Registered capture queues; sources can come and go while running.
     pub sources: Mutex<Vec<SourceQueue>>,
 }
@@ -87,6 +91,8 @@ impl MixerControls {
             mic_muted: AtomicBool::new(mic_muted),
             mic_gain_milli: std::sync::atomic::AtomicU32::new((db_to_linear(mic_gain_db) * 1000.0) as u32),
             metering: AtomicBool::new(true),
+            noise_suppression: AtomicBool::new(false),
+            gate_micro: std::sync::atomic::AtomicU32::new(0),
             sources: Mutex::new(Vec::new()),
         })
     }
@@ -95,8 +101,25 @@ impl MixerControls {
         self.sources.lock().expect("sources poisoned").push(q);
     }
 
+    /// Unregister one queue (an app stopped playing audio).
+    pub fn remove(&self, q: &SourceQueue) {
+        self.sources.lock().expect("sources poisoned").retain(|x| !Arc::ptr_eq(&x.buf, &q.buf));
+    }
+
+    /// Unregister every queue (the capture side is being rebuilt).
+    pub fn clear_sources(&self) {
+        self.sources.lock().expect("sources poisoned").clear();
+    }
+
     pub fn set_mic_gain_db(&self, db: f32) {
         self.mic_gain_milli.store((db_to_linear(db) * 1000.0) as u32, Ordering::Relaxed);
+    }
+
+    /// Apply the mic processing settings from the config, live.
+    pub fn set_processing(&self, noise_suppression: bool, gate_db: Option<f32>) {
+        self.noise_suppression.store(noise_suppression, Ordering::Relaxed);
+        let gate = gate_db.map(|db| (db_to_linear(db) * 1_000_000.0) as u32).unwrap_or(0);
+        self.gate_micro.store(gate, Ordering::Relaxed);
     }
 }
 
@@ -104,12 +127,13 @@ pub fn db_to_linear(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
+/// What the mixer encodes. Changing any of this changes the files' audio
+/// streams, so it restarts the mixer (but never the screen capture).
+#[derive(Debug, Clone, PartialEq)]
 pub struct MixerConfig {
     pub tracks: Vec<Track>,
     pub bitrate_kbps: u32,
     pub opus: bool,
-    pub noise_suppression: bool,
-    pub noise_gate_db: Option<f32>,
 }
 
 /// Open encoders for the enabled tracks and start the mixer thread. Returns
@@ -120,6 +144,7 @@ pub fn start_mixer(
     tx: Sender<EngineMsg>,
     stop: Arc<AtomicBool>,
     epoch: Instant,
+    generation: u64,
 ) -> Result<Vec<(u8, StreamInfo)>, String> {
     let mut encoders = Vec::new();
     for &t in &cfg.tracks {
@@ -131,8 +156,7 @@ pub fn start_mixer(
     std::thread::Builder::new()
         .name("cinder-mixer".into())
         .spawn(move || {
-            let mut denoise = cfg.noise_suppression.then(crate::audio::Denoiser::new);
-            let gate = cfg.noise_gate_db.map(db_to_linear);
+            let mut denoise: Option<Denoiser> = None;
             let n = CHUNK_FRAMES * 2;
             let mut game = vec![0f32; n];
             let mut mic = vec![0f32; n];
@@ -163,10 +187,16 @@ pub fn start_mixer(
                 } else {
                     let g = controls.mic_gain_milli.load(Ordering::Relaxed) as f32 / 1000.0;
                     mic.iter_mut().for_each(|s| *s *= g);
-                    if let Some(d) = denoise.as_mut() {
-                        d.process(&mut mic);
+                    // Suppression can be switched on and off live; the model
+                    // is only kept while it is in use.
+                    if controls.noise_suppression.load(Ordering::Relaxed) {
+                        denoise.get_or_insert_with(Denoiser::new).process(&mut mic);
+                    } else {
+                        denoise = None;
                     }
-                    if let Some(th) = gate {
+                    let gate = controls.gate_micro.load(Ordering::Relaxed);
+                    if gate > 0 {
+                        let th = gate as f32 / 1_000_000.0;
                         let peak = mic.iter().fold(0f32, |a, s| a.max(s.abs()));
                         if peak < th {
                             mic.iter_mut().for_each(|s| *s = 0.0);
@@ -191,7 +221,7 @@ pub fn start_mixer(
                         Err(e) => tracing::warn!("audio encode {}: {e}", t.title()),
                     }
                 }
-                if !packets.is_empty() && tx.send(EngineMsg::Packets(packets)).is_err() {
+                if !packets.is_empty() && tx.send(EngineMsg::Packets(crate::engine::Producer::Audio(generation), packets)).is_err() {
                     break;
                 }
 
@@ -207,11 +237,8 @@ pub fn start_mixer(
                 }
                 chunks += 1;
             }
-            let mut tail = Vec::new();
-            for (_, enc) in encoders.iter_mut() {
-                tail.extend(enc.flush().unwrap_or_default());
-            }
-            let _ = tx.send(EngineMsg::Packets(tail));
+            // Stopped: a replacement mixer (or nothing) takes over from here,
+            // so the encoders' last few milliseconds are simply dropped.
         })
         .map_err(|e| e.to_string())?;
     Ok(infos)
@@ -278,6 +305,23 @@ mod tests {
         let mut out = [0.5f32; 4];
         q.take_into(&mut out);
         assert_eq!(out, [0.75, 0.75, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn controls_track_sources_and_processing() {
+        let c = MixerControls::new(false, 0.0);
+        let (a, b) = (SourceQueue::new(Track::Game), SourceQueue::new(Track::Mic));
+        c.add(a.clone());
+        c.add(b.clone());
+        c.remove(&a);
+        assert_eq!(c.sources.lock().unwrap().len(), 1);
+        c.clear_sources();
+        assert!(c.sources.lock().unwrap().is_empty());
+        c.set_processing(true, Some(-40.0));
+        assert!(c.noise_suppression.load(Ordering::Relaxed));
+        assert_eq!(c.gate_micro.load(Ordering::Relaxed), 10_000);
+        c.set_processing(false, None);
+        assert_eq!(c.gate_micro.load(Ordering::Relaxed), 0);
     }
 
     #[test]

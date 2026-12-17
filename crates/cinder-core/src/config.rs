@@ -190,9 +190,45 @@ impl Default for Audio {
     }
 }
 
+/// How global shortcuts are caught.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyBackend {
+    /// The desktop's Global Shortcuts portal first; X11 key grabs on X11
+    /// sessions; reading keyboards directly (evdev) for anything the portal
+    /// could not bind, when permitted.
+    #[default]
+    Auto,
+    /// Only the Global Shortcuts portal.
+    Portal,
+    /// Only X11 key grabs (X11 sessions).
+    X11,
+    /// Only reading the keyboards directly (needs the `input` group).
+    Evdev,
+    /// No global shortcuts; `cinder-ctl` and in-app keys still work.
+    Off,
+}
+
+impl HotkeyBackend {
+    pub const ALL: [HotkeyBackend; 5] = [HotkeyBackend::Auto, HotkeyBackend::Portal, HotkeyBackend::X11, HotkeyBackend::Evdev, HotkeyBackend::Off];
+}
+
+impl std::fmt::Display for HotkeyBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            HotkeyBackend::Auto => "Automatic (recommended)",
+            HotkeyBackend::Portal => "Desktop shortcuts portal",
+            HotkeyBackend::X11 => "X11 key grabs",
+            HotkeyBackend::Evdev => "Keyboard devices (evdev)",
+            HotkeyBackend::Off => "Off",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Hotkeys {
+    pub backend: HotkeyBackend,
     pub save_clip: String,
     pub toggle_recording: String,
     pub pause_recording: String,
@@ -204,6 +240,7 @@ pub struct Hotkeys {
 impl Default for Hotkeys {
     fn default() -> Self {
         Self {
+            backend: HotkeyBackend::Auto,
             save_clip: "Alt+F10".into(),
             toggle_recording: "Alt+F9".into(),
             pause_recording: "Alt+F8".into(),

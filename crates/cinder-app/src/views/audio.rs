@@ -2,8 +2,8 @@ use super::{card_titled, drawer, meter, page_header, section, segmented, setting
 use crate::app::{edit, Cinder, Drawer, Message};
 use crate::style::Type;
 use cinder_core::config::AudioMode;
-use iced::widget::{column, row, scrollable, slider, text, text_input};
-use iced::Alignment;
+use iced::widget::{column, container, row, scrollable, slider, text, text_input};
+use iced::{Alignment, Length};
 
 fn split_list(s: &str) -> Vec<String> {
     s.split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect()
@@ -49,6 +49,37 @@ pub fn view(app: &Cinder) -> El<'_> {
     ]
     .spacing(skin.sp(1.5));
 
+    let m = &app.meters;
+    let mic_live = a.mic_enabled && !app.status.mic_muted;
+    let gate_on = a.mic_noise_gate_db.is_some();
+    let gate_db = a.mic_noise_gate_db.unwrap_or(-45.0);
+    // The live input with the gate threshold on it: anything in the shaded
+    // part is silenced, so the slider can be set by eye while talking.
+    let sensitivity = column![
+        super::meter::meter(skin, "Input", m[2].level, m[2].peak, mic_live, a.mic_noise_gate_db),
+        row![
+            text("Noise gate").size(skin.type_size(Type::Label)).font(skin.weight(iced::font::Weight::Medium)).width(96),
+            slider(-70.0..=-10.0, gate_db, |v| edit(move |c| c.audio.mic_noise_gate_db = Some(v.round())))
+                .step(1.0_f32)
+                .width(Length::Fill)
+                .style(skin.slider()),
+            text(if gate_on { format!("{gate_db:.0} dB") } else { "off".into() }).size(skin.type_size(Type::Caption)).font(skin.mono()).width(44).align_x(Alignment::End),
+            switch(skin, gate_on, move |v| edit(move |c| c.audio.mic_noise_gate_db = v.then_some(gate_db))),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+        text(if !a.mic_enabled {
+            "Turn the microphone on to see its level."
+        } else if gate_on {
+            "Sound in the shaded part of the bar is silenced. Raise the gate until keyboard and fan noise stay inside it."
+        } else {
+            "Turn the gate on to silence the mic between words."
+        })
+        .size(skin.type_size(Type::Caption))
+        .style(skin.muted_text()),
+    ]
+    .spacing(skin.sp(1.25));
+
     let mic = column![
         setting(skin, "Record microphone", "Off by default. Track 3 in every file when on.", switch(skin, a.mic_enabled, |v| edit(move |c| c.audio.mic_enabled = v))),
         setting(
@@ -68,45 +99,22 @@ pub fn view(app: &Cinder) -> El<'_> {
             .spacing(10)
             .align_y(Alignment::Center),
         ),
+        container(sensitivity).padding(skin.sp(1.5)).width(Length::Fill).style(skin.well()),
     ]
     .spacing(skin.sp(1.5));
 
-    let gate_on = a.mic_noise_gate_db.is_some();
     let advanced = column![
         setting(skin, "Mixed master track", "Track 1, so normal players hear everything.", switch(skin, a.master_enabled, |v| edit(move |c| c.audio.master_enabled = v))),
-        setting(
-            skin,
-            "Noise gate",
-            "Silences the mic below a threshold.",
-            switch(skin, gate_on, |v| edit(move |c| c.audio.mic_noise_gate_db = v.then_some(-45.0))),
-        ),
-        setting(
-            skin,
-            "Gate threshold",
-            "",
-            row![
-                slider(-70.0..=-10.0, a.mic_noise_gate_db.unwrap_or(-45.0), |v| edit(move |c| {
-                    if c.audio.mic_noise_gate_db.is_some() {
-                        c.audio.mic_noise_gate_db = Some(v.round())
-                    }
-                }))
-                .width(200)
-                .style(skin.slider()),
-                text(format!("{:.0} dB", a.mic_noise_gate_db.unwrap_or(-45.0))).size(skin.type_size(Type::Label)).font(skin.mono()).width(70),
-            ]
-            .spacing(10),
-        ),
         text("Each track is written with its name (Master, Game, Mic, Comms) so DaVinci Resolve and Premiere show them separately.")
             .size(skin.type_size(Type::Caption))
             .style(skin.muted_text()),
     ]
     .spacing(skin.sp(1.5));
 
-    let m = &app.meters;
     let meters = column![
         meter(skin, "1  Master", m[0].level, m[0].peak, a.master_enabled),
         meter(skin, "2  Game", m[1].level, m[1].peak, true),
-        meter(skin, "3  Mic", m[2].level, m[2].peak, a.mic_enabled && !app.status.mic_muted),
+        super::meter::meter(skin, "3  Mic", m[2].level, m[2].peak, mic_live, a.mic_noise_gate_db),
         meter(skin, "4  Comms", m[3].level, m[3].peak, a.comms_enabled),
     ]
     .spacing(skin.sp(1.25));

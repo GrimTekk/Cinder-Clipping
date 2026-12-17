@@ -70,19 +70,56 @@ fn renders_a_timeline() {
     }
 
     // Playback from 2.5 s walks the split, sped-up clip and the second file in order.
-    let segs = player::segments(&tl);
+    let segs = std::sync::Arc::new(player::segments(&tl));
     assert_eq!(segs.len(), 3);
-    let mut seen = Vec::new();
+    let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    let previewer = player::Previewer::spawn(1080, 60.0, move |o| tx.send(o).is_ok());
     let started = std::time::Instant::now();
-    player::play(&segs, 2.5, 90, 30.0, &AtomicBool::new(false), |f| {
-        seen.push(f.at);
-        true
-    })
-    .unwrap();
+    previewer.send(player::Request::Play { segments: segs.clone(), from: 2.5, token: 7 });
+    let mut seen = Vec::new();
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_secs(10)).expect("previewer output") {
+            player::Output::Frame { token, frame } => {
+                assert_eq!(token, 7);
+                // Each source at its own native size (320x180 and 160x120), as NV12.
+                let (w, h) = (frame.width as usize, frame.height as usize);
+                assert!(matches!((w, h), (320, 180) | (160, 120)), "{w}x{h}");
+                assert!(matches!(frame.layout, cinder_engine::media::frame::Layout::Nv12 { .. }));
+                assert_eq!(frame.planes.len(), 2);
+                assert_eq!(frame.planes[0].len(), w * h);
+                assert_eq!(frame.planes[1].len(), w * h / 2);
+                seen.push(frame.at);
+            }
+            player::Output::Ended { token } => {
+                assert_eq!(token, 7);
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
     let took = started.elapsed().as_secs_f64();
     assert!(seen.windows(2).all(|w| w[1] > w[0]), "{seen:?}");
     assert!(seen.first().unwrap() - 2.5 < 0.1 && *seen.last().unwrap() > 3.8, "{seen:?}");
     assert!((1.2..2.5).contains(&took), "played 1.5 s in {took}");
+    // 120 fps footage at 2x is shown at the 60 fps display cap, then the
+    // 30 fps file frame by frame: well beyond the old 30 fps preview.
+    assert!(seen.len() >= 45, "only {} frames", seen.len());
+
+    // Seeking shows the exact frame, forward and back, from the open decoder.
+    for (i, at) in [1.0, 1.4, 0.2, 3.3].into_iter().enumerate() {
+        previewer.send(player::Request::Show { segments: segs.clone(), at, token: 100 + i as u64 });
+        match rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap() {
+            player::Output::Frame { token, frame } => {
+                assert_eq!(token, 100 + i as u64);
+                assert!((frame.at - at).abs() < 0.05, "asked {at}, got {}", frame.at);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    // Past the end there is nothing to show.
+    previewer.send(player::Request::Show { segments: segs.clone(), at: 99.0, token: 200 });
+    assert!(matches!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), player::Output::Frame { .. } | player::Output::Empty { .. }));
+    drop(previewer);
 
     // Cancelling removes the partial file.
     let out = dir.join("cancel.mp4");

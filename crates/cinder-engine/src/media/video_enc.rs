@@ -189,6 +189,8 @@ impl VideoEncoder {
                 opts.set("preset", if profile.encoder_preset.is_empty() { "p4" } else { &profile.encoder_preset });
                 opts.set("tune", "ll");
                 opts.set("zerolatency", "1");
+                // Requested keyframes become IDRs, so clips can start on them.
+                opts.set("forced-idr", "1");
             }
             EncoderBackend::Vaapi => {
                 if !profile.encoder_preset.is_empty() {
@@ -198,6 +200,9 @@ impl VideoEncoder {
             EncoderBackend::Software => {
                 if profile.codec == Codec::Hevc {
                     opts.set("x265-params", "log-level=error");
+                }
+                if profile.codec != Codec::Av1 {
+                    opts.set("forced-idr", "1");
                 }
                 if profile.codec == Codec::Av1 {
                     opts.set("preset", if profile.encoder_preset.is_empty() { "10" } else { &profile.encoder_preset });
@@ -238,17 +243,29 @@ impl VideoEncoder {
         StreamInfo { kind: StreamKind::Video, params: ffmpeg::codec::Parameters::from(&*self.encoder), title: "Video".into() }
     }
 
-    /// Encode one frame; returns any packets that came out.
+    /// Encode one frame at its own timestamp; returns any packets that came out.
     pub fn encode(&mut self, frame: &RawVideoFrame) -> Result<Vec<Packet>, EncodeError> {
+        self.encode_at(frame, frame.pts_us, false)
+    }
+
+    /// Encode `frame` with timestamp `pts_us`. With `force_key` the encoder
+    /// makes this frame a keyframe (an IDR), whatever its own GOP logic would
+    /// do; the capture loop uses this to place keyframes exactly at the
+    /// configured interval on every backend, which is what keeps the replay
+    /// buffer's sliding window precise.
+    pub fn encode_at(&mut self, frame: &RawVideoFrame, pts_us: i64, force_key: bool) -> Result<Vec<Packet>, EncodeError> {
         self.fill_sw_frame(frame)?;
-        self.sw_frame.set_pts(Some(frame.pts_us));
+        let kind = if force_key { ffmpeg::picture::Type::I } else { ffmpeg::picture::Type::None };
+        self.sw_frame.set_pts(Some(pts_us));
+        self.sw_frame.set_kind(kind);
         if let Some(v) = &self.vaapi {
             let mut hw = ffmpeg::frame::Video::empty();
             unsafe {
                 check(ff::av_hwframe_get_buffer(v.frames, hw.as_mut_ptr(), 0))?;
                 check(ff::av_hwframe_transfer_data(hw.as_mut_ptr(), self.sw_frame.as_ptr(), 0))?;
             }
-            hw.set_pts(Some(frame.pts_us));
+            hw.set_pts(Some(pts_us));
+            hw.set_kind(kind);
             self.encoder.send_frame(&hw)?;
         } else {
             self.encoder.send_frame(&self.sw_frame)?;
@@ -297,17 +314,28 @@ impl VideoEncoder {
             let ctx = scaling::Context::get(Pixel::BGRZ, f.width, f.height, self.input_format, self.width, self.height, scaling::Flags::BILINEAR)?;
             self.scaler = Some((ctx, f.width, f.height));
         }
-        let mut src = ffmpeg::frame::Video::new(Pixel::BGRZ, f.width, f.height);
-        let stride = src.stride(0);
-        let row = (f.width * 4) as usize;
-        {
-            let dst = src.data_mut(0);
-            for y in 0..f.height as usize {
-                dst[y * stride..y * stride + row].copy_from_slice(&f.data[y * f.stride..y * f.stride + row]);
+        let (scaler, _, _) = self.scaler.as_mut().expect("scaler set above");
+        // Scale straight from the captured bytes: no intermediate copy.
+        let src: [*const u8; 4] = [f.data.as_ptr(), ptr::null(), ptr::null(), ptr::null()];
+        let src_stride: [i32; 4] = [f.stride as i32, 0, 0, 0];
+        if f.data.len() < f.stride * f.height as usize {
+            return Err(EncodeError::Other("captured frame is smaller than its size says".into()));
+        }
+        unsafe {
+            let dst = self.sw_frame.as_mut_ptr();
+            let res = ff::sws_scale(
+                scaler.as_mut_ptr(),
+                src.as_ptr(),
+                src_stride.as_ptr(),
+                0,
+                f.height as i32,
+                (*dst).data.as_ptr(),
+                (*dst).linesize.as_ptr(),
+            );
+            if res < 0 {
+                return Err(EncodeError::Ffmpeg(ffmpeg::Error::from(res)));
             }
         }
-        let (scaler, _, _) = self.scaler.as_mut().expect("scaler set above");
-        scaler.run(&src, &mut self.sw_frame)?;
         Ok(())
     }
 }

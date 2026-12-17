@@ -1,14 +1,17 @@
 # Builds Cinder Capture from this source tree.
 #   cd packaging/arch && makepkg -si
 pkgname=cinder-capture
-pkgver=1.1.0beta1
+pkgver=2.0.0
 pkgrel=1
-pkgdesc="Replay buffer, screen recording, screenshots and a timeline editor for Wayland"
+pkgdesc="Replay buffer, screen recording, screenshots and a timeline editor for Linux"
 arch=('x86_64')
 license=('MIT')
 depends=('ffmpeg' 'pipewire' 'xdg-desktop-portal' 'dbus' 'gcc-libs' 'glibc' 'libxkbcommon' 'vulkan-icd-loader')
 optdepends=(
   'xdg-desktop-portal-hyprland: screen capture and global shortcuts on Hyprland'
+  'xdg-desktop-portal-kde: screen capture and global shortcuts on KDE Plasma'
+  'xdg-desktop-portal-gnome: screen capture and global shortcuts on GNOME'
+  'xdg-desktop-portal-wlr: screen capture on Sway and other wlroots compositors'
   'slurp: region and window screenshots'
   'libva-mesa-driver: hardware encoding on AMD (VAAPI)'
   'nvidia-utils: hardware encoding on NVIDIA (NVENC)'
@@ -43,7 +46,9 @@ check() {
 package() {
   install -Dm755 "$srcdir/target/release/cinder" "$pkgdir/usr/bin/cinder"
   install -Dm755 "$srcdir/target/release/cinder-ctl" "$pkgdir/usr/bin/cinder-ctl"
-  install -Dm644 "$_root/assets/cinder.desktop" "$pkgdir/usr/share/applications/cinder.desktop"
+  # The file name is the app id the portals use (screen sharing, global
+  # shortcuts), so it must match brand::APP_RDNN.
+  install -Dm644 "$_root/assets/dev.cinder.Capture.desktop" "$pkgdir/usr/share/applications/dev.cinder.Capture.desktop"
   install -Dm644 "$_root/assets/icon.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/cinder.svg"
   for size in 16 24 32 48 64 128 256 512; do
     install -Dm644 "$_root/assets/icons/hicolor/${size}x${size}/apps/cinder.png" \

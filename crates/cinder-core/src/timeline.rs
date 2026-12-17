@@ -364,6 +364,39 @@ impl Timeline {
         Some(id)
     }
 
+    /// Ripple-trim the clip under `t` so it starts at `t` (the part before
+    /// the playhead is removed and later clips close the gap). Returns the
+    /// clip's id, or None if `t` is too close to an edge.
+    pub fn trim_start_to(&mut self, t: f64) -> Option<u64> {
+        let hit = self.locate(t)?;
+        let c = &self.clips[hit.index];
+        if hit.offset * c.speed < MIN_CLIP || (c.duration() - hit.offset) * c.speed < MIN_CLIP {
+            return None;
+        }
+        let id = c.id;
+        self.set_in(id, hit.source);
+        Some(id)
+    }
+
+    /// Ripple-trim the clip under `t` so it ends at `t`.
+    pub fn trim_end_to(&mut self, t: f64) -> Option<u64> {
+        let hit = self.locate(t)?;
+        let c = &self.clips[hit.index];
+        if hit.offset * c.speed < MIN_CLIP || (c.duration() - hit.offset) * c.speed < MIN_CLIP {
+            return None;
+        }
+        let id = c.id;
+        self.set_out(id, hit.source);
+        Some(id)
+    }
+
+    /// Timeline position where clip `index` starts, and the clip, by id.
+    pub fn clip_span(&self, id: u64) -> Option<(f64, f64)> {
+        let i = self.index_of(id)?;
+        let start = self.start_of(i);
+        Some((start, start + self.clips[i].duration()))
+    }
+
     pub fn remove(&mut self, id: u64) -> bool {
         let before = self.clips.len() + self.music.len();
         self.clips.retain(|c| c.id != id);
@@ -590,4 +623,22 @@ mod tests {
         assert_eq!(Timeline::load(&path).unwrap(), t);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn ripple_trims_to_the_playhead() {
+        let mut tl = Timeline::default();
+        let a = tl.add_clip(PathBuf::from("a.mkv"), 10.0, 1920, 1080, 60.0, 1);
+        tl.add_clip(PathBuf::from("b.mkv"), 5.0, 1920, 1080, 60.0, 1);
+        // Cut the first 3 s of clip a; b moves up to close the gap.
+        assert_eq!(tl.trim_start_to(3.0), Some(a));
+        assert!((tl.clips[0].in_s - 3.0).abs() < 1e-9);
+        assert!((tl.duration() - 12.0).abs() < 1e-9);
+        // Then end a at what is now 4 s into the timeline.
+        assert_eq!(tl.trim_end_to(4.0), Some(a));
+        assert!((tl.clips[0].out_s - 7.0).abs() < 1e-9);
+        assert_eq!(tl.clip_span(a), Some((0.0, 4.0)));
+        // Right on an edge there's nothing to trim.
+        assert_eq!(tl.trim_start_to(0.0), None);
+    }
+
 }

@@ -10,17 +10,20 @@
 
 pub mod area;
 pub mod audio;
+pub mod dbus;
 pub mod engine;
 pub mod games;
+pub mod live_preview;
 pub mod gpu;
 pub mod media;
 pub mod protocol;
 pub mod ring;
 pub mod screenshot;
 pub mod source;
+pub mod windows;
 
 pub use engine::Backend;
-pub use protocol::{Command, EngineStatus, Event, Preview, RecordingState, ScreenshotKind, TrackLevels};
+pub use protocol::{CaptureState, Command, EngineStatus, Event, PreviewSize, RecordingState, ScreenshotKind, TrackLevels};
 
 use tokio::sync::mpsc;
 

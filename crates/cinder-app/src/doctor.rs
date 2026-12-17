@@ -10,7 +10,13 @@ use std::time::{Duration, Instant};
 pub fn run(args: &[String]) -> i32 {
     println!("{} doctor\n", cinder_core::brand::APP_DISPLAY_NAME);
     println!("Version: {}", env!("CARGO_PKG_VERSION"));
-    println!("Session: WAYLAND_DISPLAY={} XDG_CURRENT_DESKTOP={}", env("WAYLAND_DISPLAY"), env("XDG_CURRENT_DESKTOP"));
+    println!(
+        "Session: XDG_SESSION_TYPE={} WAYLAND_DISPLAY={} DISPLAY={} XDG_CURRENT_DESKTOP={}",
+        env("XDG_SESSION_TYPE"),
+        env("WAYLAND_DISPLAY"),
+        env("DISPLAY"),
+        env("XDG_CURRENT_DESKTOP")
+    );
 
     println!("\nGPUs");
     let gpus = gpu::vendors();
@@ -48,15 +54,50 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     println!("\nDesktop");
-    let on_path = |bin: &str| std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()));
-    println!("  {}slurp (region and window screenshots)", if on_path("slurp") { "✓ " } else { "✗ " });
-    println!("  {}Hyprland IPC (window screenshots, game window detection)", if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() { "✓ " } else { "✗ " });
     let portal = std::process::Command::new("busctl")
         .args(["--user", "--no-pager", "list"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("org.freedesktop.portal.Desktop"))
         .unwrap_or(false);
     println!("  {}xdg-desktop-portal on the session bus", if portal { "✓ " } else { "✗ " });
+    let on_path = |bin: &str| std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()));
+    println!("  {}slurp (region and window screenshots)", if on_path("slurp") { "✓ " } else { "✗ " });
+    let mut watcher = cinder_engine::windows::WindowWatcher::default();
+    let windows = watcher.windows();
+    println!(
+        "  {}window list for game detection ({} windows seen through X11/XWayland or Wayland toplevel protocols)",
+        if windows.is_empty() { "– " } else { "✓ " },
+        windows.len()
+    );
+    let x11 = crate::hotkeys::x11::is_x11_session();
+    println!("  session type: {}", if x11 { "X11" } else { "Wayland" });
+
+    println!("\nGlobal shortcuts");
+    println!("  backend setting: {}", config.hotkeys.backend);
+    println!("  {}Global Shortcuts portal (checked when the app runs; see Settings > Hotkeys)", if portal { "? " } else { "✗ " });
+    if x11 {
+        println!("  ✓ X11 key grabs available");
+    }
+    match crate::hotkeys::evdev::probe_permission() {
+        crate::hotkeys::BackendState::Active(d) => println!("  ✓ keyboard devices readable ({d})"),
+        crate::hotkeys::BackendState::NeedsPermission(hint) => println!("  ✗ keyboard devices not readable: {hint}"),
+        other => println!("  – keyboard devices: {}", other.detail()),
+    }
+    let (_, invalid) = crate::hotkeys::parsed(&config.hotkeys);
+    for bad in invalid {
+        println!("  ✗ shortcut \"{bad}\" is not a key combination Cinder understands");
+    }
+
+    println!("\nGame detection");
+    let procs = cinder_engine::games::read_procs();
+    let mut ctx = cinder_engine::games::Context::load();
+    println!("  {} of your processes, {} installed apps ({} games) found", procs.len(), ctx.entries.len(), ctx.entries.iter().filter(|e| e.is_game).count());
+    let snap = cinder_engine::games::Snapshot { procs: &procs, windows: &windows };
+    match cinder_engine::games::detect(&snap, &config.games, &mut ctx) {
+        Some(g) => println!("  ✓ detected now: {} ({})", g.name, g.process),
+        None => println!("  – no game running now"),
+    }
+
 
     let secs = args.iter().position(|a| a == "--record").and_then(|i| args.get(i + 1)).and_then(|s| s.parse::<u64>().ok());
     let Some(secs) = secs else {
@@ -92,7 +133,7 @@ pub fn run(args: &[String]) -> i32 {
             }
             Ok(Event::PortalToken(t)) => {
                 let mut c = Config::load(&Config::default_path()).unwrap_or_default();
-                c.capture.portal_restore_token = Some(t);
+                c.capture.portal_restore_token = t;
                 let _ = c.save(&Config::default_path());
             }
             Ok(Event::Error(e)) => println!("  error: {e}"),

@@ -1,24 +1,44 @@
 # Cinder Capture
 
-A fast clipping, screen recording and editing app for Linux (Wayland),
-written in Rust with [Iced](https://iced.rs).
+A fast clipping, screen recording and editing app for Linux (GNOME, KDE
+Plasma, Hyprland, Sway and other Wayland compositors, and X11), written in
+Rust with [Iced](https://iced.rs).
 
 - **Replay buffer**: always keeps the last 15 s to 30 min. Press a key and it is saved as a clip. The newest footage stays in RAM up to your limit, and older footage spills to disk instead of being dropped.
 - **Recording**: start and stop manually, or let Cinder record whole game sessions automatically.
 - **Screenshots** of a monitor, a region or a window, copied to the clipboard.
 - **Separate audio tracks** (Master, Game, Mic, Comms), with per-app isolation through PipeWire. The mic is off by default.
 - **Hardware encoding** with VAAPI on AMD and Intel and NVENC on NVIDIA, plus x264, x265 and SVT-AV1 in software. Up to 4K and 240 fps.
-- **Game detection** for Steam, Proton and Wine games, with per-game rules.
+- **Game detection** for Steam (native and Proton), Wine, Lutris, Heroic and Bottles games, Flatpak and Snap games (Sober / Roblox included), and anything installed as a game. Add any other game from a list of running apps, by picking its program, or by name.
 - **Library** on SQLite: thumbnails, kinds and folders, search, stars, and editable title, game, tags and notes. One-click MKV to MP4, MP4 for sharing, or MOV, all without re-encoding.
 - **Timeline editor**: a video lane, one lane per audio track and a music lane. Split, reorder, trim, duplicate, 0.25x to 4x speed, import any video or audio, undo and redo, real-time preview, and export to H.264, HEVC or AV1 in MP4 or MKV, with separate tracks or one mix.
 - **Motion blur** on export: blends the frames inside each output frame's shutter (45° to 360°). Record with the Motion blur source preset (240 fps) for the smoothest result, or use Interpolated mode on any footage.
 - **Tray control centre** with live status and the actions you choose.
 - **Seven themes**, plus your own accent colour, corner radius, density, font size and motion settings.
 
-Status: **1.1.0-beta.1**. Everything above is built and covered by tests, and
-the editor, renderer and spill-to-disk buffer have been exercised on real
-files. Screen capture, hardware encoders and the portal hotkeys still need a
-run on real hardware: please run the doctor (below) and report what it says.
+Status: **2.0.0**. Everything above is built and covered by tests. Screen
+capture, hardware encoders, hardware decoding and global shortcuts depend on
+your desktop and GPU: please run the doctor (below) and report what it says.
+
+### New in 2.0.0
+
+- **The screen-share prompt appears once.** Changing settings (microphone,
+  audio routing, encoder) restarts only the part that changed; the share
+  stays open. Turning the replay buffer off pauses the share instead of
+  closing it.
+- **Global shortcuts on every desktop**: the Global Shortcuts portal, X11
+  key grabs, or reading the keyboard directly, picked automatically, with a
+  status page that says what works and what to do if nothing does.
+- **Sharp, smooth previews.** Home and Editor previews are drawn at native
+  resolution from reused GPU textures (no flicker, no blank frames), the
+  Editor decodes on the GPU (VA-API, NVDEC or Vulkan) and plays at up to 60
+  fps, and both stop using CPU, GPU and memory when their tab isn't shown.
+- **Exact replay length.** A 2:00 buffer holds at most 2:00 (and at least
+  2:00 minus one keyframe interval), on every encoder.
+- **Better game detection** and a manual game picker.
+- **Editor**: trim to playhead (Q / W), tooltips with keys, a timecode while
+  trimming, right-click menus on clips; **Library**: right-click and ⋮ menus
+  on every capture; cleaner audio meters with the mic gate shown on them.
 
 ## Install on Arch
 
@@ -87,9 +107,24 @@ Cinder links.
 | Region screenshot | Alt+Shift+F12 |
 | Mic on or off | Alt+M |
 
-Cinder registers these through the desktop's GlobalShortcuts portal. On
-Hyprland you can bind them in your compositor instead. Settings > Hotkeys
-shows the exact lines; for example:
+They work while a fullscreen game has focus, and do exactly what the
+buttons in the app do. Cinder catches them in the best way your desktop
+offers (Settings > Hotkeys shows which is working):
+
+1. **The Global Shortcuts portal** on Wayland desktops (KDE Plasma, GNOME 48
+   and later, Hyprland, and others). Some desktops ask you to confirm the
+   keys once; some (Hyprland, for one) register the shortcuts but leave
+   assigning keys to you in their own settings.
+2. **X11 key grabs** on X11 sessions.
+3. **Reading the keyboard directly** when neither covers every shortcut.
+   This works on any desktop but needs permission to read input devices:
+
+   ```sh
+   sudo usermod -aG input "$USER"   # then log out and back in
+   ```
+
+You can also bind any key in your desktop's or compositor's own settings to
+run `cinder-ctl <action>`; Settings > Hotkeys lists the commands, e.g.:
 
 ```ini
 # ~/.config/hypr/hyprland.conf
@@ -124,13 +159,16 @@ Spilled buffer files are deleted when Cinder closes.
 | `CINDER_GPU=amd\|nvidia\|intel` | Override GPU detection |
 | `CINDER_VAAPI_DEVICE=/dev/dri/renderD129` | Pick a different VAAPI render node |
 | `CINDER_FFMPEG=/path/to/ffmpeg` | Render editor exports with a different ffmpeg |
+| `CINDER_HWDEC=off\|vaapi\|cuda\|vulkan` | Editor preview decoding (default: the best this GPU has) |
 | `RUST_LOG=cinder=debug` | More logging |
 
-## Known limits in this beta
+## Known limits
 
 - Capture copies frames through shared memory. Zero-copy DMA-BUF capture needs real GPU hardware to build and test, so it is not in this build.
 - Editor exports encode in software (x264, x265, SVT-AV1). Hardware export encoding is planned.
 - The editor preview is silent. Exports have full audio.
+- Settings that change a file's streams (video settings, or adding a track)
+  wait for a recording in progress to finish.
 - Window screenshots need Hyprland. Region screenshots work on any desktop with `slurp`.
 
 ## Building and testing

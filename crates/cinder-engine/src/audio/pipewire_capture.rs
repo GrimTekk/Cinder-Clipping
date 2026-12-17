@@ -25,7 +25,7 @@ const NEVER_GAME: [&str; 16] = [
     "dunst", "mako", "swaync", "obs", "cinder",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AudioRouting {
     pub isolate: bool,
     /// Lower-case names for the Game track; empty = everything except comms and NEVER_GAME.
@@ -145,9 +145,11 @@ fn main(routing: AudioRouting, controls: Arc<super::MixerControls>, stop: Arc<At
     let registry = core.get_registry_rc()?;
 
     let mut fixed: Vec<Capture> = Vec::new();
+    let mine: RefCell<Vec<SourceQueue>> = RefCell::new(Vec::new());
     let new_queue = |t: Track| {
         let q = SourceQueue::new(t);
         controls.add(q.clone());
+        mine.borrow_mut().push(q.clone());
         q
     };
 
@@ -164,12 +166,14 @@ fn main(routing: AudioRouting, controls: Arc<super::MixerControls>, stop: Arc<At
         fixed.push(open_capture(&core, "cinder-mic", props, new_queue(Track::Mic))?);
     }
 
-    // Per-application captures, keyed by the app stream's global id.
-    let per_app: Rc<RefCell<HashMap<u32, Capture>>> = Rc::new(RefCell::new(HashMap::new()));
+    // Per-application captures, keyed by the app stream's global id, with
+    // the queue each one feeds (unregistered when the app goes away).
+    let per_app: Rc<RefCell<HashMap<u32, (Capture, SourceQueue)>>> = Rc::new(RefCell::new(HashMap::new()));
     let per_app_add = per_app.clone();
     let per_app_rm = per_app.clone();
     let core_for_reg = core.clone();
     let controls_for_reg = controls.clone();
+    let controls_rm = controls.clone();
     let routing_for_reg = routing.clone();
     let _reg_listener = registry
         .add_listener_local()
@@ -186,17 +190,19 @@ fn main(routing: AudioRouting, controls: Arc<super::MixerControls>, stop: Arc<At
             let mut p = base_props(&label);
             p.insert(*pw::keys::TARGET_OBJECT, serial);
             let q = SourceQueue::new(track);
-            controls_for_reg.add(q.clone());
-            match open_capture(&core_for_reg, &label, p, q) {
+            match open_capture(&core_for_reg, &label, p, q.clone()) {
                 Ok(c) => {
                     tracing::info!("capturing {binary} ({app}) into {}", track.title());
-                    per_app_add.borrow_mut().insert(g.id, c);
+                    controls_for_reg.add(q.clone());
+                    per_app_add.borrow_mut().insert(g.id, (c, q));
                 }
                 Err(e) => tracing::warn!("could not capture {binary}: {e}"),
             }
         })
         .global_remove(move |id| {
-            per_app_rm.borrow_mut().remove(&id);
+            if let Some((_, q)) = per_app_rm.borrow_mut().remove(&id) {
+                controls_rm.remove(&q);
+            }
         })
         .register();
 
@@ -209,6 +215,15 @@ fn main(routing: AudioRouting, controls: Arc<super::MixerControls>, stop: Arc<At
     timer.update_timer(Some(Duration::from_millis(100)), Some(Duration::from_millis(100))).into_result()?;
     mainloop.run();
     drop(fixed);
+    // This capture side is gone; its queues must not feed the mixer. Only
+    // our own are removed, so a replacement capture that already started
+    // keeps its queues.
+    for (_, (_, q)) in per_app.borrow_mut().drain() {
+        controls.remove(&q);
+    }
+    for q in mine.borrow().iter() {
+        controls.remove(q);
+    }
     Ok(())
 }
 

@@ -130,7 +130,7 @@ pub fn view(app: &Cinder) -> El<'_> {
 mod tests {
     #[test]
     fn channel_names() {
-        assert!(super::VERSION.starts_with("1.1.0"));
+        assert!(super::VERSION.starts_with("2."));
         if super::is_prerelease() {
             assert!(super::channel().is_some());
         }

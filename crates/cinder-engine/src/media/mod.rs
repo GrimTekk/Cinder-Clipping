@@ -5,6 +5,7 @@
 //! counts (audio); the muxer rescales to whatever the container wants.
 
 pub mod audio_enc;
+pub mod frame;
 pub mod mux;
 pub mod player;
 pub mod probe;
@@ -53,11 +54,21 @@ impl std::fmt::Debug for StreamInfo {
 }
 
 /// One captured video frame in CPU memory, 4 bytes per pixel (BGRx).
+///
+/// The bytes live in a recycled [`frame::FrameBuf`], and frames travel
+/// between threads behind an `Arc`, so the encoder, screenshots and the live
+/// preview share one copy instead of each taking their own.
 #[derive(Debug, Clone)]
 pub struct RawVideoFrame {
     pub width: u32,
     pub height: u32,
     pub stride: usize,
-    pub data: Vec<u8>,
+    pub data: frame::FrameBuf,
     pub pts_us: i64,
+}
+
+impl From<Vec<u8>> for frame::FrameBuf {
+    fn from(v: Vec<u8>) -> Self {
+        frame::FrameBuf::owned(v)
+    }
 }

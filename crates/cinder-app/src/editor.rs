@@ -1,21 +1,26 @@
 //! The Editor tab's state and its update logic: a timeline with undo, a
-//! viewer fed by single-frame decodes or real-time playback, per-source
-//! stills and waveforms for the lanes, and background exports.
+//! viewer fed by a long-lived previewer thread (exact seeks and real-time
+//! playback at native resolution, hardware-decoded where possible),
+//! per-source stills and waveforms for the lanes, and background exports.
+//!
+//! The previewer exists only while the Editor is on screen: leaving the tab
+//! (or closing the window) ends its thread and frees its decoders, frames
+//! and GPU textures; coming back reopens it at the playhead.
 
 use crate::app::{blocking, Cinder, Message, Tab, ToastKind};
 use crate::library;
 use cinder_core::config::{Config, Container};
 use cinder_core::timeline::{AudioMode, BlurQuality, ExportCodec, ExportQuality, Resolution, Timeline};
+use cinder_engine::media::frame::VideoFrame;
 use cinder_engine::media::{player, render, thumbs};
+use iced::futures::SinkExt;
 use iced::widget::image::Handle;
-use iced::Task;
+use iced::{Subscription, Task};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// Height of viewer frames, in pixels.
-const VIEW_H: u32 = 360;
 /// Waveform resolution: peaks per second of source.
 pub const WAVE_RATE: u32 = 25;
 /// Undo depth.
@@ -50,6 +55,16 @@ pub struct ExportJob {
     pub output: PathBuf,
 }
 
+/// The previewer thread, shared with the UI as a cheap handle.
+#[derive(Clone)]
+pub struct PreviewerHandle(Arc<player::Previewer>);
+
+impl std::fmt::Debug for PreviewerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreviewerHandle")
+    }
+}
+
 pub struct EditorState {
     pub timeline: Timeline,
     undo: Vec<Timeline>,
@@ -60,11 +75,16 @@ pub struct EditorState {
     pub zoom: f32,
     pub snap: bool,
     pub panel: Panel,
-    pub frame: Option<Handle>,
-    frame_busy: bool,
-    frame_want: Option<f64>,
-    playing: Option<(u64, Arc<AtomicBool>)>,
-    play_gen: u64,
+    /// The picture in the viewer. Kept until the next one is ready, so
+    /// seeking and playback never flash an empty frame.
+    pub frame: Option<Arc<VideoFrame>>,
+    previewer: Option<PreviewerHandle>,
+    /// Token of the newest request; older answers are ignored.
+    token: u64,
+    /// A frame wanted before the previewer was ready.
+    pending_show: Option<f64>,
+    /// Token of the running playback.
+    playing: Option<u64>,
     pub assets: HashMap<PathBuf, SourceAssets>,
     assets_pending: HashSet<PathBuf>,
     pub export: Option<ExportJob>,
@@ -83,10 +103,10 @@ impl Default for EditorState {
             snap: true,
             panel: Panel::Clip,
             frame: None,
-            frame_busy: false,
-            frame_want: None,
+            previewer: None,
+            token: 0,
+            pending_show: None,
             playing: None,
-            play_gen: 0,
             assets: HashMap::new(),
             assets_pending: HashSet::new(),
             export: None,
@@ -116,9 +136,15 @@ impl EditorState {
     }
 
     fn stop(&mut self) {
-        if let Some((_, flag)) = self.playing.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
+        if self.playing.take().is_some()
+            && let Some(p) = &self.previewer {
+                p.0.send(player::Request::Stop);
+            }
+    }
+
+    fn next_token(&mut self) -> u64 {
+        self.token += 1;
+        self.token
     }
 
     fn clamp_playhead(&mut self) {
@@ -155,12 +181,17 @@ pub enum EdMsg {
     Assets(PathBuf, Result<SourceAssets, String>),
 
     Seek(f64),
-    FrameReady(f64, Option<Handle>),
     TogglePlay,
-    PlayFrame(u64, f64, Handle),
-    PlayEnded(u64),
     JumpCut(i32),
     Step(f64),
+    PreviewerReady(PreviewerHandle),
+    Preview(player::Output),
+
+    /// Run several edits in order (used by context menus).
+    Batch(Vec<EdMsg>),
+    /// Ripple-trim the clip under the playhead so it starts / ends there.
+    TrimStartToPlayhead,
+    TrimEndToPlayhead,
 
     Select(Option<u64>),
     Panel(Panel),
@@ -199,6 +230,8 @@ fn edits(msg: &EdMsg) -> bool {
     matches!(
         msg,
         EdMsg::Split
+            | EdMsg::TrimStartToPlayhead
+            | EdMsg::TrimEndToPlayhead
             | EdMsg::Delete
             | EdMsg::Duplicate
             | EdMsg::Shift(_)
@@ -280,17 +313,6 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             e.clamp_playhead();
             want_frame(e, e.playhead)
         }
-        EdMsg::FrameReady(t, handle) => {
-            e.frame_busy = false;
-            if e.playing.is_none()
-                && let Some(h) = handle {
-                    e.frame = Some(h);
-                }
-            match e.frame_want.take() {
-                Some(next) if (next - t).abs() > 1e-6 => want_frame(e, next),
-                _ => Task::none(),
-            }
-        }
         EdMsg::TogglePlay => {
             if e.playing.is_some() {
                 e.stop();
@@ -303,23 +325,70 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             if e.playhead >= total - 0.05 {
                 e.playhead = 0.0;
             }
-            e.play_gen += 1;
-            let flag = Arc::new(AtomicBool::new(false));
-            e.playing = Some((e.play_gen, flag.clone()));
-            play(e.play_gen, player::segments(&e.timeline), e.playhead, flag)
-        }
-        EdMsg::PlayFrame(run, at, h) => {
-            if e.playing.as_ref().is_some_and(|(g, _)| *g == run) {
-                e.playhead = at;
-                e.frame = Some(h);
+            if let Some(p) = e.previewer.clone() {
+                let token = e.next_token();
+                e.playing = Some(token);
+                p.0.send(player::Request::Play { segments: Arc::new(player::segments(&e.timeline)), from: e.playhead, token });
             }
             Task::none()
         }
-        EdMsg::PlayEnded(run) => {
-            if e.playing.as_ref().is_some_and(|(g, _)| *g == run) {
-                e.playing = None;
+        EdMsg::PreviewerReady(handle) => {
+            e.previewer = Some(handle);
+            let at = e.pending_show.take().unwrap_or(e.playhead);
+            want_frame(e, at)
+        }
+        EdMsg::Preview(out) => {
+            match out {
+                player::Output::Frame { token, frame } => {
+                    if e.playing == Some(token) {
+                        e.playhead = frame.at;
+                        e.frame = Some(frame);
+                    } else if token == e.token && e.playing.is_none() {
+                        e.frame = Some(frame);
+                    }
+                }
+                player::Output::Ended { token } => {
+                    if e.playing == Some(token) {
+                        e.playing = None;
+                    }
+                }
+                player::Output::Empty { token } => {
+                    if token == e.token && e.timeline.clips.is_empty() {
+                        e.frame = None;
+                    }
+                }
+                player::Output::Error { token, message } => {
+                    tracing::warn!("preview: {message}");
+                    if e.playing == Some(token) {
+                        e.playing = None;
+                    }
+                }
             }
             Task::none()
+        }
+        EdMsg::Batch(msgs) => {
+            let tasks: Vec<Task<Message>> = msgs.into_iter().map(|m| update(app, m)).collect();
+            return Task::batch(tasks);
+        }
+        EdMsg::TrimStartToPlayhead | EdMsg::TrimEndToPlayhead => {
+            e.stop();
+            let start = matches!(msg, EdMsg::TrimStartToPlayhead);
+            let done = if start { e.timeline.trim_start_to(e.playhead) } else { e.timeline.trim_end_to(e.playhead) };
+            match done {
+                Some(id) => {
+                    e.selected = Some(id);
+                    // Keep the playhead on the cut: the clip's new start, or its new end.
+                    if let Some((a, b)) = e.timeline.clip_span(id) {
+                        e.playhead = if start { a } else { (b - 1e-3).max(a) };
+                    }
+                    e.clamp_playhead();
+                    want_frame(e, e.playhead)
+                }
+                None => {
+                    e.undo.pop();
+                    Task::none()
+                }
+            }
         }
         EdMsg::JumpCut(dir) => {
             let cuts = e.timeline.cuts();
@@ -463,6 +532,10 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             e.selected = None;
             e.playhead = 0.0;
             e.frame = None;
+            // Nothing left to show: close the files the previewer had open.
+            if let Some(p) = &e.previewer {
+                p.0.send(player::Request::Release);
+            }
             Task::none()
         }
         EdMsg::Zoom(z) => {
@@ -596,24 +669,58 @@ fn probe(path: PathBuf) -> Task<Message> {
     Task::perform(blocking(move || thumbs::info(&p).map_err(|e| e.to_string())), move |res| ed(EdMsg::Probed(path.clone(), res)))
 }
 
-/// Show the frame at timeline time `t`, decoding at most one at a time and
-/// skipping to the latest request.
+/// Show the frame at timeline time `t`. The previewer works on the newest
+/// request only, so this can be called for every mouse move while scrubbing.
 fn want_frame(e: &mut EditorState, t: f64) -> Task<Message> {
-    if e.frame_busy {
-        e.frame_want = Some(t);
-        return Task::none();
-    }
-    let Some(hit) = e.timeline.locate(t) else {
+    if e.timeline.clips.is_empty() {
         e.frame = None;
         return Task::none();
-    };
-    e.frame_busy = true;
-    let path = e.timeline.clips[hit.index].source.clone();
-    let at = hit.source;
-    Task::perform(
-        blocking(move || thumbs::frame_at(&path, at, VIEW_H).map_err(|e| e.to_string())),
-        move |res| ed(EdMsg::FrameReady(t, res.ok().map(|f| Handle::from_rgba(f.width, f.height, f.rgba)))),
-    )
+    }
+    match e.previewer.clone() {
+        Some(p) => {
+            let token = e.next_token();
+            p.0.send(player::Request::Show { segments: Arc::new(player::segments(&e.timeline)), at: t, token });
+        }
+        None => e.pending_show = Some(t),
+    }
+    Task::none()
+}
+
+/// Leaving the Editor: stop playback, end the previewer thread (its decoders
+/// and hardware surfaces go with it) and drop the viewer's frame.
+pub fn release(e: &mut EditorState) {
+    e.stop();
+    e.previewer = None;
+    e.frame = None;
+    e.pending_show = None;
+}
+
+/// Previewer frames are decoded at most this tall: the viewer's size in
+/// real pixels, in steps so a window resize doesn't restart the thread.
+fn preview_height(app: &Cinder) -> u32 {
+    let px = (app.window_height * app.scale).max(1.0);
+    let step = 360.0;
+    ((px / step).ceil() * step).clamp(720.0, 2160.0) as u32
+}
+
+/// The Editor's previewer thread, alive only while this subscription is.
+pub fn previewer_subscription(app: &Cinder) -> Subscription<Message> {
+    Subscription::run_with(preview_height(app), |max_h| previewer_stream(*max_h)).map(Message::Ed)
+}
+
+fn previewer_stream(max_height: u32) -> impl iced::futures::Stream<Item = EdMsg> + use<> {
+    iced::stream::channel(4, async move |mut out| {
+        // Two frames in flight at most: the queue between the decoder and
+        // the UI stays tiny however fast the decoder is.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<player::Output>(2);
+        let previewer = player::Previewer::spawn(max_height, 60.0, move |o| tx.blocking_send(o).is_ok());
+        let _ = out.send(EdMsg::PreviewerReady(PreviewerHandle(Arc::new(previewer)))).await;
+        while let Some(o) = rx.recv().await {
+            if out.send(EdMsg::Preview(o)).await.is_err() {
+                break;
+            }
+        }
+    })
 }
 
 /// While trimming, show the frame at the edge being moved.
@@ -622,21 +729,6 @@ fn preview_source(e: &mut EditorState, id: u64, head: bool) -> Task<Message> {
     let start = e.timeline.start_of(i);
     let t = if head { start } else { start + e.timeline.clips[i].duration() - 0.001 };
     want_frame(e, t.max(0.0))
-}
-
-fn play(run: u64, segments: Vec<player::Segment>, from: f64, stop: Arc<AtomicBool>) -> Task<Message> {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Message>(2);
-    std::thread::Builder::new()
-        .name("cinder-player".into())
-        .spawn(move || {
-            let res = player::play(&segments, from, VIEW_H, 30.0, &stop, |f| tx.blocking_send(ed(EdMsg::PlayFrame(run, f.at, Handle::from_rgba(f.width, f.height, f.rgba)))).is_ok());
-            if let Err(err) = res {
-                tracing::warn!(%err, "preview playback stopped");
-            }
-            let _ = tx.blocking_send(ed(EdMsg::PlayEnded(run)));
-        })
-        .expect("spawn player thread");
-    Task::run(receiver_stream(rx), |m| m)
 }
 
 fn run_export(plan: render::RenderPlan, cancel: Arc<AtomicBool>) -> Task<Message> {
@@ -666,25 +758,30 @@ fn receiver_stream<T: Send + 'static>(rx: tokio::sync::mpsc::Receiver<T>) -> imp
     iced::futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|v| (v, rx)) })
 }
 
-/// Ask the desktop's file chooser for videos or audio to import.
+/// Ask the desktop's file chooser for videos or audio to import. Runs on the
+/// shared portal runtime (see `cinder_engine::dbus`).
 async fn pick_files() -> Result<Vec<PathBuf>, String> {
-    use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
-    let request = SelectedFiles::open_file()
-        .title("Import into the Editor")
-        .modal(true)
-        .multiple(true)
-        .filter(FileFilter::new("Video and audio").mimetype("video/*").mimetype("audio/*"))
-        .filter(FileFilter::new("Video").mimetype("video/*"))
-        .filter(FileFilter::new("Audio").mimetype("audio/*"))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    match request.response() {
-        Ok(files) => Ok(files.uris().iter().filter_map(|u| file_uri_to_path(u.as_str())).collect()),
-        // Closing the dialog is not an error.
-        Err(ashpd::Error::Response(_)) => Ok(Vec::new()),
-        Err(e) => Err(e.to_string()),
-    }
+    cinder_engine::dbus::spawn(async {
+        use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
+        cinder_engine::dbus::ensure_registered().await;
+        let request = SelectedFiles::open_file()
+            .title("Import into the Editor")
+            .modal(true)
+            .multiple(true)
+            .filter(FileFilter::new("Video and audio").mimetype("video/*").mimetype("audio/*"))
+            .filter(FileFilter::new("Video").mimetype("video/*"))
+            .filter(FileFilter::new("Audio").mimetype("audio/*"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        match request.response() {
+            Ok(files) => Ok(files.uris().iter().filter_map(|u| file_uri_to_path(u.as_str())).collect()),
+            // Closing the dialog is not an error.
+            Err(ashpd::Error::Response(_)) => Ok(Vec::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await
 }
 
 /// `file:///a%20b.mkv` to `/a b.mkv`.

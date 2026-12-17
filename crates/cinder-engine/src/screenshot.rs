@@ -70,7 +70,7 @@ mod tests {
 
     #[test]
     fn saves_all_formats() {
-        let frame = RawVideoFrame { width: 4, height: 2, stride: 16, data: vec![200; 32], pts_us: 0 };
+        let frame = RawVideoFrame { width: 4, height: 2, stride: 16, data: vec![200; 32].into(), pts_us: 0 };
         let dir = std::env::temp_dir().join(format!("cinder-shot-{}", std::process::id()));
         for (fmt, ext) in [(ImageFormat::Png, "png"), (ImageFormat::Webp, "webp"), (ImageFormat::Jpg, "jpg")] {
             let p = dir.join(format!("s.{ext}"));

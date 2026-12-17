@@ -18,7 +18,7 @@ fn pattern(w: u32, h: u32, n: u32, pts_us: i64) -> RawVideoFrame {
             data[i + 2] = 128;
         }
     }
-    RawVideoFrame { width: w, height: h, stride: (w * 4) as usize, data, pts_us }
+    RawVideoFrame { width: w, height: h, stride: (w * 4) as usize, data: data.into(), pts_us }
 }
 
 fn probe(path: &std::path::Path) -> (usize, f64, Vec<String>) {

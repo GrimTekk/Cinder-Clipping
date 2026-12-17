@@ -1,15 +1,30 @@
-//! Real-time, silent preview playback of an Editor timeline.
+//! The Editor's previewer: scrubbing and real-time playback of a timeline.
 //!
-//! One thread decodes the clips in order from the playhead, paces frames to
-//! the wall clock at each clip's speed and hands small RGBA frames to the UI.
-//! Frames that would arrive late are dropped rather than slowing playback.
+//! One long-lived thread owns the decoders, so scrubbing doesn't reopen the
+//! file (and the GPU decoder) for every frame:
+//!
+//! - **Hardware decoding** through VA-API (AMD, Intel), CUDA/NVDEC (NVIDIA)
+//!   or Vulkan Video, whichever this machine has, falling back to
+//!   multi-threaded software decoding per file. `CINDER_HWDEC=off|vaapi|
+//!   cuda|vulkan` overrides the choice.
+//! - **NV12 output** at the source's own resolution (capped at
+//!   `max_height`): half the memory of RGBA, and converted to RGB on the GPU
+//!   by the viewer.
+//! - **Bounded memory**: frames live in a small recycled pool, at most two
+//!   files stay open, and everything is freed when the previewer is dropped
+//!   (the UI drops it when the Editor tab closes).
+//! - **Latest request wins**: a new seek or play cancels unfinished work,
+//!   so dragging the playhead stays responsive.
 
-use super::ffmpeg;
-use super::thumbs::{to_rgba, Thumb};
+use super::ffmpeg::{self, format::Pixel, software::scaling, sys as ff};
+use super::frame::{BufPool, FrameBuf, Layout, VideoFrame};
 use super::video_enc::EncodeError;
 use cinder_core::timeline::Timeline;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// One clip as the player sees it.
@@ -21,6 +36,12 @@ pub struct Segment {
     pub speed: f64,
     /// Where it starts on the timeline.
     pub start: f64,
+}
+
+impl Segment {
+    fn len(&self) -> f64 {
+        (self.out_s - self.in_s) / self.speed
+    }
 }
 
 pub fn segments(tl: &Timeline) -> Vec<Segment> {
@@ -35,89 +56,570 @@ pub fn segments(tl: &Timeline) -> Vec<Segment> {
         .collect()
 }
 
-/// Play from timeline time `from` until the end, `stop` is set, or `show`
-/// returns false. `show` gets each frame with its timeline time in `at`.
-pub fn play(segments: &[Segment], from: f64, height: u32, max_fps: f64, stop: &AtomicBool, mut show: impl FnMut(Thumb) -> bool) -> Result<(), EncodeError> {
-    super::init();
-    let clock = Instant::now();
-    let min_gap = 1.0 / max_fps.max(1.0);
-    let mut last_shown = f64::NEG_INFINITY;
-    let mut last_wall = clock;
+/// What the previewer is asked to do. Each request carries a token that the
+/// UI uses to ignore output from superseded requests.
+#[derive(Debug, Clone)]
+pub enum Request {
+    /// Show the exact frame at timeline time `at`.
+    Show { segments: Arc<Vec<Segment>>, at: f64, token: u64 },
+    /// Play from `from` in real time until the end or the next request.
+    Play { segments: Arc<Vec<Segment>>, from: f64, token: u64 },
+    /// Stop playing; keep the decoders.
+    Stop,
+    /// Close the decoders and free their memory (the previewer stays).
+    Release,
+}
 
-    for seg in segments {
-        let len = (seg.out_s - seg.in_s) / seg.speed;
-        if seg.start + len <= from {
-            continue;
+#[derive(Debug, Clone)]
+pub enum Output {
+    Frame { token: u64, frame: Arc<VideoFrame> },
+    /// Playback reached the end (or was asked to stop).
+    Ended { token: u64 },
+    /// Nothing to show at that time (a gap or past the end).
+    Empty { token: u64 },
+    Error { token: u64, message: String },
+}
+
+/// Handle to the previewer thread. Dropping it ends the thread.
+pub struct Previewer {
+    tx: Sender<Request>,
+}
+
+impl std::fmt::Debug for Previewer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Previewer")
+    }
+}
+
+impl Previewer {
+    /// Start the thread. `emit` gets every output; when it returns false
+    /// (the UI went away) the thread ends and frees everything.
+    pub fn spawn(max_height: u32, max_fps: f64, emit: impl FnMut(Output) -> bool + Send + 'static) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("cinder-previewer".into())
+            .spawn(move || Worker::new(max_height, max_fps, emit).run(rx))
+            .expect("spawn previewer thread");
+        Self { tx }
+    }
+
+    pub fn send(&self, r: Request) {
+        let _ = self.tx.send(r);
+    }
+}
+
+// ---- hardware decoding -------------------------------------------------------
+
+/// A hardware decoding device, shared by every file the previewer opens.
+struct HwDevice {
+    buf: *mut ff::AVBufferRef,
+    pix: ff::AVPixelFormat,
+}
+
+unsafe impl Send for HwDevice {}
+
+impl Drop for HwDevice {
+    fn drop(&mut self) {
+        unsafe { ff::av_buffer_unref(&mut self.buf) };
+    }
+}
+
+fn hw_candidates() -> Vec<(ff::AVHWDeviceType, ff::AVPixelFormat, &'static str)> {
+    use ff::AVHWDeviceType as T;
+    use ff::AVPixelFormat as P;
+    let vaapi = (T::AV_HWDEVICE_TYPE_VAAPI, P::AV_PIX_FMT_VAAPI, "VA-API");
+    let cuda = (T::AV_HWDEVICE_TYPE_CUDA, P::AV_PIX_FMT_CUDA, "NVDEC");
+    let vulkan = (T::AV_HWDEVICE_TYPE_VULKAN, P::AV_PIX_FMT_VULKAN, "Vulkan");
+    match std::env::var("CINDER_HWDEC").map(|s| s.to_ascii_lowercase()).as_deref() {
+        Ok("off" | "none" | "0" | "software") => vec![],
+        Ok("vaapi") => vec![vaapi],
+        Ok("cuda" | "nvdec") => vec![cuda],
+        Ok("vulkan") => vec![vulkan],
+        _ => match crate::gpu::primary_vendor() {
+            crate::gpu::Vendor::Nvidia => vec![cuda, vaapi, vulkan],
+            _ => vec![vaapi, vulkan, cuda],
+        },
+    }
+}
+
+fn open_hw_device() -> Option<HwDevice> {
+    for (kind, pix, name) in hw_candidates() {
+        let mut buf: *mut ff::AVBufferRef = ptr::null_mut();
+        let device = if kind == ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI {
+            std::ffi::CString::new(super::video_enc::vaapi_device()).ok()
+        } else {
+            None
+        };
+        let dev_ptr = device.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+        let res = unsafe { ff::av_hwdevice_ctx_create(&mut buf, kind, dev_ptr, ptr::null_mut(), 0) };
+        if res >= 0 && !buf.is_null() {
+            tracing::info!("editor preview decodes with {name}");
+            return Some(HwDevice { buf, pix });
         }
-        let src_from = seg.in_s + (from - seg.start).max(0.0) * seg.speed;
-        let mut ictx = ffmpeg::format::input(&seg.path)?;
-        let stream = ictx.streams().best(ffmpeg::media::Type::Video).ok_or_else(|| EncodeError::Other("file has no video".into()))?;
+    }
+    tracing::info!("editor preview decodes in software");
+    None
+}
+
+/// Picks the hardware format when the decoder offers it, else the first
+/// software one. The wanted format is stashed in `opaque`.
+unsafe extern "C" fn pick_format(ctx: *mut ff::AVCodecContext, fmts: *const ff::AVPixelFormat) -> ff::AVPixelFormat {
+    unsafe {
+        let want = (*ctx).opaque as usize as i32;
+        let mut p = fmts;
+        let mut first_sw = ff::AVPixelFormat::AV_PIX_FMT_NONE;
+        while *p != ff::AVPixelFormat::AV_PIX_FMT_NONE {
+            if *p as i32 == want {
+                return *p;
+            }
+            let desc = ff::av_pix_fmt_desc_get(*p);
+            let hw = !desc.is_null() && ((*desc).flags & ff::AV_PIX_FMT_FLAG_HWACCEL as u64) != 0;
+            if !hw && first_sw == ff::AVPixelFormat::AV_PIX_FMT_NONE {
+                first_sw = *p;
+            }
+            p = p.add(1);
+        }
+        first_sw
+    }
+}
+
+// ---- one open file -------------------------------------------------------------
+
+struct Source {
+    input: ffmpeg::format::context::Input,
+    stream: usize,
+    tb: f64,
+    decoder: ffmpeg::decoder::Video,
+    hw: bool,
+    frame_dur: f64,
+    /// Source time of the last frame decoded, to decode forward instead of
+    /// seeking when the next request is just ahead.
+    last_t: Option<f64>,
+    /// A frame that was decoded but not used yet (it lay past the target).
+    pending: Option<ffmpeg::frame::Video>,
+    eof: bool,
+}
+
+impl Source {
+    fn open(path: &Path, hw: Option<&HwDevice>) -> Result<Self, EncodeError> {
+        let input = ffmpeg::format::input(path)?;
+        let stream = input.streams().best(ffmpeg::media::Type::Video).ok_or_else(|| EncodeError::Other("file has no video".into()))?;
         let index = stream.index();
         let tb = f64::from(stream.time_base());
-        let mut decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?.decoder().video()?;
-        let (sw, sh) = (decoder.width().max(1), decoder.height().max(1));
-        let h = height.max(2) & !1;
-        let w = ((sw as u64 * h as u64 / sh as u64) as u32).max(2) & !1;
-        let ts = (src_from * 1e6) as i64;
-        ictx.seek(ts, ..ts + 1)?;
-        let mut scaler: Option<ffmpeg::software::scaling::Context> = None;
-        let mut frame = ffmpeg::frame::Video::empty();
+        let rate = stream.avg_frame_rate();
+        let fps = if rate.denominator() != 0 && rate.numerator() > 0 { f64::from(rate) } else { 60.0 };
+        let mut ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+        if let Some(dev) = hw {
+            unsafe {
+                let raw = ctx.as_mut_ptr();
+                (*raw).hw_device_ctx = ff::av_buffer_ref(dev.buf);
+                (*raw).opaque = dev.pix as i32 as usize as *mut std::ffi::c_void;
+                (*raw).get_format = Some(pick_format);
+            }
+        } else {
+            ctx.set_threading(ffmpeg::codec::threading::Config { kind: ffmpeg::codec::threading::Type::Frame, count: threads });
+        }
+        let decoder = ctx.decoder().video()?;
+        Ok(Self { input, stream: index, tb, decoder, hw: hw.is_some(), frame_dur: 1.0 / fps.clamp(1.0, 1000.0), last_t: None, pending: None, eof: false })
+    }
 
-        for (s, packet) in ictx.packets() {
-            if stop.load(Ordering::Relaxed) {
-                return Ok(());
+    fn seek(&mut self, t: f64) -> Result<(), EncodeError> {
+        let ts = (t.max(0.0) * 1e6) as i64;
+        self.input.seek(ts, ..ts + 1)?;
+        self.decoder.flush();
+        self.last_t = None;
+        self.pending = None;
+        self.eof = false;
+        Ok(())
+    }
+
+    /// The next decoded frame and its source time, or None at the end.
+    fn next(&mut self) -> Result<Option<(ffmpeg::frame::Video, f64)>, EncodeError> {
+        if let Some(f) = self.pending.take() {
+            let t = self.time_of(&f);
+            return Ok(Some((f, t)));
+        }
+        let mut frame = ffmpeg::frame::Video::empty();
+        loop {
+            if self.decoder.receive_frame(&mut frame).is_ok() {
+                let t = self.time_of(&frame);
+                self.last_t = Some(t);
+                return Ok(Some((frame, t)));
             }
-            if s.index() != index || decoder.send_packet(&packet).is_err() {
-                continue;
+            if self.eof {
+                return Ok(None);
             }
-            while decoder.receive_frame(&mut frame).is_ok() {
-                let src_t = frame.pts().map(|p| p as f64 * tb).unwrap_or(src_from);
-                if src_t + 1e-3 < src_from {
-                    continue;
+            let mut packet = ffmpeg::Packet::empty();
+            match packet.read(&mut self.input) {
+                Ok(()) => {
+                    if packet.stream() == self.stream {
+                        // A corrupt packet is skipped rather than ending playback.
+                        let _ = self.decoder.send_packet(&packet);
+                    }
                 }
-                if src_t >= seg.out_s {
-                    break;
+                Err(ffmpeg::Error::Eof) => {
+                    let _ = self.decoder.send_eof();
+                    self.eof = true;
                 }
-                let at = seg.start + (src_t - seg.in_s) / seg.speed;
-                if at - last_shown < min_gap - 1e-4 {
-                    continue;
-                }
-                let due = clock + Duration::from_secs_f64((at - from).max(0.0));
-                let now = Instant::now();
-                // Behind by more than a few frames: drop, unless the picture
-                // has been frozen for a while.
-                if now > due + Duration::from_millis(60) && now.duration_since(last_wall) < Duration::from_millis(250) {
-                    continue;
-                }
-                if due > now {
-                    std::thread::sleep(due - now);
-                }
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                let sc = match &mut scaler {
-                    Some(s) => s,
-                    None => scaler.insert(ffmpeg::software::scaling::Context::get(
-                        frame.format(),
-                        frame.width(),
-                        frame.height(),
-                        ffmpeg::format::Pixel::RGBA,
-                        w,
-                        h,
-                        ffmpeg::software::scaling::Flags::FAST_BILINEAR,
-                    )?),
-                };
-                let rgba = to_rgba(sc, &frame, w, h)?;
-                last_shown = at;
-                last_wall = Instant::now();
-                if !show(Thumb { width: w, height: h, rgba, at }) {
-                    return Ok(());
-                }
-            }
-            if frame.pts().map(|p| p as f64 * tb >= seg.out_s).unwrap_or(false) {
-                break;
+                Err(e) => return Err(e.into()),
             }
         }
     }
-    Ok(())
+
+    fn time_of(&self, f: &ffmpeg::frame::Video) -> f64 {
+        f.timestamp().or(f.pts()).map(|p| p as f64 * self.tb).unwrap_or(self.last_t.unwrap_or(0.0) + self.frame_dur)
+    }
+
+    /// Decode up to the frame showing at source time `t`.
+    fn frame_at(&mut self, t: f64, cancelled: &mut dyn FnMut() -> bool) -> Result<Option<ffmpeg::frame::Video>, EncodeError> {
+        let close_ahead = self.last_t.is_some_and(|last| t >= last - 1e-6 && t - last < 1.5);
+        if !close_ahead {
+            self.seek(t)?;
+        }
+        let mut best: Option<ffmpeg::frame::Video> = None;
+        let mut n = 0u32;
+        while let Some((f, ft)) = self.next()? {
+            if ft > t + self.frame_dur * 0.5 {
+                // Past the target: show the previous frame, keep this one.
+                if best.is_some() {
+                    self.pending = Some(f);
+                    break;
+                }
+                best = Some(f);
+                break;
+            }
+            best = Some(f);
+            n += 1;
+            if n.is_multiple_of(8) && cancelled() {
+                return Ok(None);
+            }
+        }
+        Ok(best)
+    }
+}
+
+// ---- conversion to NV12 -------------------------------------------------------------
+
+/// A scaler and the (format, source size, target size) it was made for.
+type CachedScaler = (scaling::Context, (Pixel, u32, u32, u32, u32));
+
+struct Converter {
+    pool: Arc<BufPool>,
+    max_height: u32,
+    scaler: Option<CachedScaler>,
+    sw: ffmpeg::frame::Video,
+    nv12: ffmpeg::frame::Video,
+}
+
+fn is_hw_format(p: Pixel) -> bool {
+    matches!(p, Pixel::VAAPI | Pixel::CUDA | Pixel::VULKAN | Pixel::DRM_PRIME)
+}
+
+impl Converter {
+    fn new(max_height: u32) -> Self {
+        Self { pool: BufPool::new(4), max_height, scaler: None, sw: ffmpeg::frame::Video::empty(), nv12: ffmpeg::frame::Video::empty() }
+    }
+
+    fn convert(&mut self, frame: &ffmpeg::frame::Video, at: f64) -> Result<VideoFrame, EncodeError> {
+        // Hardware frames come down to system memory first (NV12 or P010).
+        let src: &ffmpeg::frame::Video = if is_hw_format(frame.format()) {
+            unsafe {
+                ff::av_frame_unref(self.sw.as_mut_ptr());
+                let r = ff::av_hwframe_transfer_data(self.sw.as_mut_ptr(), frame.as_ptr(), 0);
+                if r < 0 {
+                    return Err(EncodeError::Ffmpeg(ffmpeg::Error::from(r)));
+                }
+                ff::av_frame_copy_props(self.sw.as_mut_ptr(), frame.as_ptr());
+            }
+            &self.sw
+        } else {
+            frame
+        };
+        let (w, h) = (src.width(), src.height());
+        let full_range = matches!(src.color_range(), ffmpeg::color::Range::JPEG) || matches!(src.format(), Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ444P);
+        let bt709 = match src.color_space() {
+            ffmpeg::color::Space::BT709 | ffmpeg::color::Space::BT2020NCL | ffmpeg::color::Space::BT2020CL => true,
+            ffmpeg::color::Space::BT470BG | ffmpeg::color::Space::SMPTE170M => false,
+            _ => h >= 720,
+        };
+        let (tw, th) = if h > self.max_height {
+            let th = self.max_height & !1;
+            (((w as u64 * th as u64 / h.max(1) as u64) as u32).max(2) & !1, th)
+        } else {
+            (w & !1, h & !1)
+        };
+        if tw == 0 || th == 0 {
+            return Err(EncodeError::Other("empty frame".into()));
+        }
+        let layout = Layout::Nv12 { full_range, bt709 };
+        let direct = (tw, th) == (w & !1, h & !1);
+        match src.format() {
+            Pixel::NV12 if direct => Ok(self.copy_nv12(src, tw, th, layout, at)),
+            Pixel::YUV420P | Pixel::YUVJ420P if direct => Ok(self.interleave_i420(src, tw, th, layout, at)),
+            fmt => {
+                // Anything else (10-bit, 4:2:2, 4:4:4, RGB, or a size change):
+                // one swscale pass to NV12 at the target size.
+                let key = (fmt, w, h, tw, th);
+                if self.scaler.as_ref().is_none_or(|(_, k)| *k != key) {
+                    let flags = if th < h { scaling::Flags::AREA } else { scaling::Flags::BICUBIC };
+                    let ctx = scaling::Context::get(fmt, w, h, Pixel::NV12, tw, th, flags | scaling::Flags::ACCURATE_RND | scaling::Flags::FULL_CHR_H_INT)?;
+                    self.scaler = Some((ctx, key));
+                    self.nv12 = ffmpeg::frame::Video::new(Pixel::NV12, tw, th);
+                }
+                let (ctx, _) = self.scaler.as_mut().expect("set above");
+                ctx.run(src, &mut self.nv12)?;
+                let nv12 = std::mem::replace(&mut self.nv12, ffmpeg::frame::Video::empty());
+                let out = self.copy_nv12(&nv12, tw, th, layout, at);
+                self.nv12 = nv12;
+                Ok(out)
+            }
+        }
+    }
+
+    fn copy_plane(&self, src: &[u8], src_stride: usize, row: usize, rows: usize) -> (FrameBuf, usize) {
+        let mut out = self.pool.get(row * rows);
+        for y in 0..rows {
+            out[y * row..(y + 1) * row].copy_from_slice(&src[y * src_stride..y * src_stride + row]);
+        }
+        (out, row)
+    }
+
+    fn copy_nv12(&self, f: &ffmpeg::frame::Video, w: u32, h: u32, layout: Layout, at: f64) -> VideoFrame {
+        let (y, ys) = self.copy_plane(f.data(0), f.stride(0), w as usize, h as usize);
+        let cw = w.div_ceil(2) as usize * 2;
+        let (uv, uvs) = self.copy_plane(f.data(1), f.stride(1), cw, h.div_ceil(2) as usize);
+        VideoFrame { id: VideoFrame::next_id(), width: w, height: h, layout, planes: vec![y, uv], strides: vec![ys, uvs], at }
+    }
+
+    fn interleave_i420(&self, f: &ffmpeg::frame::Video, w: u32, h: u32, layout: Layout, at: f64) -> VideoFrame {
+        let (y, ys) = self.copy_plane(f.data(0), f.stride(0), w as usize, h as usize);
+        let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
+        let mut uv = self.pool.get(cw * 2 * ch);
+        let (u, v, us, vs) = (f.data(1), f.data(2), f.stride(1), f.stride(2));
+        for row in 0..ch {
+            let dst = &mut uv[row * cw * 2..(row + 1) * cw * 2];
+            let (ur, vr) = (&u[row * us..row * us + cw], &v[row * vs..row * vs + cw]);
+            for (i, px) in dst.chunks_exact_mut(2).enumerate() {
+                px[0] = ur[i];
+                px[1] = vr[i];
+            }
+        }
+        VideoFrame { id: VideoFrame::next_id(), width: w, height: h, layout, planes: vec![y, uv], strides: vec![ys, cw * 2], at }
+    }
+}
+
+// ---- the worker ---------------------------------------------------------------------
+
+struct Worker<E: FnMut(Output) -> bool> {
+    emit: E,
+    max_fps: f64,
+    hw: Option<HwDevice>,
+    hw_tried: bool,
+    /// Files whose hardware decode failed; they use software from then on.
+    sw_only: std::collections::HashSet<PathBuf>,
+    sources: HashMap<PathBuf, Source>,
+    order: Vec<PathBuf>,
+    conv: Converter,
+}
+
+/// At most this many files stay open.
+const OPEN_FILES: usize = 2;
+
+impl<E: FnMut(Output) -> bool> Worker<E> {
+    fn new(max_height: u32, max_fps: f64, emit: E) -> Self {
+        super::init();
+        Self { emit, max_fps, hw: None, hw_tried: false, sw_only: Default::default(), sources: HashMap::new(), order: Vec::new(), conv: Converter::new(max_height.max(240)) }
+    }
+
+    fn run(mut self, rx: Receiver<Request>) {
+        let mut next: Option<Request> = None;
+        loop {
+            let req = match next.take() {
+                Some(r) => r,
+                None => match rx.recv() {
+                    Ok(r) => r,
+                    Err(_) => return,
+                },
+            };
+            // Only the newest request matters.
+            let req = latest(&rx, req);
+            let res = match req {
+                Request::Show { segments, at, token } => self.show(&segments, at, token, &rx, &mut next),
+                Request::Play { segments, from, token } => self.play(&segments, from, token, &rx, &mut next),
+                Request::Stop => true,
+                Request::Release => {
+                    self.sources.clear();
+                    self.order.clear();
+                    self.conv = Converter::new(self.conv.max_height);
+                    true
+                }
+            };
+            if !res {
+                return;
+            }
+        }
+    }
+
+    fn source(&mut self, path: &Path) -> Result<&mut Source, EncodeError> {
+        if !self.sources.contains_key(path) {
+            if !self.hw_tried {
+                self.hw_tried = true;
+                self.hw = open_hw_device();
+            }
+            let hw = if self.sw_only.contains(path) { None } else { self.hw.as_ref() };
+            let src = match Source::open(path, hw) {
+                Ok(s) => s,
+                Err(e) if hw.is_some() => {
+                    tracing::info!("hardware decode unavailable for {} ({e}); using software", path.display());
+                    self.sw_only.insert(path.to_path_buf());
+                    Source::open(path, None)?
+                }
+                Err(e) => return Err(e),
+            };
+            self.sources.insert(path.to_path_buf(), src);
+            self.order.retain(|p| p != path);
+            self.order.push(path.to_path_buf());
+            while self.order.len() > OPEN_FILES {
+                let old = self.order.remove(0);
+                self.sources.remove(&old);
+            }
+        }
+        Ok(self.sources.get_mut(path).expect("opened above"))
+    }
+
+    /// Close files no longer on the timeline.
+    fn forget_unused(&mut self, segments: &[Segment]) {
+        self.sources.retain(|p, _| segments.iter().any(|s| &s.path == p));
+        self.order.retain(|p| segments.iter().any(|s| &s.path == p));
+    }
+
+    /// Decode and convert, retrying once in software if the GPU path fails.
+    fn decode_at(&mut self, path: &Path, t: f64, at: f64, rx: &Receiver<Request>, next: &mut Option<Request>) -> Result<Option<VideoFrame>, EncodeError> {
+        for attempt in 0..2 {
+            let mut cancelled = || {
+                if next.is_none()
+                    && let Ok(r) = rx.try_recv() {
+                        *next = Some(r);
+                    }
+                next.is_some()
+            };
+            let src = self.source(path)?;
+            let hw = src.hw;
+            let result = src.frame_at(t, &mut cancelled).and_then(|f| f.map(|f| self.conv.convert(&f, at)).transpose());
+            match result {
+                Err(e) if hw && attempt == 0 => {
+                    tracing::info!("hardware decode failed for {} ({e}); switching to software", path.display());
+                    self.sw_only.insert(path.to_path_buf());
+                    self.sources.remove(path);
+                }
+                other => return other,
+            }
+        }
+        unreachable!("second attempt always returns")
+    }
+
+    fn show(&mut self, segments: &[Segment], at: f64, token: u64, rx: &Receiver<Request>, next: &mut Option<Request>) -> bool {
+        self.forget_unused(segments);
+        let Some(seg) = segments.iter().find(|s| at >= s.start - 1e-9 && at < s.start + s.len()).or_else(|| segments.last().filter(|s| at >= s.start + s.len() - 1e-6)) else {
+            return (self.emit)(Output::Empty { token });
+        };
+        let t = (seg.in_s + (at - seg.start).max(0.0) * seg.speed).min(seg.out_s - 1e-3).max(seg.in_s);
+        match self.decode_at(&seg.path.clone(), t, at, rx, next) {
+            Ok(Some(f)) => (self.emit)(Output::Frame { token, frame: Arc::new(f) }),
+            Ok(None) if next.is_some() => true,
+            Ok(None) => (self.emit)(Output::Empty { token }),
+            Err(e) => (self.emit)(Output::Error { token, message: e.to_string() }),
+        }
+    }
+
+    fn play(&mut self, segments: &[Segment], from: f64, token: u64, rx: &Receiver<Request>, next: &mut Option<Request>) -> bool {
+        self.forget_unused(segments);
+        let clock = Instant::now();
+        let min_gap = 1.0 / self.max_fps.max(1.0);
+        let mut last_shown = f64::NEG_INFINITY;
+        let mut last_wall = clock;
+        for seg in segments {
+            if seg.start + seg.len() <= from {
+                continue;
+            }
+            let src_from = seg.in_s + (from - seg.start).max(0.0) * seg.speed;
+            let path = seg.path.clone();
+            // Position the decoder on the first frame to play.
+            let first = match self.decode_at(&path, src_from, from.max(seg.start), rx, next) {
+                Ok(Some(f)) => Some(f),
+                Ok(None) if next.is_some() => return true,
+                Ok(None) => None,
+                Err(e) => return (self.emit)(Output::Error { token, message: e.to_string() }),
+            };
+            let mut queued = first;
+            loop {
+                // Anything new from the UI ends this playback.
+                if next.is_none()
+                    && let Ok(r) = rx.try_recv() {
+                        *next = Some(r);
+                    }
+                if next.is_some() {
+                    return true;
+                }
+                let frame = match queued.take() {
+                    Some(f) => f,
+                    None => {
+                        let decoded = match self.sources.get_mut(&path).map(|s| s.next()) {
+                            Some(Ok(Some(v))) => v,
+                            Some(Ok(None)) | None => break,
+                            Some(Err(e)) => return (self.emit)(Output::Error { token, message: e.to_string() }),
+                        };
+                        let (raw, src_t) = decoded;
+                        if src_t >= seg.out_s {
+                            break;
+                        }
+                        let at = seg.start + (src_t - seg.in_s) / seg.speed;
+                        if at - last_shown < min_gap - 1e-4 {
+                            continue; // faster than the display can show
+                        }
+                        let due = clock + Duration::from_secs_f64((at - from).max(0.0));
+                        let now = Instant::now();
+                        // Late by more than a few frames: skip the conversion,
+                        // unless the picture would freeze for too long.
+                        if now > due + Duration::from_millis(50) && now.duration_since(last_wall) < Duration::from_millis(200) {
+                            continue;
+                        }
+                        match self.conv.convert(&raw, at) {
+                            Ok(f) => f,
+                            Err(e) => return (self.emit)(Output::Error { token, message: e.to_string() }),
+                        }
+                    }
+                };
+                let due = clock + Duration::from_secs_f64((frame.at - from).max(0.0));
+                // Sleep in short steps so a new request is noticed quickly.
+                while Instant::now() < due {
+                    if next.is_none() {
+                        match rx.recv_timeout((due - Instant::now()).min(Duration::from_millis(8))) {
+                            Ok(r) => *next = Some(r),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+                        }
+                    }
+                    if next.is_some() {
+                        return true;
+                    }
+                }
+                last_shown = frame.at;
+                last_wall = Instant::now();
+                if !(self.emit)(Output::Frame { token, frame: Arc::new(frame) }) {
+                    return false;
+                }
+            }
+        }
+        (self.emit)(Output::Ended { token })
+    }
+}
+
+/// Skip to the newest request: older ones are already out of date.
+fn latest(rx: &Receiver<Request>, mut req: Request) -> Request {
+    while let Ok(r) = rx.try_recv() {
+        req = r;
+    }
+    req
 }

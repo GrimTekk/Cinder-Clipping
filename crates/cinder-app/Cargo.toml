@@ -23,3 +23,9 @@ chrono.workspace = true
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "global_shortcuts", "file_chooser"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+libc = "0.2"
+x11rb = "0.13"
+
+[dev-dependencies]
+# Validates the video shader at test time (wgpu compiles it only at runtime).
+naga = { version = "27", features = ["wgsl-in"] }

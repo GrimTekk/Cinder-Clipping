@@ -1,6 +1,7 @@
 //! Library: browse captures as a thumbnail grid or a list, filter by kind,
 //! folder or search, and edit an item's details in the side panel.
 
+use super::menu::{more_button, with_menu, MenuTarget};
 use super::{badge, button, divider, empty_state, icon, icon_button, overline, page_header, segmented, subtitle, El, Kind, Size};
 use crate::app::{Cinder, LibraryFilter, LibraryLayout, MetaField, Message};
 use crate::icons::Icon;
@@ -188,14 +189,16 @@ fn card<'a>(app: &'a Cinder, item: &'a LibraryItem, thumb_h: f32) -> El<'a> {
         .padding([2, 6]),
     ]
     .spacing(10);
-    pressable(container(body).clip(true))
+    // Left-click opens the detail panel; right-click (or ⋮ on the
+    // thumbnail) opens quick actions.
+    let tile = pressable(container(body).clip(true))
         .on_press(Message::SelectItem(Some(item.path.clone())))
         .selected(selected)
         .padding(6)
-        .width(Length::FillPortion(1))
+        .width(Length::Fill)
         .speed(skin.motion)
-        .style(skin.tile_i())
-        .into()
+        .style(skin.tile_i());
+    container(with_menu(tile, MenuTarget::LibraryItem(item.path.clone()))).width(Length::FillPortion(1)).into()
 }
 
 fn meta_line(item: &LibraryItem) -> String {
@@ -240,6 +243,7 @@ pub fn thumb<'a>(app: &'a Cinder, item: &'a LibraryItem, height: f32, radius: f3
             snap: true,
         });
     top = top.push(star);
+    top = top.push(more_button(app, MenuTarget::LibraryItem(item.path.clone()), true));
 
     let mut bottom = Row::new().push(space::horizontal());
     if let Some(d) = item.duration {
@@ -257,6 +261,7 @@ fn list<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
         text("Length").width(80),
         text("Size").width(80),
         text("Added").width(110),
+        space::horizontal().width(25),
     ]
     .spacing(12)
     .padding([0, 10]);
@@ -277,10 +282,12 @@ fn list<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
             text(len).font(skin.mono()).size(skin.type_size(Type::Caption)).width(80),
             text(human_bytes(item.bytes)).size(skin.type_size(Type::Caption)).style(skin.muted_text()).width(80),
             text(human_age(item.modified)).size(skin.type_size(Type::Caption)).style(skin.muted_text()).width(110),
+            more_button(app, MenuTarget::LibraryItem(item.path.clone()), false),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
-        pressable(r).on_press(Message::SelectItem(Some(item.path.clone()))).selected(selected).padding([6.0, 10.0]).width(Length::Fill).speed(skin.motion).style(skin.row_i()).into()
+        let line = pressable(r).on_press(Message::SelectItem(Some(item.path.clone()))).selected(selected).padding([6.0, 10.0]).width(Length::Fill).speed(skin.motion).style(skin.row_i());
+        with_menu(line, MenuTarget::LibraryItem(item.path.clone()))
     });
     column![
         container(head).padding([0, 0]).style(move |_| iced::widget::container::Style::default()),
@@ -315,7 +322,13 @@ fn details<'a>(app: &'a Cinder, item: &'a LibraryItem) -> El<'a> {
     let rename = column![
         text("File name").size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)).style(skin.muted_text()),
         row![
-            text_input("File name", &app.rename_draft).on_input(Message::RenameDraft).on_submit(Message::CommitRename).padding([7, 10]).size(skin.type_size(Type::Label)).style(skin.input()),
+            text_input("File name", &app.rename_draft)
+                .id(super::RENAME_INPUT)
+                .on_input(Message::RenameDraft)
+                .on_submit(Message::CommitRename)
+                .padding([7, 10])
+                .size(skin.type_size(Type::Label))
+                .style(skin.input()),
             button(skin, Kind::Secondary, None, "Rename", (app.rename_draft.trim() != file_stem && !app.rename_draft.trim().is_empty()).then_some(Message::CommitRename), Size::Sm),
         ]
         .spacing(6)
@@ -382,6 +395,7 @@ fn details<'a>(app: &'a Cinder, item: &'a LibraryItem) -> El<'a> {
     let header = row![
         overline(skin, "Details"),
         space::horizontal(),
+        more_button(app, MenuTarget::LibraryItem(item.path.clone()), false),
         icon_button(skin, Icon::X, Some(Message::SelectItem(None))),
     ]
     .align_y(Alignment::Center);

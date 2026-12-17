@@ -8,7 +8,7 @@ Icon=cinder
 Terminal=false
 Categories=AudioVideo;Video;Recorder;
 Keywords=clip;record;replay;screenshot;capture;editor;
-StartupWMClass=cinder
+StartupWMClass=dev.cinder.Capture
 Actions=SaveClip;Screenshot;
 
 [Desktop Action SaveClip]

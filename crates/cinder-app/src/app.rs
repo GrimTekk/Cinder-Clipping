@@ -116,7 +116,7 @@ impl SettingsPage {
     }
 }
 
-/// Collapsible "Pro" sections.
+/// Collapsible "Advanced" sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Drawer {
     Encoder,
@@ -248,6 +248,8 @@ pub enum Message {
     WindowCloseRequested(window::Id),
     WindowClosed(window::Id),
     Frame(Instant),
+    /// The window's scale factor (HiDPI), for sizing video surfaces.
+    ScaleFactor(f32),
 
     SelectTab(Tab),
     SelectSettings(SettingsPage),
@@ -289,7 +291,41 @@ pub enum Message {
     OpenInEditor(PathBuf),
     Ed(crate::editor::EdMsg),
     FileDropped(PathBuf),
-    EditorKey(iced::keyboard::Key, iced::keyboard::Modifiers),
+    /// A key pressed in the window (and not taken by a text field).
+    KeyPressed(iced::keyboard::Key, iced::keyboard::Modifiers),
+    /// From the global shortcut backends.
+    Hotkey(crate::hotkeys::HotkeyMsg),
+    /// Open the desktop's own shortcut settings (portal v2).
+    ConfigureShortcuts,
+    /// Shortcut edits have paused long enough to register them.
+    HotkeysSettled(u64),
+
+    /// Show a context menu for something at a window position.
+    OpenMenu(crate::views::menu::MenuTarget, iced::Point),
+    CloseMenu,
+    /// A context menu item: close the menu, then do this.
+    MenuPick(Box<Message>),
+    /// Select a Library item and put the cursor in its file name field.
+    StartRename(PathBuf),
+    CopyPath(PathBuf),
+    /// Several messages in order (e.g. select, then open a menu).
+    Batch(Vec<Message>),
+
+    /// Ask the desktop which screen to share (the one deliberate prompt).
+    ReselectScreen,
+    /// Jump to Settings > Games.
+    OpenGamesSettings,
+
+    /// Games: pick an executable to add as a game.
+    PickGameExecutable,
+    GameExecutablePicked(Result<Option<PathBuf>, String>),
+    /// Games: choose from running programs.
+    OpenAppPicker,
+    RunningApps(Vec<cinder_engine::games::RunningApp>),
+    AppPickerSearch(String),
+    CloseAppPicker,
+    /// Add (name, matcher) as a game rule.
+    AddGameRule(String, String),
     /// Jump to the Library with this item selected.
     OpenInLibrary(PathBuf),
     Convert(PathBuf, ConvertTarget),
@@ -330,7 +366,24 @@ pub struct Cinder {
     pub window_width: f32,
     pub window_height: f32,
     pub page_anim: Animation<bool>,
-    pub preview: Option<iced::widget::image::Handle>,
+    /// HiDPI scale of the window.
+    pub scale: f32,
+    /// The live preview frame (GPU-ready; drawn by `crate::video`).
+    pub preview: Option<Arc<cinder_engine::media::frame::VideoFrame>>,
+    /// What the engine was last told about the preview.
+    preview_sent: Option<cinder_engine::PreviewSize>,
+    pub hotkeys: crate::hotkeys::HotkeyStatus,
+    hotkey_control: crate::hotkeys::HotkeyControl,
+    /// The shortcuts the global backends are registered with. Trails
+    /// `config.hotkeys` by a moment while the user is typing one, so the
+    /// desktop isn't asked to re-register (or re-confirm) on every keystroke.
+    hotkeys_live: cinder_core::config::Hotkeys,
+    hotkeys_gen: u64,
+    /// Told the user once that shortcuts aren't global yet.
+    hotkeys_warned: bool,
+    last_hotkey: HashMap<Action, Instant>,
+    pub menu: Option<crate::views::menu::ContextMenu>,
+    pub app_picker: Option<AppPicker>,
 
     pub library: Vec<LibraryItem>,
     pub folders: Vec<String>,
@@ -384,7 +437,17 @@ impl Cinder {
             window_width: 1240.0,
             window_height: 820.0,
             page_anim: Animation::new(true),
+            scale: 1.0,
             preview: None,
+            preview_sent: None,
+            hotkeys: Default::default(),
+            hotkey_control: Default::default(),
+            hotkeys_live: Default::default(),
+            hotkeys_gen: 0,
+            hotkeys_warned: false,
+            last_hotkey: HashMap::new(),
+            menu: None,
+            app_picker: None,
             library: Vec::new(),
             folders: Vec::new(),
             library_filter: LibraryFilter::All,
@@ -402,6 +465,7 @@ impl Cinder {
             converting: Default::default(),
             ipc_socket: None,
         };
+        app.hotkeys_live = app.config.hotkeys.clone();
         if let Some(e) = load_error {
             app.toast(ToastKind::Error, "Settings file has an error", &format!("{e}. Using defaults; your file was not changed."), None);
         }
@@ -430,8 +494,9 @@ impl Cinder {
             min_size: Some(iced::Size::new(880.0, 600.0)),
             exit_on_close_request: false,
             icon: window_icon(),
-            // Matches cinder.desktop, so docks and taskbars show the Cinder icon.
-            platform_specific: window::settings::PlatformSpecific { application_id: "cinder".into(), ..Default::default() },
+            // Matches the desktop file (dev.cinder.Capture.desktop), so docks,
+            // taskbars and the portals' dialogs show the Cinder name and icon.
+            platform_specific: window::settings::PlatformSpecific { application_id: cinder_core::brand::APP_RDNN.into(), ..Default::default() },
             ..Default::default()
         });
         open.map(Message::WindowOpened)
@@ -576,6 +641,11 @@ impl Cinder {
                 || self.status.recording == RecordingState::Recording)
     }
 
+    /// Whether the desktop can show its own shortcut settings for Cinder.
+    pub fn hotkeys_can_configure(&self) -> bool {
+        self.hotkey_control.can_configure() && matches!(self.hotkeys.portal, crate::hotkeys::BackendState::Active(_) | crate::hotkeys::BackendState::Partial(_))
+    }
+
     pub fn drawer_open(&self, d: Drawer) -> bool {
         self.drawers.get(&d).is_some_and(|a| a.value())
     }
@@ -591,7 +661,12 @@ impl Cinder {
                 self.window = Some(id);
                 self.publish_tray();
                 self.send(Command::SetMetering(true));
-                return self.refresh_library();
+                self.sync_preview();
+                return Task::batch([self.refresh_library(), window::scale_factor(id).map(Message::ScaleFactor)]);
+            }
+            Message::ScaleFactor(s) => {
+                self.scale = s.clamp(0.5, 4.0);
+                self.sync_preview();
             }
             Message::WindowCloseRequested(id) => {
                 if self.config.general.close_to_tray {
@@ -606,8 +681,12 @@ impl Cinder {
                     self.window = None;
                     self.toasts.clear();
                     self.meters = Default::default();
-                    self.preview = None;
+                    self.menu = None;
+                    self.app_picker = None;
                     self.send(Command::SetMetering(false));
+                    // No window: no preview frames, decoders or textures.
+                    self.sync_preview();
+                    crate::editor::release(&mut self.editor);
                 }
             }
             Message::Frame(now) => {
@@ -627,20 +706,23 @@ impl Cinder {
 
             Message::SelectTab(tab) => {
                 self.now = Instant::now();
+                self.menu = None;
                 if tab != self.tab {
                     self.page_anim = Animation::new(false).duration(self.skin.ms(240)).easing(Easing::EaseOutCubic).go(true, self.now);
+                    if self.tab == Tab::Editor {
+                        // Leaving the Editor stops playback and frees its
+                        // decoders and frames; they come back on return.
+                        crate::editor::release(&mut self.editor);
+                    }
                 }
                 self.tab = tab;
                 self.tab_anim = self.tab_anim.clone().duration(self.skin.ms(200)).go(tab.index() as f32, self.now);
+                self.sync_preview();
                 if tab == Tab::Library {
                     return self.refresh_library();
                 }
                 if tab == Tab::Editor {
-                    let mut tasks = vec![crate::editor::load_assets(&mut self.editor)];
-                    if self.editor.frame.is_none() {
-                        tasks.push(crate::editor::update(self, crate::editor::EdMsg::Seek(self.editor.playhead)));
-                    }
-                    return Task::batch(tasks);
+                    return crate::editor::load_assets(&mut self.editor);
                 }
             }
             Message::SelectSettings(page) => self.settings_page = page,
@@ -655,6 +737,8 @@ impl Cinder {
             Message::EngineReady(handle) => {
                 handle.send(Command::SetMetering(self.window.is_some()));
                 self.engine = Some(handle);
+                self.preview_sent = None;
+                self.sync_preview();
             }
             Message::Engine(event) => return self.on_engine(event),
             Message::Run(action) => return self.run(action),
@@ -675,6 +759,16 @@ impl Cinder {
                 self.send(Command::ApplyConfig(Box::new(self.config.clone())));
                 self.save_config();
                 self.publish_tray();
+                if self.config.hotkeys != self.hotkeys_live {
+                    self.hotkeys_gen += 1;
+                    let generation = self.hotkeys_gen;
+                    return Task::perform(tokio::time::sleep(Duration::from_millis(900)), move |_| Message::HotkeysSettled(generation));
+                }
+            }
+            Message::HotkeysSettled(generation) => {
+                if generation == self.hotkeys_gen {
+                    self.hotkeys_live = self.config.hotkeys.clone();
+                }
             }
             Message::ResetCustomFromPreset => {
                 let base = match self.config.capture.preset {
@@ -701,6 +795,8 @@ impl Cinder {
             Message::WindowResized(size) => {
                 self.window_width = size.width;
                 self.window_height = size.height;
+                self.menu = None;
+                self.sync_preview();
             }
             Message::LibraryLoaded(res) => match res {
                 Ok(snap) => {
@@ -818,15 +914,29 @@ impl Cinder {
                     return crate::editor::update(self, crate::editor::EdMsg::Picked(Ok(vec![path])));
                 }
             }
-            Message::EditorKey(key, mods) => {
+            Message::KeyPressed(key, mods) => {
                 use crate::editor::EdMsg;
                 use iced::keyboard::{key::Named, Key};
+                if matches!(key.as_ref(), Key::Named(Named::Escape)) && (self.menu.is_some() || self.app_picker.is_some()) {
+                    self.menu = None;
+                    self.app_picker = None;
+                    return Task::none();
+                }
+                // Shortcuts work in the window too, even when the desktop
+                // offers no global ones.
+                if let Some(action) = crate::hotkeys::match_in_window(&self.config.hotkeys, &key, mods) {
+                    return self.fire_hotkey(action);
+                }
                 if self.tab != Tab::Editor {
                     return Task::none();
                 }
                 let msg = match (key.as_ref(), mods.control(), mods.shift()) {
                     (Key::Named(Named::Space), _, _) => EdMsg::TogglePlay,
                     (Key::Character("s"), false, _) => EdMsg::Split,
+                    (Key::Character("q"), false, false) => EdMsg::TrimStartToPlayhead,
+                    (Key::Character("w"), false, false) => EdMsg::TrimEndToPlayhead,
+                    (Key::Character("+" | "="), false, _) => EdMsg::Zoom(self.editor.zoom * 1.25),
+                    (Key::Character("-"), false, _) => EdMsg::Zoom(self.editor.zoom / 1.25),
                     (Key::Named(Named::Delete | Named::Backspace), _, _) => EdMsg::Delete,
                     (Key::Character("z"), true, false) => EdMsg::Undo,
                     (Key::Character("z"), true, true) | (Key::Character("y"), true, _) => EdMsg::Redo,
@@ -876,6 +986,96 @@ impl Cinder {
                 }
             }
 
+            Message::Hotkey(m) => match m {
+                crate::hotkeys::HotkeyMsg::Ready(c) => self.hotkey_control = c,
+                crate::hotkeys::HotkeyMsg::Status(s) => {
+                    use crate::hotkeys::BackendState;
+                    // Once everything has settled and nothing catches keys
+                    // system-wide, say so (once) and point to the fix.
+                    let settled = !matches!(s.portal, BackendState::Starting(_)) && !matches!(s.evdev, BackendState::Starting(_)) && !matches!(s.x11, BackendState::Starting(_));
+                    if settled && !s.working() && self.config.hotkeys.backend != cinder_core::config::HotkeyBackend::Off && !self.hotkeys_warned {
+                        self.hotkeys_warned = true;
+                        let body = if matches!(s.evdev, BackendState::NeedsPermission(_)) {
+                            "They work while Cinder's window is focused. To use them in games, allow Cinder to read the keyboard: see Settings > Hotkeys."
+                        } else {
+                            "They work while Cinder's window is focused. Settings > Hotkeys shows how to make them global."
+                        };
+                        self.toast(ToastKind::Info, "Shortcuts aren't global yet", body, None);
+                    }
+                    self.hotkeys = s;
+                }
+                crate::hotkeys::HotkeyMsg::Fired(action) => return self.fire_hotkey(action),
+            },
+            Message::ConfigureShortcuts => self.hotkey_control.configure(),
+
+            Message::OpenMenu(target, at) => {
+                self.menu = Some(crate::views::menu::ContextMenu { target, at });
+            }
+            Message::CloseMenu => self.menu = None,
+            Message::Batch(msgs) => {
+                let tasks: Vec<Task<Message>> = msgs.into_iter().map(|m| self.update(m)).collect();
+                return Task::batch(tasks);
+            }
+            Message::MenuPick(msg) => {
+                self.menu = None;
+                return self.update(*msg);
+            }
+            Message::StartRename(path) => {
+                self.select(Some(path));
+                if self.tab != Tab::Library {
+                    let _ = self.update(Message::SelectTab(Tab::Library));
+                }
+                return iced::widget::operation::focus(crate::views::RENAME_INPUT);
+            }
+            Message::CopyPath(path) => {
+                self.toast(ToastKind::Info, "Path copied", &library::file_name(&path), None);
+                return iced::clipboard::write(path.to_string_lossy().into_owned());
+            }
+            Message::ReselectScreen => self.send(Command::ReselectSource),
+            Message::OpenGamesSettings => {
+                self.settings_page = SettingsPage::Games;
+                return self.update(Message::SelectTab(Tab::Settings));
+            }
+
+            Message::PickGameExecutable => {
+                return Task::perform(pick_executable(), Message::GameExecutablePicked);
+            }
+            Message::GameExecutablePicked(Ok(Some(path))) => {
+                let (name, matcher) = cinder_engine::games::matcher_for_executable(&path);
+                return self.update(Message::AddGameRule(name, matcher));
+            }
+            Message::GameExecutablePicked(Ok(None)) => {}
+            Message::GameExecutablePicked(Err(e)) => self.toast(ToastKind::Error, "Could not open the file picker", &e, None),
+            Message::OpenAppPicker => {
+                self.app_picker = Some(AppPicker { apps: None, search: String::new() });
+                return Task::perform(blocking(|| Ok(cinder_engine::games::running_apps())), |r| Message::RunningApps(r.unwrap_or_default()));
+            }
+            Message::RunningApps(apps) => {
+                if let Some(p) = &mut self.app_picker {
+                    p.apps = Some(apps);
+                }
+            }
+            Message::AppPickerSearch(q) => {
+                if let Some(p) = &mut self.app_picker {
+                    p.search = q;
+                }
+            }
+            Message::CloseAppPicker => self.app_picker = None,
+            Message::AddGameRule(name, matcher) => {
+                self.app_picker = None;
+                let m = matcher.trim().to_ascii_lowercase();
+                if m.is_empty() {
+                    return Task::none();
+                }
+                if self.config.games.rules.iter().any(|r| r.matcher.eq_ignore_ascii_case(&m)) {
+                    self.toast(ToastKind::Info, "Already in your games", &name, None);
+                    return Task::none();
+                }
+                let rule = cinder_core::config::GameRule { name: name.clone(), matcher: m, action: self.config.games.default_action };
+                self.toast(ToastKind::Info, "Game added", &name, None);
+                return self.update(edit(move |c| c.games.rules.push(rule.clone())));
+            }
+
             Message::Noop => {}
             Message::CopyBuildInfo => {
                 let info = format!(
@@ -898,6 +1098,38 @@ impl Cinder {
             }
         }
         Task::none()
+    }
+
+    /// A shortcut fired. Two backends (or a backend and the window) can see
+    /// the same keypress, so repeats within a moment are dropped.
+    fn fire_hotkey(&mut self, action: Action) -> Task<Message> {
+        let now = Instant::now();
+        if self.last_hotkey.get(&action).is_some_and(|t| now.duration_since(*t) < Duration::from_millis(350)) {
+            return Task::none();
+        }
+        self.last_hotkey.insert(action, now);
+        // Exactly what the in-app buttons do.
+        self.run(action)
+    }
+
+    /// Tell the engine whether (and how big) to send preview frames: only
+    /// while the Home preview is actually on screen.
+    fn sync_preview(&mut self) {
+        let want = (self.window.is_some() && self.tab == Tab::Home).then(|| {
+            // The preview is about two thirds of the window wide on large
+            // windows and full width when stacked; size it in real pixels.
+            let share = if self.window_width < 1240.0 { 1.0 } else { 0.68 };
+            let w = (self.window_width * share * self.scale).ceil() as u32;
+            let h = (520.0 * self.scale).ceil() as u32;
+            cinder_engine::PreviewSize { max_width: w.clamp(320, 2560), max_height: h.clamp(180, 1440), fps: 30 }
+        });
+        if want != self.preview_sent {
+            self.preview_sent = want;
+            self.send(Command::SetPreview(want));
+            if want.is_none() {
+                self.preview = None;
+            }
+        }
     }
 
     fn run(&mut self, action: Action) -> Task<Message> {
@@ -956,7 +1188,12 @@ impl Cinder {
                 self.toast(ToastKind::Clip, "Clip saved", &body, Some(path.clone()));
                 return Task::batch([self.tag_game(path), self.refresh_library()]);
             }
-            Event::Preview(p) => self.preview = Some(iced::widget::image::Handle::from_rgba(p.width, p.height, p.rgba)),
+            Event::Preview(frame) => {
+                if self.preview_sent.is_some() {
+                    self.preview = Some(frame);
+                }
+            }
+            Event::Deferred(msg) => self.toast(ToastKind::Info, "Saved for later", &msg, None),
             Event::RecordingSaved { path, duration, auto_session, .. } => {
                 let title = if auto_session { "Session saved" } else { "Recording saved" };
                 let body = format!("{} long", fmt_duration(duration));
@@ -974,7 +1211,7 @@ impl Cinder {
                 }
             }
             Event::PortalToken(token) => {
-                self.config.capture.portal_restore_token = Some(token);
+                self.config.capture.portal_restore_token = token;
                 self.save_config();
             }
             Event::Error(e) => self.toast(ToastKind::Error, "Something went wrong", &e, None),
@@ -991,20 +1228,24 @@ impl Cinder {
             Subscription::run(engine_worker),
             Subscription::run(tray::worker).map(Message::Run),
             Subscription::run(ipc::worker),
-            Subscription::run_with(self.config.hotkeys.clone(), crate::hotkeys::worker).map(Message::Run),
+            Subscription::run_with(self.hotkeys_live.clone(), crate::hotkeys::worker).map(Message::Hotkey),
             window::close_requests().map(Message::WindowCloseRequested),
             window::close_events().map(Message::WindowClosed),
             window::resize_events().map(|(_, size)| Message::WindowResized(size)),
             window::events().filter_map(|(_, e)| match e {
                 window::Event::FileDropped(path) => Some(Message::FileDropped(path)),
+                window::Event::Rescaled(s) => Some(Message::ScaleFactor(s)),
+                _ => None,
+            }),
+            iced::keyboard::listen().filter_map(|e| match e {
+                iced::keyboard::Event::KeyPressed { key, modifiers, repeat: false, .. } => Some(Message::KeyPressed(key, modifiers)),
                 _ => None,
             }),
         ];
-        if self.tab == Tab::Editor {
-            subs.push(iced::keyboard::listen().filter_map(|e| match e {
-                iced::keyboard::Event::KeyPressed { key, modifiers, .. } => Some(Message::EditorKey(key, modifiers)),
-                _ => None,
-            }));
+        // The Editor's decoder thread exists only while the Editor is on
+        // screen; leaving the tab ends it and frees its memory.
+        if self.tab == Tab::Editor && self.window.is_some() {
+            subs.push(crate::editor::previewer_subscription(self));
         }
         // Frames only while something moves: zero idle cost.
         if self.is_animating() {
@@ -1027,6 +1268,29 @@ fn engine_worker() -> impl iced::futures::Stream<Item = Message> {
             }
         }
     })
+}
+
+/// The "choose a running program" list on Settings > Games.
+#[derive(Debug, Clone, Default)]
+pub struct AppPicker {
+    /// None while the list is loading.
+    pub apps: Option<Vec<cinder_engine::games::RunningApp>>,
+    pub search: String,
+}
+
+/// Ask the desktop's file chooser for a game's executable.
+async fn pick_executable() -> Result<Option<PathBuf>, String> {
+    cinder_engine::dbus::spawn(async {
+        use ashpd::desktop::file_chooser::SelectedFiles;
+        cinder_engine::dbus::ensure_registered().await;
+        let request = SelectedFiles::open_file().title("Choose the game's program").modal(true).multiple(false).send().await.map_err(|e| e.to_string())?;
+        match request.response() {
+            Ok(files) => Ok(files.uris().first().and_then(|u| crate::editor::file_uri_to_path(u.as_str()))),
+            Err(ashpd::Error::Response(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await
 }
 
 /// The library as last read from the database.

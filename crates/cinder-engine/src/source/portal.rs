@@ -4,7 +4,8 @@
 //!    shows the first time; afterwards the saved restore token is used).
 //! 2. Open the PipeWire remote the portal hands back and connect a video
 //!    stream to the shared node.
-//! 3. Copy each frame (shared-memory BGRx) out and push it to the encoder.
+//! 3. Copy each frame (shared-memory BGRx) into a recycled buffer and post
+//!    it to the session's mailbox for the encoder, preview and screenshots.
 //!
 //! This is the compatible path that works on every compositor and GPU. The
 //! zero-copy DMA-BUF path (frames never leave the GPU) is layered on top of
@@ -31,9 +32,14 @@ pub struct PortalOptions {
 struct Negotiated {
     node_id: u32,
     fd: OwnedFd,
+    /// Kept for the life of the capture; closed when it ends so the
+    /// desktop's "screen is being shared" indicator goes away.
+    session: ashpd::desktop::Session<Screencast>,
+    _proxy: Screencast,
 }
 
-async fn negotiate(opts: &PortalOptions, sink: &FrameSink) -> Result<(Negotiated, impl Drop), String> {
+async fn negotiate(opts: PortalOptions, sink: FrameSink) -> Result<Negotiated, String> {
+    crate::dbus::ensure_registered().await;
     let proxy = Screencast::new().await.map_err(|e| format!("Screen capture portal not available: {e}"))?;
     let session = proxy.create_session(CreateSessionOptions::default()).await.map_err(|e| format!("Could not start a capture session: {e}"))?;
     let mut sources = SourceType::MONITOR;
@@ -65,31 +71,37 @@ async fn negotiate(opts: &PortalOptions, sink: &FrameSink) -> Result<(Negotiated
     let stream = streams.streams().first().ok_or("The portal returned no streams")?;
     let node_id = stream.pipe_wire_node_id();
     let fd = proxy.open_pipe_wire_remote(&session, Default::default()).await.map_err(|e| format!("Could not open PipeWire remote: {e}"))?;
-    // Keep the session (and its proxy) alive for as long as we capture.
-    struct Keep<A, B>(#[allow(dead_code)] A, #[allow(dead_code)] B);
-    impl<A, B> Drop for Keep<A, B> {
-        fn drop(&mut self) {}
-    }
-    Ok((Negotiated { node_id, fd }, Keep(proxy, session)))
+    Ok(Negotiated { node_id, fd, session, _proxy: proxy })
 }
 
+/// Open a screen-share session and capture from it until the sink is
+/// stopped. All portal traffic runs on the shared D-Bus runtime, so the
+/// session outlives encoder and audio restarts.
 pub fn run(sink: FrameSink, opts: PortalOptions, epoch: Instant) {
     std::thread::Builder::new()
         .name("cinder-portal".into())
         .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => rt,
-                Err(e) => return sink.event(SourceEvent::Failed(format!("tokio: {e}"))),
-            };
-            let (neg, keep) = match rt.block_on(negotiate(&opts, &sink)) {
+            let neg = match crate::dbus::block_on(negotiate(opts, sink.clone())) {
                 Ok(v) => v,
                 Err(e) => return sink.event(SourceEvent::Failed(e)),
             };
-            if let Err(e) = capture(neg, &sink, epoch) {
+            if sink.stopped() {
+                // Capture was no longer wanted by the time the user answered.
+                let session = neg.session;
+                crate::dbus::block_on(async move {
+                    let _ = session.close().await;
+                });
+                return;
+            }
+            sink.event(SourceEvent::Started);
+            let Negotiated { node_id, fd, session, _proxy } = neg;
+            if let Err(e) = capture(node_id, fd, &sink, epoch) {
                 sink.event(SourceEvent::Failed(format!("PipeWire capture failed: {e}")));
             }
-            drop(keep);
-            drop(rt);
+            crate::dbus::block_on(async move {
+                let _ = session.close().await;
+                drop(_proxy);
+            });
         })
         .expect("spawn portal thread");
 }
@@ -100,14 +112,14 @@ struct UserData {
     epoch: Instant,
 }
 
-fn capture(neg: Negotiated, sink: &FrameSink, epoch: Instant) -> Result<(), pw::Error> {
+fn capture(node_id: u32, fd: OwnedFd, sink: &FrameSink, epoch: Instant) -> Result<(), pw::Error> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
-    let core = context.connect_fd_rc(neg.fd, None)?;
+    let core = context.connect_fd_rc(fd, None)?;
 
-    let stream = pw::stream::StreamBox::new(
-        &core,
+    let stream = pw::stream::StreamRc::new(
+        core.clone(),
         "cinder-screen",
         pw::properties::properties! {
             *pw::keys::MEDIA_TYPE => "Video",
@@ -163,7 +175,8 @@ fn capture(neg: Negotiated, sink: &FrameSink, epoch: Instant) -> Result<(), pw::
             if size == 0 || offset + stride * h as usize > bytes.len() {
                 return; // empty or damaged-only buffer
             }
-            let mut out = vec![0u8; (w * 4 * h) as usize];
+            // A recycled buffer: no allocation per frame.
+            let mut out = ud.sink.pool.get((w * 4 * h) as usize);
             let row = (w * 4) as usize;
             let swap = matches!(ud.format.format(), VideoFormat::RGBx | VideoFormat::RGBA);
             for y in 0..h as usize {
@@ -224,17 +237,32 @@ fn capture(neg: Negotiated, sink: &FrameSink, epoch: Instant) -> Result<(), pw::
 
     stream.connect(
         spa::utils::Direction::Input,
-        Some(neg.node_id),
+        Some(node_id),
         pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
         &mut params,
     )?;
 
-    // Poll the stop flag from inside the loop.
+    // Poll the stop and pause flags from inside the loop. Pausing
+    // deactivates the stream, so the compositor stops producing frames but
+    // the share (and its permission) stays open.
     let ml = mainloop.clone();
     let stop_sink = sink.clone();
+    let paused_stream = stream.clone();
+    let streaming = std::cell::Cell::new(true);
     let timer = mainloop.loop_().add_timer(move |_| {
         if stop_sink.stopped() {
             ml.quit();
+            return;
+        }
+        let want = stop_sink.active();
+        if want != streaming.get() {
+            match paused_stream.set_active(want) {
+                Ok(()) => {
+                    streaming.set(want);
+                    tracing::info!("screen capture {}", if want { "resumed" } else { "paused" });
+                }
+                Err(e) => tracing::warn!("could not {} the capture stream: {e}", if want { "resume" } else { "pause" }),
+            }
         }
     });
     timer.update_timer(Some(Duration::from_millis(100)), Some(Duration::from_millis(100))).into_result()?;

@@ -280,28 +280,32 @@ impl PacketRing {
         gop
     }
 
-    /// Keep within the limits: drop the oldest footage past the time limit
-    /// (disk first), then move GOPs past the memory limit to disk, always
-    /// keeping at least the newest GOP in RAM.
+    /// Keep within the limits, oldest footage first:
+    ///
+    /// - Time: whole GOPs leave the front (disk tier first) until the span
+    ///   from the oldest keyframe to the newest packet is no longer than the
+    ///   limit. The buffer is therefore always between one keyframe interval
+    ///   short of the limit and exactly the limit; it never runs over.
+    /// - Memory: GOPs past the RAM limit move to disk (or are dropped when
+    ///   spilling is off), always keeping the newest GOP in RAM.
+    /// - Disk: the oldest spilled GOPs are deleted past the disk limit.
     fn trim(&mut self) {
         loop {
-            let Some(newest) = self.packets.back().map(|p| p.pts_us) else { return };
+            if self.packets.is_empty() {
+                return;
+            }
             let over_time = self.duration_us() > self.max_duration_us;
+            let spilled = self.spill.as_ref().is_some_and(|s| !s.gops.is_empty());
 
-            if let Some(sp) = self.spill.as_mut().filter(|s| !s.gops.is_empty()) {
-                let next_start = if sp.gops.len() > 1 { Some(sp.gops[1].first_pts) } else { None };
-                let next_start = next_start.or_else(|| self.keyframes.front().map(|&k| self.packets[k - self.popped].pts_us)).unwrap_or(newest);
+            if spilled {
                 let sp = self.spill.as_mut().expect("checked above");
-                if (over_time && newest - next_start >= self.max_duration_us) || sp.bytes > self.max_disk_bytes {
+                if over_time || sp.bytes > self.max_disk_bytes {
                     sp.pop_front();
                     continue;
                 }
             } else if over_time && self.keyframes.len() > 1 {
-                let second = self.keyframes[1] - self.popped;
-                if newest - self.packets[second].pts_us >= self.max_duration_us {
-                    self.take_front_gop();
-                    continue;
-                }
+                self.take_front_gop();
+                continue;
             }
 
             if self.bytes > self.max_bytes && self.keyframes.len() > 1 {
@@ -377,7 +381,8 @@ mod tests {
         let mut ring = PacketRing::new(5 * SEC, u64::MAX);
         fill(&mut ring, 0, 20);
         let d = ring.duration_us();
-        assert!((5 * SEC..6 * SEC).contains(&d), "duration {d}");
+        // Never over the limit, and at most one keyframe interval under it.
+        assert!((4 * SEC..=5 * SEC).contains(&d), "duration {d}");
         assert!(ring.packets.front().unwrap().is_video_keyframe());
         assert_eq!(ring.bytes(), ring.packets.iter().map(|p| p.data.len() as u64).sum::<u64>());
     }
@@ -445,7 +450,7 @@ mod tests {
         ring.set_spill(Some(&dir), u64::MAX);
         fill(&mut ring, 0, 30);
         let d = ring.duration_us();
-        assert!((8 * SEC..9 * SEC + 1).contains(&d), "duration {d}");
+        assert!((7 * SEC..=8 * SEC).contains(&d), "duration {d}");
         assert_eq!(ring.snapshot(i64::MAX).first().unwrap().pts_us, 30 * SEC - d - SEC / 10);
         // Old segments are gone; with tiny GOPs everything fits one segment.
         let files = std::fs::read_dir(&dir).unwrap().count();
@@ -473,6 +478,40 @@ mod tests {
         ring.clear();
         fill(&mut ring, 10, 10);
         assert!(!ring.snapshot(2 * SEC).is_empty());
-        assert!(ring.duration_us() <= 4 * SEC);
+        assert!(ring.duration_us() <= 3 * SEC);
+    }
+
+    /// The window slides continuously: at no point while filling does the
+    /// buffer hold more than the limit, whatever the keyframe interval.
+    #[test]
+    fn never_overshoots_while_sliding() {
+        for gop_frames in [10, 20, 60] {
+            let mut ring = PacketRing::new(12 * SEC, u64::MAX);
+            for f in 0..(60 * 10) {
+                let pts = f * SEC / 10;
+                ring.push(Packet { stream: 0, pts_us: pts, dts_us: pts, keyframe: f % gop_frames == 0, data: vec![0; 50] });
+                ring.push(Packet { stream: 1, pts_us: pts, dts_us: pts, keyframe: true, data: vec![0; 5] });
+                assert!(ring.duration_us() <= 12 * SEC, "gop {gop_frames}: {} at frame {f}", ring.duration_us());
+            }
+            let gop_us = gop_frames * SEC / 10;
+            assert!(ring.duration_us() > 12 * SEC - gop_us, "gop {gop_frames}: {}", ring.duration_us());
+            // A clip of the full length starts on a keyframe and fits the limit.
+            let clip = ring.snapshot(12 * SEC);
+            assert!(clip.first().unwrap().is_video_keyframe());
+            assert!(clip.last().unwrap().pts_us - clip.first().unwrap().pts_us <= 12 * SEC);
+        }
+    }
+
+    #[test]
+    fn spilled_window_never_overshoots() {
+        let dir = spill_dir("slide");
+        let mut ring = PacketRing::new(6 * SEC, 1_500);
+        ring.set_spill(Some(&dir), u64::MAX);
+        for s in 0..40 {
+            fill(&mut ring, s, 1);
+            assert!(ring.duration_us() <= 6 * SEC, "{}", ring.duration_us());
+        }
+        assert!(ring.disk_bytes() > 0);
+        assert!(ring.duration_us() >= 5 * SEC);
     }
 }

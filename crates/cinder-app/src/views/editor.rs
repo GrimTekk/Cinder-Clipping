@@ -14,8 +14,9 @@ use cinder_engine::media::render;
 use iced::font::Weight;
 use iced::mouse;
 use iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Path, Stroke};
-use iced::widget::{column, container, image, row, scrollable, slider, space, stack, text, Column, Row};
-use iced::{Alignment, Color, ContentFit, Length, Point, Rectangle, Renderer, Size, Theme};
+use super::menu::{more_button, MenuTarget};
+use iced::widget::{column, container, row, scrollable, slider, space, stack, text, tooltip, Column, Row};
+use iced::{Alignment, Color, Length, Point, Rectangle, Renderer, Size, Theme};
 
 const RULER_H: f32 = 26.0;
 const VIDEO_H: f32 = 64.0;
@@ -179,8 +180,10 @@ fn viewer(app: &Cinder, h: f32) -> El<'_> {
     let skin = app.skin;
     let e = &app.editor;
     let tl = &e.timeline;
+    // Native-resolution frames, drawn from GPU textures that are reused
+    // frame to frame (no flicker, no blank frames while seeking).
     let picture: El<'_> = match &e.frame {
-        Some(f) => image(f.clone()).content_fit(ContentFit::Contain).width(Length::Fill).height(Length::Fill).into(),
+        Some(f) => crate::video::surface(crate::video::Surface::EditorViewer, f.clone()),
         None => container(icon(Icon::Film, 28.0, skin.soft(skin.muted, 0.4))).center(Length::Fill).into(),
     };
     let hit = tl.locate(e.playhead);
@@ -200,11 +203,11 @@ fn viewer(app: &Cinder, h: f32) -> El<'_> {
         text(fmt_tc(e.playhead)).size(skin.type_size(Type::Body)).font(skin.mono()),
         text(format!(" / {}", fmt_tc(tl.duration()))).size(skin.type_size(Type::Body)).font(skin.mono()).style(skin.faint_text()),
         space::horizontal(),
-        icon_button(skin, Icon::SkipBack, Some(ed(EdMsg::JumpCut(-1)))),
-        icon_button(skin, Icon::StepBack, Some(ed(EdMsg::Step(-1.0)))),
-        button(skin, Kind::Primary, Some(if playing { Icon::Pause } else { Icon::Play }), "", Some(ed(EdMsg::TogglePlay)), BtnSize::Md),
-        icon_button(skin, Icon::StepForward, Some(ed(EdMsg::Step(1.0)))),
-        icon_button(skin, Icon::SkipForward, Some(ed(EdMsg::JumpCut(1)))),
+        tip(skin, icon_button(skin, Icon::SkipBack, Some(ed(EdMsg::JumpCut(-1)))), "Previous cut", "Shift ←"),
+        tip(skin, icon_button(skin, Icon::StepBack, Some(ed(EdMsg::Step(-1.0)))), "Back one frame", "←"),
+        tip(skin, button(skin, Kind::Primary, Some(if playing { Icon::Pause } else { Icon::Play }), "", Some(ed(EdMsg::TogglePlay)), BtnSize::Md), if playing { "Pause" } else { "Play" }, "Space"),
+        tip(skin, icon_button(skin, Icon::StepForward, Some(ed(EdMsg::Step(1.0)))), "Forward one frame", "→"),
+        tip(skin, icon_button(skin, Icon::SkipForward, Some(ed(EdMsg::JumpCut(1)))), "Next cut", "Shift →"),
         space::horizontal(),
         text("Silent preview").size(skin.type_size(Type::Caption)).style(skin.faint_text()),
     ]
@@ -272,12 +275,14 @@ fn clip_panel(app: &Cinder) -> El<'_> {
             overline(skin, "Shortcuts"),
             shortcut(skin, "Space", "Play or pause"),
             shortcut(skin, "S", "Split at the playhead"),
+            shortcut(skin, "Q / W", "Trim start / end to the playhead"),
             shortcut(skin, "Delete", "Remove the selected clip"),
             shortcut(skin, "Ctrl D", "Duplicate"),
             shortcut(skin, "← →", "Step one frame"),
             shortcut(skin, "Shift ← →", "Jump between cuts"),
             shortcut(skin, "Ctrl Z", "Undo"),
-            shortcut(skin, "Ctrl wheel", "Zoom the timeline"),
+            shortcut(skin, "Ctrl wheel, + −", "Zoom the timeline"),
+            shortcut(skin, "Right-click", "Quick actions on a clip"),
         ]
         .spacing(skin.sp(1.0))
         .into();
@@ -310,6 +315,7 @@ fn clip_panel(app: &Cinder) -> El<'_> {
                 ]
                 .spacing(2)
                 .width(Length::Fill),
+                more_button(app, MenuTarget::EditorClip(id), false),
             ]
             .align_y(Alignment::Center),
             column![
@@ -329,6 +335,11 @@ fn clip_panel(app: &Cinder) -> El<'_> {
             row![
                 button(skin, Kind::Secondary, Some(Icon::Scissors), "Split", Some(ed(EdMsg::Split)), BtnSize::Sm),
                 button(skin, Kind::Secondary, Some(Icon::CopyPlus), "Duplicate", Some(ed(EdMsg::Duplicate)), BtnSize::Sm),
+            ]
+            .spacing(6),
+            row![
+                tip(skin, button(skin, Kind::Quiet, Some(Icon::StepBack), "Trim start", Some(ed(EdMsg::TrimStartToPlayhead)), BtnSize::Sm), "Cut everything before the playhead", "Q"),
+                tip(skin, button(skin, Kind::Quiet, Some(Icon::StepForward), "Trim end", Some(ed(EdMsg::TrimEndToPlayhead)), BtnSize::Sm), "Cut everything after the playhead", "W"),
             ]
             .spacing(6),
             row![
@@ -354,6 +365,7 @@ fn clip_panel(app: &Cinder) -> El<'_> {
                 ]
                 .spacing(2)
                 .width(Length::Fill),
+                more_button(app, MenuTarget::EditorMusic(mid), false),
             ]
             .align_y(Alignment::Center),
             column![kv(skin, "Starts at", fmt_tc(m.at)), kv(skin, "Length", fmt_time(m.duration())), kv(skin, "Source range", format!("{} – {}", fmt_tc(m.in_s), fmt_tc(m.out_s)))].spacing(4),
@@ -496,10 +508,15 @@ fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
     let tl = &e.timeline;
     let has_sel = e.selected.is_some();
 
+    // Editing tools, grouped: cut, then clip actions, then view controls.
+    let on_clip = tl.locate(e.playhead).is_some();
     let toolbar = row![
-        button(skin, Kind::Secondary, Some(Icon::Scissors), "Split", Some(ed(EdMsg::Split)), BtnSize::Sm),
-        button(skin, Kind::Quiet, Some(Icon::CopyPlus), "Duplicate", has_sel.then_some(ed(EdMsg::Duplicate)), BtnSize::Sm),
-        button(skin, Kind::Quiet, Some(Icon::Trash2), "Delete", has_sel.then_some(ed(EdMsg::Delete)), BtnSize::Sm),
+        tip(skin, button(skin, Kind::Secondary, Some(Icon::Scissors), "Split", on_clip.then_some(ed(EdMsg::Split)), BtnSize::Sm), "Cut the clip at the playhead", "S"),
+        tip(skin, icon_button(skin, Icon::StepBack, on_clip.then_some(ed(EdMsg::TrimStartToPlayhead))), "Trim start to playhead", "Q"),
+        tip(skin, icon_button(skin, Icon::StepForward, on_clip.then_some(ed(EdMsg::TrimEndToPlayhead))), "Trim end to playhead", "W"),
+        toolbar_gap(skin),
+        tip(skin, button(skin, Kind::Quiet, Some(Icon::CopyPlus), "Duplicate", has_sel.then_some(ed(EdMsg::Duplicate)), BtnSize::Sm), "Duplicate the selected clip", "Ctrl D"),
+        tip(skin, button(skin, Kind::Quiet, Some(Icon::Trash2), "Delete", has_sel.then_some(ed(EdMsg::Delete)), BtnSize::Sm), "Remove the selected clip", "Del"),
         space::horizontal(),
         pressable(row![icon(Icon::Magnet, 14.0, if e.snap { skin.accent } else { skin.muted }), text("Snap").size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium))].spacing(6).align_y(Alignment::Center))
             .on_press(ed(EdMsg::ToggleSnap))
@@ -507,11 +524,11 @@ fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
             .padding([5.0, 10.0])
             .speed(skin.motion)
             .style(skin.chip_i()),
-        icon_button(skin, Icon::ZoomOut, (e.zoom > 1.0).then_some(ed(EdMsg::Zoom(e.zoom / 1.5)))),
+        tip(skin, icon_button(skin, Icon::ZoomOut, (e.zoom > 1.0).then_some(ed(EdMsg::Zoom(e.zoom / 1.5)))), "Zoom out", "−"),
         slider(0.0..=1.0, (e.zoom.ln() / 40f32.ln()).clamp(0.0, 1.0), |v| ed(EdMsg::Zoom(40f32.powf(v)))).step(0.01_f32).style(skin.slider()).width(110),
-        icon_button(skin, Icon::ZoomIn, (e.zoom < 40.0).then_some(ed(EdMsg::Zoom(e.zoom * 1.5)))),
+        tip(skin, icon_button(skin, Icon::ZoomIn, (e.zoom < 40.0).then_some(ed(EdMsg::Zoom(e.zoom * 1.5)))), "Zoom in", "+"),
         button(skin, Kind::Ghost, None, "Fit", (e.zoom > 1.0).then_some(ed(EdMsg::Zoom(1.0))), BtnSize::Sm),
-        button(skin, Kind::Ghost, None, "Clear", Some(ed(EdMsg::Clear)), BtnSize::Sm),
+        tip(skin, button(skin, Kind::Ghost, None, "Clear", Some(ed(EdMsg::Clear)), BtnSize::Sm), "Remove everything from the timeline", "Ctrl Z undoes"),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -697,6 +714,23 @@ impl canvas::Program<Message> for Lanes<'_> {
                 };
                 let z = self.e.zoom * if dy > 0.0 { 1.25 } else { 0.8 };
                 Some(Action::publish(ed(EdMsg::Zoom(z))).and_capture())
+            }
+            mouse::Event::ButtonPressed(mouse::Button::Right) => {
+                let p = cursor.position_in(bounds)?;
+                let at = cursor.position()?;
+                let (row, _, _) = self.row_at(p.y)?;
+                let target = match row {
+                    Row_::Video | Row_::Audio(_) => self.spans().into_iter().find(|(_, a, b, _)| p.x >= *a && p.x <= *b).map(|(id, ..)| MenuTarget::EditorClip(id)),
+                    Row_::Music => tl.music.iter().find(|m| p.x >= self.x(m.at) && p.x <= self.x(m.end())).map(|m| MenuTarget::EditorMusic(m.id)),
+                    Row_::Ruler => None,
+                }?;
+                let id = match target {
+                    MenuTarget::EditorClip(id) | MenuTarget::EditorMusic(id) => id,
+                    MenuTarget::LibraryItem(_) => return None,
+                };
+                // Select it too, so the inspector shows what the menu acts on.
+                state.drag = None;
+                Some(Action::publish(Message::Batch(vec![ed(EdMsg::Select(Some(id))), Message::OpenMenu(target, at)])).and_capture())
             }
             mouse::Event::ButtonPressed(mouse::Button::Left) => {
                 let p = cursor.position_in(bounds)?;
@@ -1061,9 +1095,31 @@ impl Lanes<'_> {
             frame.fill(&Path::rounded_rectangle(Point::new(cx - 1.5, video_y - 2.0), Size::new(3.0, VIDEO_H + 4.0), 1.5.into()), skin.accent);
         }
 
-        // Hover line.
+        // Hover line, with its time on the ruler.
         if let (Some(p), None) = (state.hover, state.drag) {
             frame.fill_rectangle(Point::new(p.x.round(), 0.0), Size::new(1.0, full_h), skin.soft(skin.text, 0.18));
+            if p.y < RULER_H + 4.0 {
+                time_badge(frame, skin, p.x, 2.0, &fmt_tc(self.t(p.x)), skin.soft(skin.text, 0.85), skin.bg, w);
+            }
+        }
+
+        // While trimming, show exactly where the edge is.
+        if let Some(Drag::TrimIn { id, .. } | Drag::TrimOut { id, .. }) = state.drag {
+            let head = matches!(state.drag, Some(Drag::TrimIn { .. }));
+            let edge = if let Some((a, b)) = tl.clip_span(id) {
+                Some((if head { a } else { b }, if head { tl.clips.iter().find(|c| c.id == id).map(|c| c.in_s) } else { tl.clips.iter().find(|c| c.id == id).map(|c| c.out_s) }))
+            } else {
+                tl.music.iter().find(|m| m.id == id).map(|m| (if head { m.at } else { m.end() }, Some(if head { m.in_s } else { m.out_s })))
+            };
+            if let Some((t, src)) = edge {
+                let x = self.x(t);
+                frame.fill_rectangle(Point::new(x.round() - 0.5, 0.0), Size::new(1.5, full_h), skin.accent);
+                let label = match src {
+                    Some(s) => format!("{}  ·  src {}", fmt_tc(t), fmt_tc(s)),
+                    None => fmt_tc(t),
+                };
+                time_badge(frame, skin, x, 2.0, &label, skin.accent, skin.on_accent, w);
+            }
         }
 
         // Playhead.
@@ -1079,6 +1135,38 @@ impl Lanes<'_> {
         });
         frame.fill(&head, skin.accent);
     }
+}
+
+/// A small timecode label on the ruler, kept inside the timeline.
+#[allow(clippy::too_many_arguments)]
+fn time_badge(frame: &mut Frame, skin: Skin, x: f32, y: f32, label: &str, bg: Color, fg: Color, width: f32) {
+    let w = label.chars().count() as f32 * 6.4 + 12.0;
+    let bx = (x - w / 2.0).clamp(0.0, (width - w).max(0.0));
+    frame.fill(&Path::rounded_rectangle(Point::new(bx, y), Size::new(w, 18.0), 4.0.into()), bg);
+    frame.fill_text(canvas::Text {
+        content: label.to_string(),
+        position: Point::new(bx + 6.0, y + 3.0),
+        color: fg,
+        size: 11.0.into(),
+        font: skin.mono(),
+        ..canvas::Text::default()
+    });
+}
+
+/// A control with a tooltip: what it does, and its key.
+fn tip<'a>(skin: Skin, control: El<'a>, what: &'a str, key: &'a str) -> El<'a> {
+    let body = row![
+        text(what).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)),
+        container(text(key).size(skin.type_size(Type::Caption) - 0.5).font(skin.mono())).padding([1, 6]).style(skin.raised()),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    tooltip(control, container(body).padding([6, 10]).style(skin.popover()), tooltip::Position::Top).gap(6).into()
+}
+
+/// A little space between groups of toolbar buttons.
+fn toolbar_gap<'a>(skin: Skin) -> El<'a> {
+    container(container(space::vertical().height(18)).width(1).style(skin.fill(skin.hairline(), 0.0))).padding([0, 4]).into()
 }
 
 /// Mirrored peak bars across a block. `source_at` maps a pixel offset in

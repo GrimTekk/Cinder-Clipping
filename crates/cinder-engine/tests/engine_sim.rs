@@ -2,7 +2,7 @@
 
 use cinder_core::Config;
 use cinder_engine::media::ffmpeg;
-use cinder_engine::{Backend, Command, Event, RecordingState, ScreenshotKind};
+use cinder_engine::{Backend, CaptureState, Command, Event, RecordingState, ScreenshotKind};
 use std::time::{Duration, Instant};
 
 fn config(tag: &str) -> (Config, std::path::PathBuf) {
@@ -110,6 +110,92 @@ fn buffer_spills_to_disk_and_clips_read_it_back() {
     let ictx = ffmpeg::format::input(&path).unwrap();
     assert!(ictx.duration() as f64 / 1e6 >= 3.5);
 
+    h.send(Command::Shutdown);
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// Settings changes restart only what they affect: the screen-share session
+/// (and with it the desktop's share prompt) is never reopened.
+#[test]
+fn settings_changes_keep_the_capture_session() {
+    let (cfg, root) = config("session");
+    let (h, mut rx) = cinder_engine::spawn(cfg.clone(), Backend::Simulated);
+    let Event::Status(s) = wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if s.capture == CaptureState::Live && s.buffered >= Duration::from_secs(2)))
+    else {
+        unreachable!()
+    };
+    let session = s.capture_session;
+    assert_eq!(session, 1);
+
+    // Microphone on: the mixer and audio capture restart, the buffer stays.
+    let mut c = cfg.clone();
+    c.audio.mic_enabled = true;
+    h.send(Command::ApplyConfig(Box::new(c.clone())));
+    let Event::Status(s) = wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if s.buffered >= Duration::from_secs(3))) else { unreachable!() };
+    assert_eq!(s.capture_session, session, "turning the mic on must not reopen the share");
+    h.send(Command::SaveClip);
+    let Event::ClipSaved { path, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaved { .. })) else { unreachable!() };
+    assert_eq!(streams(&path), vec!["Video", "Master", "Game", "Mic"]);
+
+    // Mic processing and gain are live: nothing restarts at all.
+    c.audio.mic_noise_suppression = !c.audio.mic_noise_suppression;
+    c.audio.mic_gain_db = 6.0;
+    h.send(Command::ApplyConfig(Box::new(c.clone())));
+
+    // A new video bitrate restarts the encoder, which clears the buffer
+    // (old packets can't join the new stream), but keeps the share.
+    c.capture.preset = cinder_core::preset::Preset::Custom;
+    c.capture.custom.bitrate_kbps = 1_500;
+    h.send(Command::ApplyConfig(Box::new(c.clone())));
+    wait_for(&mut rx, 5, |e| matches!(e, Event::Status(s) if s.buffered < Duration::from_millis(900)));
+    let Event::Status(s) = wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if s.buffered >= Duration::from_secs(1))) else { unreachable!() };
+    assert_eq!(s.capture_session, session, "encoder changes must not reopen the share");
+
+    // Replay off pauses the share; on again resumes the same one.
+    h.send(Command::SetReplayEnabled(false));
+    wait_for(&mut rx, 5, |e| matches!(e, Event::Status(s) if s.capture == CaptureState::Paused));
+    h.send(Command::SetReplayEnabled(true));
+    let Event::Status(s) = wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if s.capture == CaptureState::Live && s.buffered >= Duration::from_secs(1)))
+    else {
+        unreachable!()
+    };
+    assert_eq!(s.capture_session, session, "resuming must not reopen the share");
+
+    // Choosing a different screen is the one thing that does.
+    h.send(Command::ReselectSource);
+    let Event::Status(s) = wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if s.capture == CaptureState::Live && s.capture_session > session))
+    else {
+        unreachable!()
+    };
+    assert_eq!(s.capture_session, session + 1);
+
+    h.send(Command::Shutdown);
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// The buffer is never longer than its limit, even with a long keyframe
+/// interval in the profile.
+#[test]
+fn replay_buffer_never_overshoots_its_limit() {
+    let (mut cfg, root) = config("window");
+    cfg.capture.replay_seconds = 3;
+    cfg.capture.preset = cinder_core::preset::Preset::Custom;
+    cfg.capture.custom.keyframe_interval_s = 0.5;
+    let (h, mut rx) = cinder_engine::spawn(cfg, Backend::Simulated);
+    let deadline = Instant::now() + Duration::from_secs(7);
+    let mut longest = Duration::ZERO;
+    while Instant::now() < deadline {
+        match rx.try_recv() {
+            Ok(Event::Status(s)) => longest = longest.max(s.buffered),
+            Ok(Event::Error(e)) => panic!("engine error: {e}"),
+            _ => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert!(longest <= Duration::from_secs(3), "buffer reached {longest:?}");
+    assert!(longest >= Duration::from_millis(2400), "buffer filled to {longest:?}");
+    h.send(Command::SaveClip);
+    let Event::ClipSaved { duration, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaved { .. })) else { unreachable!() };
+    assert!(duration <= Duration::from_secs(3), "clip is {duration:?}");
     h.send(Command::Shutdown);
     std::fs::remove_dir_all(root).ok();
 }

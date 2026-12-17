@@ -577,3 +577,113 @@ impl<'a, Message: 'a, Renderer: iced::advanced::Renderer + 'a> From<Switch<'a, M
         Element::new(s)
     }
 }
+
+// ---- context menus --------------------------------------------------------------
+
+type PointFn<'a, Message> = Box<dyn Fn(iced::Point) -> Message + 'a>;
+
+/// Wraps content so a right-click (or, for ⋮ buttons, a left-click) asks
+/// for a context menu at the cursor. Other events go to the content as
+/// usual, so the content's own left-click behaviour is untouched.
+pub struct ContextArea<'a, Message, Renderer = iced::Renderer> {
+    content: Element<'a, Message, Theme, Renderer>,
+    on_right: Option<PointFn<'a, Message>>,
+    on_left: Option<PointFn<'a, Message>>,
+}
+
+/// See [`ContextArea`].
+pub fn context_area<'a, Message, Renderer>(content: impl Into<Element<'a, Message, Theme, Renderer>>) -> ContextArea<'a, Message, Renderer> {
+    ContextArea { content: content.into(), on_right: None, on_left: None }
+}
+
+impl<'a, Message, Renderer> ContextArea<'a, Message, Renderer> {
+    /// Right-click opens the menu at the cursor (window coordinates).
+    pub fn on_right(mut self, f: impl Fn(iced::Point) -> Message + 'a) -> Self {
+        self.on_right = Some(Box::new(f));
+        self
+    }
+
+    /// Left-click opens the menu (for ⋮ buttons).
+    pub fn on_left(mut self, f: impl Fn(iced::Point) -> Message + 'a) -> Self {
+        self.on_left = Some(Box::new(f));
+        self
+    }
+}
+
+impl<'a, Message: 'a, Renderer: iced::advanced::Renderer + 'a> Widget<Message, Theme, Renderer> for ContextArea<'a, Message, Renderer> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        // Claim the trigger before the content sees it, so an inner button
+        // (or the card around a ⋮) doesn't also act on it.
+        if let (Event::Mouse(mouse::Event::ButtonPressed(button)), Some(at)) = (event, cursor.position_over(layout.bounds())) {
+            let handler = match button {
+                mouse::Button::Right => self.on_right.as_ref(),
+                mouse::Button::Left => self.on_left.as_ref(),
+                _ => None,
+            };
+            if let Some(f) = handler {
+                shell.publish(f(at));
+                shell.capture_event();
+                return;
+            }
+        }
+        // A left-click trigger also swallows its release, so the card
+        // underneath never sees a click.
+        if let (Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), true) = (event, self.on_left.is_some() && cursor.is_over(layout.bounds())) {
+            shell.capture_event();
+            return;
+        }
+        self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+        let inner = self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer);
+        if self.on_left.is_some() && cursor.is_over(layout.bounds()) && inner == mouse::Interaction::default() {
+            return mouse::Interaction::Pointer;
+        }
+        inner
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &Renderer, viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+impl<'a, Message: 'a, Renderer: iced::advanced::Renderer + 'a> From<ContextArea<'a, Message, Renderer>> for Element<'a, Message, Theme, Renderer> {
+    fn from(w: ContextArea<'a, Message, Renderer>) -> Self {
+        Element::new(w)
+    }
+}
