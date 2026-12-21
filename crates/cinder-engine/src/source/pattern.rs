@@ -8,7 +8,7 @@ pub fn run(sink: FrameSink, width: u32, height: u32, fps: u32, epoch: Instant) {
     std::thread::Builder::new()
         .name("cinder-pattern".into())
         .spawn(move || {
-            sink.event(SourceEvent::Started);
+            sink.event(SourceEvent::Started(None));
             let frame_time = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
             let mut n: u32 = 0;
             let mut next = Instant::now();
@@ -31,7 +31,7 @@ pub fn run(sink: FrameSink, width: u32, height: u32, fps: u32, epoch: Instant) {
                     }
                 }
                 let pts_us = epoch.elapsed().as_micros() as i64;
-                sink.push(RawVideoFrame { width, height, stride: (width * 4) as usize, data, pts_us });
+                sink.push(RawVideoFrame::bgrx(width, height, (width * 4) as usize, data, pts_us));
                 n = n.wrapping_add(1);
                 next += frame_time;
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));

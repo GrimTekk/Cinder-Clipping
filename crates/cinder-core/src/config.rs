@@ -19,6 +19,104 @@ pub struct Config {
     pub appearance: Appearance,
     pub games: Games,
     pub editor: EditorPrefs,
+    pub feedback: Feedback,
+    pub updates: Updates,
+    /// The keystroke overlay.
+    pub overlay: crate::overlay::Overlay,
+}
+
+/// "2:00", "45s", "1:30" for a number of seconds.
+pub fn fmt_secs(secs: u32) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs.is_multiple_of(60) && secs < 3600 {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+/// When a desktop notification is shown for a saved clip or recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyWhen {
+    /// Every time, so it shows over a game too.
+    Always,
+    /// Only while Cinder's window is closed (the in-app toast covers the rest).
+    #[default]
+    WhenHidden,
+    Never,
+}
+
+impl NotifyWhen {
+    pub const ALL: [NotifyWhen; 3] = [NotifyWhen::Always, NotifyWhen::WhenHidden, NotifyWhen::Never];
+}
+
+impl std::fmt::Display for NotifyWhen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NotifyWhen::Always => "Always",
+            NotifyWhen::WhenHidden => "Only when the window is closed",
+            NotifyWhen::Never => "Never",
+        })
+    }
+}
+
+/// How a save is announced besides the in-app toast.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Feedback {
+    /// Play a sound when a clip is saved.
+    pub sound: bool,
+    /// A sound file to play instead of the built-in chime (its first few
+    /// seconds). `None` plays the chime.
+    pub sound_file: Option<PathBuf>,
+    /// 0.0 to 1.0.
+    pub sound_volume: f32,
+    /// Desktop notifications for saved clips and recordings.
+    pub notify: NotifyWhen,
+}
+
+impl Default for Feedback {
+    fn default() -> Self {
+        // In-app toasts cover saves while the window is open.
+        Self { sound: true, sound_file: None, sound_volume: 0.6, notify: NotifyWhen::WhenHidden }
+    }
+}
+
+impl Feedback {
+    /// Folder custom save sounds are copied into, so they keep working when
+    /// the original file moves.
+    pub fn sounds_dir() -> PathBuf {
+        Config::config_dir().join("sounds")
+    }
+}
+
+/// Checking GitHub for a newer release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Updates {
+    /// Check at most once a day, when Cinder starts.
+    pub check: bool,
+    /// Unix time of the last check, so restarts don't ask again.
+    pub last_checked: i64,
+    /// A release the user chose to skip; it is not announced again.
+    pub skipped_version: String,
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Self { check: true, last_checked: 0, skipped_version: String::new() }
+    }
+}
+
+impl Updates {
+    pub const INTERVAL_SECS: i64 = 24 * 60 * 60;
+
+    /// Whether a start-up check is due at `now` (unix seconds).
+    pub fn due(&self, now: i64) -> bool {
+        self.check && (now - self.last_checked >= Self::INTERVAL_SECS || now < self.last_checked)
+    }
 }
 
 /// The Editor's own preferences.
@@ -28,11 +126,17 @@ pub struct EditorPrefs {
     /// How loud the preview plays, 0 to 1. Exports are not affected.
     pub preview_volume: f32,
     pub preview_muted: bool,
+    /// How wide the side panel (Clip, Audio, Export) is, in pixels.
+    pub panel_width: f32,
+}
+
+impl EditorPrefs {
+    pub const PANEL_WIDTH: std::ops::RangeInclusive<f32> = 300.0..=560.0;
 }
 
 impl Default for EditorPrefs {
     fn default() -> Self {
-        Self { preview_volume: 0.8, preview_muted: false }
+        Self { preview_volume: 0.8, preview_muted: false, panel_width: 340.0 }
     }
 }
 
@@ -40,10 +144,43 @@ impl Default for EditorPrefs {
 #[serde(default)]
 pub struct General {
     pub start_minimized: bool,
+    /// Kept so older settings files still load; `on_close` decides.
     pub close_to_tray: bool,
-    pub notifications: bool,
-    /// Quick actions shown at the top of the tray menu, in order.
+    /// What closing the window does.
+    pub on_close: CloseAction,
+    /// Start with the desktop session (an XDG autostart entry).
+    pub start_on_login: bool,
+    /// Quick actions shown at the top of the tray menu, in order. Actions
+    /// this version no longer has (e.g. markers) are dropped on load.
+    #[serde(deserialize_with = "lenient_actions")]
     pub tray_actions: Vec<crate::ipc::Action>,
+    /// The first-run setup has been completed or skipped. Settings files
+    /// from before the setup existed count as done.
+    #[serde(default = "yes")]
+    pub setup_done: bool,
+}
+
+/// What closing the window does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseAction {
+    /// Ask each time (with a way to remember the answer).
+    #[default]
+    Ask,
+    /// Keep running in the tray; the replay buffer keeps going.
+    Tray,
+    /// Quit completely.
+    Quit,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A list of actions, skipping any this version doesn't know.
+fn lenient_actions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<crate::ipc::Action>, D::Error> {
+    let raw: Vec<toml::Value> = Deserialize::deserialize(d)?;
+    Ok(raw.into_iter().filter_map(|v| v.try_into().ok()).collect())
 }
 
 impl General {
@@ -66,7 +203,9 @@ impl Default for General {
         Self {
             start_minimized: false,
             close_to_tray: true,
-            notifications: true,
+            on_close: CloseAction::Ask,
+            start_on_login: false,
+            setup_done: false,
             tray_actions: vec![Action::SaveClip, Action::ToggleRecording, Action::Screenshot, Action::ScreenshotRegion],
         }
     }
@@ -115,7 +254,17 @@ pub struct Capture {
     /// Used when `preset` is `Custom`.
     pub custom: EncoderProfile,
     pub replay_enabled: bool,
+    /// How much the buffer holds (its maximum length).
     pub replay_seconds: u32,
+    /// How much the Save clip key saves by default. `None` saves the whole
+    /// buffer. Extra clip keys save their own lengths.
+    // TOML leaves `None` out, so a missing value must read back as `None`
+    // (the whole buffer), not as the new-install default.
+    #[serde(default)]
+    pub clip_seconds: Option<u32>,
+    /// Empty the buffer once a clip is saved, so the next clip starts after
+    /// this one instead of overlapping it.
+    pub clear_after_save: bool,
     /// Buffers larger than this spill to disk segments (or, with spilling
     /// off, drop their oldest footage).
     pub replay_ram_limit_mb: u32,
@@ -126,10 +275,26 @@ pub struct Capture {
     pub container: Container,
     pub auto_convert_mp4: bool,
     pub include_buffer_in_recordings: bool,
+    /// Take frames on the graphics card when the desktop and encoder allow
+    /// it (smoothest); off copies every frame to memory, for drivers that
+    /// misbehave.
+    pub gpu_capture: bool,
+    /// The graphics card to encode on (a `/dev/dri/renderD*` node); `None`
+    /// takes the first. For systems with more than one.
+    pub gpu_device: Option<String>,
     pub screenshot_format: ImageFormat,
     pub screenshot_to_clipboard: bool,
     /// Portal restore token so the monitor picker only shows once.
     pub portal_restore_token: Option<String>,
+    /// Only buffer and record while a detected game is in front (focused or
+    /// fullscreen). Capture pauses on the desktop and in other apps, and the
+    /// buffer picks up where it left off when you return to the game.
+    pub games_only: bool,
+    /// Apps that are never recorded: while one is in front, capture pauses
+    /// (video and audio), and its own sound is kept off every audio track at
+    /// all times. Matched case-insensitively against process names, Flatpak
+    /// ids, window classes and window titles.
+    pub blocked_apps: Vec<String>,
 }
 
 impl Default for Capture {
@@ -139,21 +304,77 @@ impl Default for Capture {
             custom: Preset::Balanced1080p60.profile(),
             replay_enabled: true,
             replay_seconds: 120,
+            // A minute per clip from a two-minute buffer, and a fresh start
+            // after each save, so clips never repeat each other.
+            clip_seconds: Some(60),
+            clear_after_save: true,
             replay_ram_limit_mb: 1536,
             replay_spill_to_disk: true,
             replay_disk_limit_mb: 16384,
             container: Container::Mkv,
             auto_convert_mp4: false,
             include_buffer_in_recordings: false,
+            gpu_capture: true,
+            gpu_device: None,
             screenshot_format: ImageFormat::Png,
             screenshot_to_clipboard: true,
             portal_restore_token: None,
+            games_only: false,
+            blocked_apps: Vec::new(),
         }
     }
 }
 
 impl Capture {
     pub const REPLAY_RANGE: std::ops::RangeInclusive<u32> = 15..=1800;
+    /// Shortest clip a key may save.
+    pub const MIN_CLIP_SECS: u32 = 5;
+
+    /// What Save clip saves, in seconds: the clip length, never more than
+    /// the buffer holds.
+    pub fn clip_length(&self) -> u32 {
+        self.clip_seconds.map(|s| s.clamp(Self::MIN_CLIP_SECS, self.replay_seconds.max(Self::MIN_CLIP_SECS))).unwrap_or(self.replay_seconds)
+    }
+
+    /// What the replay buffer will cost with these settings.
+    pub fn buffer_estimate(&self) -> BufferEstimate {
+        use crate::preset::{EncoderBackend, HdrMode};
+        const AUDIO_TRACKS: u64 = 4;
+        // AAC and Opus send about 47 packets a second per track at 48 kHz.
+        const AUDIO_PACKETS_PER_S: u64 = 47;
+        // Bookkeeping per packet in the ring (see `PACKET_OVERHEAD`).
+        const PACKET_COST: u64 = 64;
+        let p = self.profile();
+        let mut media = p.estimated_bytes_per_second(AUDIO_TRACKS as u32) as f64;
+        // Quality-based rate control spends more bits on 10-bit and HDR
+        // footage; bitrate modes are held to their bitrate either way.
+        if !p.rate_control.uses_bitrate() {
+            if p.bit_depth >= 10 {
+                media *= 1.15;
+            }
+            if p.hdr != HdrMode::Off {
+                media *= 1.10;
+            }
+        }
+        let packets = (p.fps as u64 + AUDIO_TRACKS * AUDIO_PACKETS_PER_S) * PACKET_COST;
+        let per_second = media as u64 + packets;
+        let total = per_second * self.replay_seconds as u64;
+        let ram_limit = self.replay_ram_limit_mb as u64 * 1_000_000;
+        let ram = total.min(ram_limit);
+        let disk = if self.replay_spill_to_disk { (total - ram).min(self.replay_disk_limit_mb as u64 * 1_000_000) } else { 0 };
+        // Frames in flight: a few captured frames (4 bytes a pixel, 8- or
+        // 10-bit) plus the encoder's surfaces (NV12, or P010 for 10-bit).
+        let px = p.width as u64 * p.height as u64;
+        let enc_bytes_per_px_x2: u64 = if p.bit_depth >= 10 { 6 } else { 3 };
+        let surfaces = 8 + p.b_frames as u64;
+        let frames = px * 4 * 4 + px * enc_bytes_per_px_x2 * surfaces / 2;
+        BufferEstimate { per_second, total, ram, disk, frames, frames_on_gpu: p.backend != EncoderBackend::Software, holds_secs: (ram + disk).checked_div(per_second).unwrap_or(0) as u32 }
+    }
+
+    /// The blocklist without blank entries, lower-cased.
+    pub fn blocked(&self) -> Vec<String> {
+        self.blocked_apps.iter().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
+    }
 
     /// The profile actually in use.
     pub fn profile(&self) -> EncoderProfile {
@@ -164,45 +385,127 @@ impl Capture {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum AudioMode {
-    #[default]
-    AllSystem,
-    AppIsolation,
+/// A rough forecast of the replay buffer's memory use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BufferEstimate {
+    /// Encoded footage per second, packet bookkeeping included.
+    pub per_second: u64,
+    /// The whole buffer at its full length.
+    pub total: u64,
+    /// Of that, in RAM (never more than the memory limit).
+    pub ram: u64,
+    /// Of that, spilled to disk.
+    pub disk: u64,
+    /// Frames being captured and encoded at any moment.
+    pub frames: u64,
+    /// Those frames live in video memory (hardware encoders) rather than RAM.
+    pub frames_on_gpu: bool,
+    /// How many seconds actually fit within the RAM and disk limits.
+    pub holds_secs: u32,
 }
+
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Audio {
-    pub mode: AudioMode,
-    /// Binary or app names routed to the Game track in isolation mode.
-    /// Empty means "the detected game".
-    pub game_apps: Vec<String>,
-    pub comms_enabled: bool,
-    pub comms_apps: Vec<String>,
+    /// Give each app in `app_tracks` its own track, kept off the Game track.
+    /// (Before 2.0 these all shared one "External" track.)
+    #[serde(alias = "external_enabled", alias = "comms_enabled")]
+    pub app_tracks_enabled: bool,
+    /// One track each, in this order, after Game and Mic. An app on the list
+    /// that never plays still gets a (silent) track, so a file's layout
+    /// never depends on what happened to be running.
+    #[serde(alias = "external_apps", alias = "comms_apps")]
+    pub app_tracks: Vec<String>,
+    /// Games whose sound is left out of the Game track (by name), live.
+    pub muted_games: Vec<String>,
+    /// Names the user gave app tracks, by the app they record (as in
+    /// `app_tracks`). Only the name shown and written changes: the app is
+    /// still found by what it really is.
+    pub track_names: std::collections::BTreeMap<String, String>,
     pub mic_enabled: bool,
+    /// PipeWire `node.name` of the microphone; `None` follows the system's
+    /// default input.
     pub mic_device: Option<String>,
     pub mic_gain_db: f32,
+    /// Fold the microphone to mono (both channels carry the average), for
+    /// mics that only fill one side.
+    pub mic_mono: bool,
     pub mic_noise_suppression: bool,
     pub mic_noise_gate_db: Option<f32>,
     pub master_enabled: bool,
+    /// Desktop against microphone in the Master mix, -1.0 to 1.0. Negative
+    /// turns the microphone down, positive turns the desktop (Game and the
+    /// app tracks) down; 0 leaves both at full level. The separate tracks are
+    /// not affected.
+    pub mix_balance: f32,
+    /// Moves every audio track against the video when files are written,
+    /// in milliseconds. Positive delays the audio, negative makes it earlier.
+    pub sync_offset_ms: i32,
 }
 
 impl Default for Audio {
     fn default() -> Self {
         Self {
-            mode: AudioMode::AllSystem,
-            game_apps: Vec::new(),
-            comms_enabled: false,
-            comms_apps: vec!["discord".into(), "vesktop".into(), "spotify".into()],
+            // Chat and music on their own track, so they can be turned down
+            // or cut in the Editor without touching the game.
+            app_tracks_enabled: true,
+            app_tracks: vec!["discord".into(), "vesktop".into(), "spotify".into()],
+            muted_games: Vec::new(),
+            track_names: Default::default(),
             mic_enabled: false,
             mic_device: None,
             mic_gain_db: 0.0,
+            // Most microphones are mono; this puts the voice in both ears.
+            mic_mono: true,
             mic_noise_suppression: true,
             mic_noise_gate_db: None,
             master_enabled: true,
+            mix_balance: 0.0,
+            sync_offset_ms: 0,
         }
+    }
+}
+
+impl Audio {
+    /// The sync offset is kept within this many milliseconds either way.
+    pub const SYNC_RANGE_MS: i32 = 1000;
+    /// More apps than this would fill every file with mostly empty tracks.
+    pub const MAX_APP_TRACKS: usize = 16;
+
+    /// The apps that get a track of their own, in track order: trimmed,
+    /// lower-cased, without repeats, capped at [`Self::MAX_APP_TRACKS`].
+    /// Empty while app tracks are switched off.
+    /// The name the user gave an app's track, if any.
+    pub fn track_name(&self, entry: &str) -> Option<&str> {
+        self.track_names.get(&entry.trim().to_ascii_lowercase()).map(|s| s.trim()).filter(|s| !s.is_empty())
+    }
+
+    pub fn app_track_list(&self) -> Vec<String> {
+        if !self.app_tracks_enabled {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        for a in &self.app_tracks {
+            let a = a.trim().to_ascii_lowercase();
+            if !a.is_empty() && !out.contains(&a) && out.len() < Self::MAX_APP_TRACKS {
+                out.push(a);
+            }
+        }
+        out
+    }
+
+    /// Linear gains for (desktop, microphone) in the Master mix. The side
+    /// the balance leans away from fades on a squared curve, which sounds
+    /// even across the slider; the other side stays at full level.
+    pub fn balance_gains(&self) -> (f32, f32) {
+        let b = if self.mix_balance.is_finite() { self.mix_balance.clamp(-1.0, 1.0) } else { 0.0 };
+        let fade = |x: f32| (1.0 - x).powi(2);
+        if b >= 0.0 { (fade(b), 1.0) } else { (1.0, fade(-b)) }
+    }
+
+    pub fn sync_offset_us(&self) -> i64 {
+        self.sync_offset_ms.clamp(-Self::SYNC_RANGE_MS, Self::SYNC_RANGE_MS) as i64 * 1000
     }
 }
 
@@ -241,6 +544,13 @@ impl std::fmt::Display for HotkeyBackend {
     }
 }
 
+/// An extra clip key: saves only the last `seconds` of the buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ClipKey {
+    pub keys: String,
+    pub seconds: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Hotkeys {
@@ -251,6 +561,8 @@ pub struct Hotkeys {
     pub screenshot: String,
     pub screenshot_region: String,
     pub toggle_mic: String,
+    /// More clip keys, each with its own length.
+    pub extra_clips: Vec<ClipKey>,
 }
 
 impl Default for Hotkeys {
@@ -263,6 +575,7 @@ impl Default for Hotkeys {
             screenshot: "Alt+F12".into(),
             screenshot_region: "Alt+Shift+F12".into(),
             toggle_mic: "Alt+M".into(),
+            extra_clips: Vec::new(),
         }
     }
 }
@@ -275,7 +588,23 @@ pub struct Storage {
     pub screenshots_dir: PathBuf,
     pub projects_dir: PathBuf,
     pub filename_template: String,
+    /// Put clips and recordings in a folder per game (inside the Clips and
+    /// Sessions folders). Captures with no game stay at the top.
+    pub per_game_folders: bool,
+    /// The size limit for chat copies, in MB: 10 (Discord free), 50 (Nitro
+    /// Basic) or 500 (Nitro).
+    pub share_limit_mb: u32,
     pub cleanup: CleanupRules,
+}
+
+impl Storage {
+    /// The folder a capture of `game` goes in, under `root`.
+    pub fn folder_for(&self, root: &Path, game: Option<&str>) -> PathBuf {
+        match game.map(crate::template::sanitize).filter(|g| !g.is_empty() && self.per_game_folders) {
+            Some(g) => root.join(g),
+            None => root.to_path_buf(),
+        }
+    }
 }
 
 impl Default for Storage {
@@ -291,7 +620,9 @@ impl Default for Storage {
             sessions_dir: root.join("Sessions"),
             screenshots_dir: pictures.join(crate::brand::APP_NAME),
             projects_dir: root.join("Projects"),
-            filename_template: "{game}_{date}_{time}_{mode}".into(),
+            filename_template: crate::template::DEFAULT_TEMPLATE.into(),
+            per_game_folders: true,
+            share_limit_mb: 10,
             cleanup: CleanupRules::default(),
         }
     }
@@ -385,7 +716,15 @@ impl Config {
     /// Load from `path`; a missing file gives defaults.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         match std::fs::read_to_string(path) {
-            Ok(s) => toml::from_str(&s).map_err(|e| ConfigError::Parse(path.into(), e)),
+            Ok(s) => {
+                let mut c: Self = toml::from_str(&s).map_err(|e| ConfigError::Parse(path.into(), e))?;
+                // The old long default becomes the new short one; a
+                // template the user wrote themselves is kept.
+                if c.storage.filename_template == crate::template::OLD_DEFAULT_TEMPLATE {
+                    c.storage.filename_template = crate::template::DEFAULT_TEMPLATE.into();
+                }
+                Ok(c)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(ConfigError::Read(path.into(), e)),
         }
@@ -422,6 +761,119 @@ mod tests {
         let c: Config = toml::from_str("[capture]\nreplay_seconds = 300\n").unwrap();
         assert_eq!(c.capture.replay_seconds, 300);
         assert_eq!(c.capture.container, Container::Mkv);
+    }
+
+    #[test]
+    fn app_tracks_list_and_old_external_keys() {
+        let c: Config = toml::from_str("[audio]\nexternal_enabled = true\nexternal_apps = [\" Discord\", \"discord\", \"\", \"spotify\"]\n").unwrap();
+        assert_eq!(c.audio.app_track_list(), vec!["discord".to_string(), "spotify".to_string()], "trimmed, lower-cased, no repeats");
+        let mut a = c.audio.clone();
+        a.app_tracks = (0..40).map(|i| format!("app{i}")).collect();
+        assert_eq!(a.app_track_list().len(), Audio::MAX_APP_TRACKS);
+        a.app_tracks_enabled = false;
+        assert!(a.app_track_list().is_empty());
+    }
+
+    #[test]
+    fn old_comms_keys_still_load() {
+        let c: Config = toml::from_str("[audio]\ncomms_enabled = true\ncomms_apps = [\"discord\"]\n").unwrap();
+        assert!(c.audio.app_tracks_enabled);
+        assert_eq!(c.audio.app_tracks, vec!["discord".to_string()]);
+    }
+
+    #[test]
+    fn balance_fades_only_one_side() {
+        let mut a = Audio::default();
+        assert_eq!(a.balance_gains(), (1.0, 1.0));
+        a.mix_balance = 0.5;
+        assert_eq!(a.balance_gains(), (0.25, 1.0));
+        a.mix_balance = -1.0;
+        assert_eq!(a.balance_gains(), (1.0, 0.0));
+        a.mix_balance = f32::NAN;
+        assert_eq!(a.balance_gains(), (1.0, 1.0));
+        a.sync_offset_ms = -5000;
+        assert_eq!(a.sync_offset_us(), -1_000_000);
+    }
+
+    #[test]
+    fn clip_length_is_independent_but_bounded() {
+        let mut c = Capture::default();
+        assert_eq!(c.clip_length(), 60, "a minute of a two-minute buffer by default");
+        c.clip_seconds = None;
+        assert_eq!(c.clip_length(), 120, "or the whole buffer");
+        // Whole buffer survives a save and load (TOML drops `None`).
+        let cfg = Config { capture: c.clone(), ..Default::default() };
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.capture.clip_seconds, None);
+        c.clip_seconds = Some(30);
+        assert_eq!(c.clip_length(), 30);
+        c.clip_seconds = Some(600);
+        assert_eq!(c.clip_length(), 120, "never longer than the buffer");
+        c.clip_seconds = Some(1);
+        assert_eq!(c.clip_length(), Capture::MIN_CLIP_SECS);
+    }
+
+    #[test]
+    fn estimate_grows_with_quality_and_splits_ram_and_disk() {
+        let mut c = Capture { replay_seconds: 600, ..Default::default() };
+        let base = c.buffer_estimate();
+        assert!(base.total > 0 && base.ram <= c.replay_ram_limit_mb as u64 * 1_000_000);
+        assert_eq!(base.ram + base.disk, base.total.min(base.ram + c.replay_disk_limit_mb as u64 * 1_000_000));
+        c.preset = Preset::Quality4k60;
+        let big = c.buffer_estimate();
+        assert!(big.total > base.total && big.frames > base.frames);
+        // 10-bit costs more in constant-quality mode, and more frame memory.
+        c.preset = Preset::Custom;
+        c.custom = Preset::Balanced1080p60.profile();
+        c.custom.rate_control = crate::preset::RateControl::Cqp;
+        let eight = c.buffer_estimate();
+        c.custom.bit_depth = 10;
+        let ten = c.buffer_estimate();
+        assert!(ten.per_second > eight.per_second && ten.frames > eight.frames);
+        c.replay_spill_to_disk = false;
+        assert_eq!(c.buffer_estimate().disk, 0);
+    }
+
+    #[test]
+    fn per_game_folders() {
+        let mut s = Storage::default();
+        let root = Path::new("/v");
+        assert_eq!(s.folder_for(root, Some("Deep Rock: Galactic")), Path::new("/v/Deep Rock_ Galactic"));
+        assert_eq!(s.folder_for(root, None), root);
+        assert_eq!(s.folder_for(root, Some("  ")), root);
+        s.per_game_folders = false;
+        assert_eq!(s.folder_for(root, Some("Doom")), root);
+    }
+
+    #[test]
+    fn settings_from_before_thread_two_still_load() {
+        let c: Config = toml::from_str("[general]\nnotifications = false\n[capture]\nreplay_seconds = 300\n").unwrap();
+        assert_eq!(c.capture.replay_seconds, 300);
+        assert_eq!(c.capture.clip_seconds, None);
+        assert!(c.storage.per_game_folders && c.feedback.sound && c.updates.check);
+        assert!(c.hotkeys.extra_clips.is_empty());
+    }
+
+    #[test]
+    fn old_files_skip_setup_and_new_ones_do_not() {
+        assert!(!Config::default().general.setup_done);
+        let c: Config = toml::from_str("[general]\nclose_to_tray = true\n").unwrap();
+        assert!(c.general.setup_done);
+    }
+
+    #[test]
+    fn update_checks_are_daily() {
+        let u = Updates { last_checked: 1_000_000, ..Default::default() };
+        assert!(!u.due(1_000_000 + 3600));
+        assert!(u.due(1_000_000 + Updates::INTERVAL_SECS));
+        assert!(u.due(10), "clock went backwards");
+        assert!(!Updates { check: false, ..u }.due(i64::MAX));
+    }
+
+    #[test]
+    fn blocklist_is_normalised() {
+        let c = Capture { blocked_apps: vec![" KeePassXC ".into(), "".into(), "Signal".into()], ..Default::default() };
+        assert_eq!(c.blocked(), vec!["keepassxc".to_string(), "signal".to_string()]);
     }
 
     #[test]

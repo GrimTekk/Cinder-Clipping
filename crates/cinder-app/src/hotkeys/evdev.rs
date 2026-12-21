@@ -21,13 +21,20 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
 
 const EV_KEY: u16 = 1;
-const KEY_A: usize = 30;
-const KEY_Z: usize = 44;
+/// The 26 letter keys: QWERTYUIOP, ASDFGHJKL and ZXCVBNM rows (evdev codes
+/// follow the physical rows, so they are not one range).
+const LETTERS: [std::ops::RangeInclusive<usize>; 3] = [16..=25, 30..=38, 44..=50];
+
+/// Whether a device's key bitmap has (nearly) all the letters: a keyboard.
+pub(crate) fn has_letters(bits: &[u8]) -> bool {
+    let has = |code: usize| bits.get(code / 8).is_some_and(|b| b & (1 << (code % 8)) != 0);
+    LETTERS.iter().cloned().flatten().filter(|&c| has(c)).count() >= 20
+}
 /// How often to look for keyboards plugged in (or permissions granted).
 const RESCAN: Duration = Duration::from_secs(3);
 
 /// `EVIOCGBIT(EV_KEY, len)`: which key codes a device can send.
-fn eviocgbit_key(len: usize) -> libc::c_ulong {
+pub(crate) fn eviocgbit_key(len: usize) -> libc::c_ulong {
     const IOC_READ: libc::c_ulong = 2;
     (IOC_READ << 30) | ((len as libc::c_ulong) << 16) | ((b'E' as libc::c_ulong) << 8) | (0x20 + EV_KEY as libc::c_ulong)
 }
@@ -62,7 +69,7 @@ fn open(path: &Path, wanted: &[u16]) -> OpenResult {
     let has = |code: usize| bits.get(code / 8).is_some_and(|b| b & (1 << (code % 8)) != 0);
     // A keyboard has the letter keys; also accept anything that can send one
     // of our bound keys (macro pads, keyboards split into several devices).
-    let letters = (KEY_A..=KEY_Z).filter(|&c| has(c)).count() >= 20;
+    let letters = has_letters(&bits);
     if letters || wanted.iter().any(|&c| has(c as usize)) {
         OpenResult::Keyboard(Device { path: path.to_path_buf(), fd })
     } else {

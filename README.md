@@ -4,16 +4,22 @@ A fast clipping, screen recording and editing app for Linux (GNOME, KDE
 Plasma, Hyprland, Sway and other Wayland compositors, and X11), written in
 Rust with [Iced](https://iced.rs).
 
-- **Replay buffer**: always keeps the last 15 s to 30 min. Press a key and it is saved as a clip. The newest footage stays in RAM up to your limit, and older footage spills to disk instead of being dropped.
+- **Replay buffer**: always keeps the last 15 s to 30 min. Press a key and it is saved as a clip. The newest footage stays in RAM up to your limit, and older footage spills to disk instead of being dropped. A live estimate shows the RAM, disk and video memory your settings will use.
+- **Clip keys**: set the clip length apart from the buffer length, and add extra keys that save their own lengths (say the last 15 s or the last minute). Optionally clear the buffer after each save so clips never overlap.
+- **Save feedback**: a chime (or your own sound) and a desktop notification you can click to open the clip.
 - **Recording**: start and stop manually, or let Cinder record whole game sessions automatically.
 - **Screenshots** of a monitor, a region or a window, copied to the clipboard.
-- **Separate audio tracks** (Master, Game, Mic, Comms), with per-app isolation through PipeWire. The mic is off by default.
+- **Separate audio tracks**: Master (everything, for any player), Game (only detected and added games, several at once, each with its own mute), Mic, and one track per app you choose (Discord, Spotify…). Every sound is on exactly one track, and in Master once; apps that are none of these aren't recorded, and the Audio page lists them with a one-click "Give it a track". Changes made while recording start with the next file, so nothing moves halfway. Noise suppression (RNNoise) is built in.
+- **Keystroke overlay**: optional. Keys and mouse buttons are noted while capturing (memory only, saved only with your clips), shown in the Editor and burned into exports; lay out a keyboard, mouse and key history on a canvas in Settings › Overlay.
+- **10-bit and HDR10**: 10-bit HEVC and AV1, 10-bit screen capture where the desktop offers it, HDR10 files with mastering metadata, and tone mapping when an HDR screen is saved as SDR.
+- **Games-only capture and a never-record list**: buffer only while a game is in front, and pause (with the app's sound never recorded) whenever an app you list comes to the front.
 - **Hardware encoding** with VAAPI on AMD and Intel and NVENC on NVIDIA, plus x264, x265 and SVT-AV1 in software. Up to 4K and 240 fps.
 - **Game detection** for Steam (native and Proton), Wine, Lutris, Heroic and Bottles games, Flatpak and Snap games (Sober / Roblox included), and anything installed as a game. Add any other game from a list of running apps, by picking its program, or by name.
-- **Library** on SQLite: thumbnails, kinds and folders, search, stars, and editable title, game, tags and notes. One-click MKV to MP4, MP4 for sharing, or MOV, all without re-encoding.
+- **Library** on SQLite: thumbnails, kinds and folders, search, stars, and editable title, game, tags and notes. Clips and recordings are sorted into a folder per game. Automatic cleanup never removes starred captures, and tells you when it can't get under your storage limit because of them. One-click MKV to MP4, MP4 for sharing, or MOV, all without re-encoding.
 - **Timeline editor**: a video lane, one lane per audio track and a music lane. Split, reorder, trim, duplicate, 0.25x to 4x speed, import any video or audio, undo and redo, real-time preview, and export to H.264, HEVC or AV1 in MP4 or MKV, with separate tracks or one mix.
 - **Motion blur** on export: blends the frames inside each output frame's shutter (45° to 360°). Record with the Motion blur source preset (240 fps) for the smoothest result, or use Interpolated mode on any footage.
 - **Tray control centre** with live status and the actions you choose.
+- **First-run setup** for the screen, quality and buffer, microphone and shortcuts, and a daily check for new releases on GitHub.
 - **Seven themes**, plus your own accent colour, corner radius, density, font size and motion settings.
 
 Status: **2.0.0**. Everything above is built and covered by tests. Screen

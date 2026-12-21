@@ -23,8 +23,9 @@ use std::time::Instant;
 pub enum SourceEvent {
     /// The portal gave us a token to skip the picker next time.
     RestoreToken(String),
-    /// The screen is being shared and frames are on their way.
-    Started,
+    /// The screen is being shared and frames are on their way, with the
+    /// shared stream's size in logical pixels when the portal says.
+    Started(Option<(i32, i32)>),
     /// The source failed or the user cancelled the picker.
     Failed(String),
     /// The user stopped sharing from the desktop.
@@ -73,6 +74,17 @@ pub struct FrameSink {
     pub active: Arc<AtomicBool>,
     /// Recycled frame memory, so capture does not allocate per frame.
     pub pool: Arc<BufPool>,
+    /// Ask the desktop for 10-bit frames when it can provide them (10-bit
+    /// encoding is on). The source renegotiates when this changes.
+    pub prefer_10bit: Arc<AtomicBool>,
+    /// The frame rate being recorded (0: any). Frames past it are skipped
+    /// before they are copied, and the desktop is asked for no more.
+    pub max_fps: Arc<std::sync::atomic::AtomicU32>,
+    /// Take the screen as a DMA-BUF and convert it on the GPU to this, when
+    /// set (the VAAPI encoder is in use and the file is 8-bit SDR).
+    pub gpu: Arc<Mutex<Option<GpuTarget>>>,
+    /// Someone needs the next frame's pixels on the CPU (a screenshot).
+    pub want_cpu: Arc<AtomicBool>,
     /// Which session this is, so late events from a replaced one are ignored.
     pub generation: u64,
 }
@@ -100,6 +112,10 @@ pub struct CaptureSession {
     pub mailbox: Arc<Mailbox>,
     stop: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
+    prefer_10bit: Arc<AtomicBool>,
+    max_fps: Arc<std::sync::atomic::AtomicU32>,
+    gpu: Arc<Mutex<Option<GpuTarget>>>,
+    want_cpu: Arc<AtomicBool>,
     /// When the session last stopped being needed (for idle release).
     idle_since: Option<Instant>,
 }
@@ -113,8 +129,45 @@ impl CaptureSession {
         // Three buffers cover: the one in the mailbox, one being read by a
         // consumer, and the one the source is filling.
         let pool = BufPool::new(4);
-        let sink = FrameSink { mailbox: mailbox.clone(), events, stop: stop.clone(), active: active.clone(), pool, generation };
-        (Self { mailbox, stop, active, idle_since: None }, sink)
+        let prefer_10bit = Arc::new(AtomicBool::new(false));
+        let max_fps = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let gpu = Arc::new(Mutex::new(None));
+        let want_cpu = Arc::new(AtomicBool::new(false));
+        let sink = FrameSink {
+            gpu: gpu.clone(),
+            want_cpu: want_cpu.clone(),
+            mailbox: mailbox.clone(),
+            events,
+            stop: stop.clone(),
+            active: active.clone(),
+            pool,
+            generation,
+            prefer_10bit: prefer_10bit.clone(),
+            max_fps: max_fps.clone(),
+        };
+        (Self { mailbox, stop, active, prefer_10bit, max_fps, gpu, want_cpu, idle_since: None }, sink)
+    }
+
+    /// Convert on the GPU to `target` (or stop doing so with `None`). The
+    /// source renegotiates when this changes.
+    pub fn set_gpu(&self, target: Option<GpuTarget>) {
+        *self.gpu.lock().expect("gpu target poisoned") = target;
+    }
+
+    /// Ask for (or stop asking for) frames with their pixels on the CPU.
+    pub fn want_cpu(&self, on: bool) {
+        self.want_cpu.store(on, Ordering::Relaxed);
+    }
+
+    /// Record at most this many frames a second (0: no limit).
+    pub fn set_max_fps(&self, fps: u32) {
+        self.max_fps.store(fps, Ordering::Relaxed);
+    }
+
+    /// Prefer 10-bit frames from now on (the share stays open; the stream
+    /// renegotiates its format).
+    pub fn set_prefer_10bit(&self, on: bool) {
+        self.prefer_10bit.store(on, Ordering::Relaxed);
     }
 
     /// Resume or pause frame delivery without closing the session.
@@ -151,7 +204,7 @@ mod tests {
     use super::*;
 
     fn frame(v: u8) -> RawVideoFrame {
-        RawVideoFrame { width: 1, height: 1, stride: 4, data: vec![v; 4].into(), pts_us: 0 }
+        RawVideoFrame::bgrx(1, 1, 4, vec![v; 4].into(), 0)
     }
 
     #[test]
@@ -180,5 +233,70 @@ mod tests {
         assert!(sink.active() && s.idle_for().is_none());
         drop(s);
         assert!(sink.stopped());
+    }
+}
+
+/// What frames converted on the GPU are made into: the encoder's size and
+/// range (always NV12, BT.709).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuTarget {
+    pub width: u32,
+    pub height: u32,
+    pub full_range: bool,
+}
+
+/// Decides which incoming frames are worth copying when the desktop sends
+/// more than are recorded (a 144 Hz screen, recorded at 60): each kept frame
+/// books the next slot one period on, so the average is the target rate and
+/// none of the work is spent on frames that would be thrown away.
+#[derive(Debug, Default)]
+pub struct FrameGate {
+    due: Option<std::time::Duration>,
+}
+
+impl FrameGate {
+    /// Whether the frame arriving at `now` (since any fixed start) is kept.
+    pub fn keep(&mut self, now: std::time::Duration, fps: u32) -> bool {
+        if fps == 0 {
+            return true;
+        }
+        let period = std::time::Duration::from_secs_f64(1.0 / fps as f64);
+        // A little early still counts: frames jitter around their slot.
+        let slack = std::time::Duration::from_micros(1500);
+        match self.due {
+            Some(due) if now + slack < due => false,
+            Some(due) => {
+                // Never let the schedule fall far behind (after a pause).
+                self.due = Some((due + period).max(now.saturating_sub(period) + period));
+                true
+            }
+            None => {
+                self.due = Some(now + period);
+                true
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::FrameGate;
+    use std::time::Duration;
+
+    fn kept(hz: f64, fps: u32) -> usize {
+        let mut g = FrameGate::default();
+        (0..(hz as usize)).filter(|&i| g.keep(Duration::from_secs_f64(i as f64 / hz), fps)).count()
+    }
+
+    #[test]
+    fn keeps_the_recorded_rate_from_faster_screens() {
+        for (hz, fps) in [(144.0, 60), (165.0, 60), (240.0, 60), (120.0, 60), (144.0, 30)] {
+            let n = kept(hz, fps) as i64;
+            assert!((n - fps as i64).abs() <= 2, "{hz} Hz at {fps}: kept {n}");
+        }
+        // A screen at or below the target keeps every frame.
+        assert_eq!(kept(60.0, 60), 60);
+        assert_eq!(kept(30.0, 60), 30);
+        assert_eq!(kept(144.0, 0), 144);
     }
 }

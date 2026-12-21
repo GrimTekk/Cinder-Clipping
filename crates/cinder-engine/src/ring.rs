@@ -267,6 +267,16 @@ impl PacketRing {
         }
     }
 
+    /// Timestamp of the newest packet: "now" on the buffer's clock.
+    pub fn newest_pts(&self) -> Option<i64> {
+        self.packets.back().map(|p| p.pts_us)
+    }
+
+    /// Timestamp of the oldest footage still held (RAM or disk).
+    pub fn oldest_footage_pts(&self) -> Option<i64> {
+        self.oldest_pts()
+    }
+
     fn first_keyframe_pts(&self) -> Option<i64> {
         let idx = *self.keyframes.front()? - self.popped;
         Some(self.packets[idx].pts_us)

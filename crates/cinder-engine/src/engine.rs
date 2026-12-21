@@ -10,22 +10,41 @@
 //! | Audio mixer and encoders | The set of tracks or the audio bitrate changes | Kept |
 //! | Audio capture (PipeWire streams) | Routing changes (apps, mic device, mode) | Kept |
 //!
-//! Mic gain, mute, noise suppression and the gate apply live with no restart
-//! at all. So turning the microphone on, for example, restarts only the
-//! audio side and never shows the desktop's screen-share prompt again.
+//! Mic gain, mute, mono, noise suppression, the gate and the Master balance
+//! apply live with no restart at all. So turning the microphone on, for
+//! example, restarts only the audio side and never shows the desktop's
+//! screen-share prompt again. The audio sync offset is applied when files
+//! are written, so it needs no restart either.
+//!
+//! ## Capture gate
+//!
+//! Games-only capture and the app blocklist close a gate: while a blocked
+//! app is in front, or (games-only) no game is in front, nothing reaches the
+//! replay buffer or a recording. The screen share is paused and the video
+//! encoder idles; the share and every stage stay open, so reopening is
+//! instant. When the gate opens again, the next frame is a keyframe and the
+//! timeline is closed up, so the buffer and recordings continue seamlessly
+//! from where they stopped instead of losing footage to the gap.
+//!
+//! With either feature on, packets wait a moment ([`PRIVACY_DELAY_US`])
+//! before they are committed. When the gate closes, whatever is still
+//! waiting is thrown away, which covers the time it takes to notice the
+//! change, so the first moments of a blocked app are not kept either.
 
-use crate::audio::{self, MixerConfig, MixerControls, Track};
+use crate::audio::{self, MixerConfig, MixerControls, Track, TrackSpec};
 use crate::live_preview::LivePreview;
 use crate::media::mux::{self, Muxer};
 use crate::media::video_enc::VideoEncoder;
 use crate::media::{RawVideoFrame, StreamInfo};
+use crate::games::FocusState;
 use crate::protocol::{CaptureState, Command, EngineStatus, Event, PreviewSize, RecordingState, ScreenshotKind};
 use crate::ring::{Packet, PacketRing};
 use crate::source::{self, CaptureSession, Mailbox, SourceEvent};
-use cinder_core::config::{AudioMode, Container, GameAction};
-use cinder_core::preset::{EncoderBackend, EncoderProfile};
+use cinder_core::config::{Container, GameAction};
+use cinder_core::preset::{EncoderBackend, EncoderProfile, HdrMode};
 use cinder_core::template::{self, CaptureKind, TemplateContext};
 use cinder_core::Config;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -37,6 +56,42 @@ use tokio::sync::mpsc::UnboundedSender;
 /// a "sharing" indicator doesn't show it forever. Turning capture back on
 /// reopens it with the saved restore token (normally with no prompt).
 const SESSION_IDLE_RELEASE: Duration = Duration::from_secs(10 * 60);
+
+/// How long packets wait before they are committed while games-only capture
+/// or the blocklist is on. Longer than the watcher's 200 ms window check plus
+/// scheduling, so a change is always noticed before its packets are kept.
+pub const PRIVACY_DELAY_US: i64 = 450_000;
+
+/// Why capture is paused, if it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Gate {
+    Open,
+    /// A blocked app is in front (the matched blocklist entry).
+    Blocked(String),
+    /// Games-only: no game is running.
+    NoGame,
+    /// Games-only: the game is running but another window is in front.
+    GameBehind,
+}
+
+impl Gate {
+    fn reason(&self) -> Option<String> {
+        match self {
+            Gate::Open => None,
+            Gate::Blocked(app) => Some(format!("Paused: \"{app}\" is on the never-record list")),
+            Gate::NoGame => Some("Games only: waiting for a game".into()),
+            Gate::GameBehind => Some("Games only: paused while the game is in the background".into()),
+        }
+    }
+}
+
+/// Packets after the gate reopens wait for this.
+#[derive(Debug, Clone, Copy)]
+struct Resume {
+    /// Where the timeline stopped (one frame after the last kept video
+    /// packet, in capture time), so the gap can be closed.
+    from: Option<i64>,
+}
 
 /// Where frames come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,11 +125,16 @@ pub enum EngineMsg {
     Cmd(Command),
     Packets(Producer, Vec<Packet>),
     Levels(crate::protocol::TrackLevels),
+    Playing(Vec<crate::protocol::PlayingApp>),
     VideoReady { generation: u64, info: StreamInfo, encoder: String, size: (u32, u32), notes: Vec<String> },
     VideoFailed(u64, String),
+    /// What is in front changed (games-only capture and the blocklist).
+    Focus(FocusState),
     Preview(Arc<crate::media::frame::VideoFrame>),
     Source(u64, SourceEvent),
     Game(Option<crate::games::DetectedGame>),
+    /// Every running game, for the Game audio track.
+    Games(Vec<crate::games::RunningGame>),
     /// The person finished picking a screenshot area (None: cancelled).
     AreaPicked(ScreenshotKind, Option<crate::area::Rect>),
 }
@@ -141,6 +201,12 @@ struct Recorder {
     wait_key: bool,
     last_video_pts: Option<i64>,
     resume_gap_from: Option<i64>,
+    /// Time held by the capture gate (it leaves no gap in the file, so it
+    /// doesn't count towards the length shown either).
+    held_since: Option<Instant>,
+    held_total: Duration,
+    /// The game when the recording started (it names the file and folder).
+    game: Option<String>,
 }
 
 pub struct Engine {
@@ -149,6 +215,8 @@ pub struct Engine {
     events: UnboundedSender<Event>,
     tx: Sender<EngineMsg>,
     epoch: Instant,
+    /// The wall-clock time of `epoch`.
+    epoch_wall: std::time::SystemTime,
     ring: PacketRing,
 
     session: Option<CaptureSession>,
@@ -171,6 +239,9 @@ pub struct Engine {
     /// Settings that change the file's streams wait for a recording to end.
     deferred_video: bool,
     deferred_audio: bool,
+    /// What the shared screen is called ("OMEN 27q · DP-2").
+    screen_name: Option<String>,
+    screen_size: Option<(u32, u32)>,
     replay_enabled: bool,
     mic_muted: bool,
     metering: bool,
@@ -184,6 +255,24 @@ pub struct Engine {
     app_memory: u64,
     error: Option<String>,
     detector_stop: Option<Arc<AtomicBool>>,
+    /// What the watcher started with, to restart it only when that changes.
+    watch: Option<crate::games::Watch>,
+
+    focus: FocusState,
+    gate: Gate,
+    /// Tells the video encoder to idle while the gate is closed.
+    gated: Arc<AtomicBool>,
+    /// Set while waiting for the first keyframe after the gate reopened.
+    resume: Option<Resume>,
+    /// Audio from before the keyframe that reopened the gate is dropped.
+    audio_floor_us: i64,
+    /// Subtracted from every committed timestamp: the total time the gate
+    /// was closed, so the buffer and recordings have no gaps.
+    ts_shift_us: i64,
+    /// Timestamp (after `ts_shift_us`) of the last video packet committed.
+    last_video_us: Option<i64>,
+    /// Packets waiting out the privacy delay, with their capture times.
+    delayed: VecDeque<(i64, Packet)>,
 }
 
 pub fn start(config: Config, backend: Backend, events: UnboundedSender<Event>) -> Sender<EngineMsg> {
@@ -204,8 +293,9 @@ pub fn start(config: Config, backend: Backend, events: UnboundedSender<Event>) -
 
 impl Engine {
     fn new(config: Config, backend: Backend, events: UnboundedSender<Event>, tx: Sender<EngineMsg>) -> Self {
+        crate::media::video_enc::set_vaapi_device(config.capture.gpu_device.clone());
         let controls = MixerControls::new(!config.audio.mic_enabled, config.audio.mic_gain_db);
-        controls.set_processing(config.audio.mic_noise_suppression, config.audio.mic_noise_gate_db);
+        controls.apply(&config.audio);
         let mut e = Self {
             replay_enabled: config.capture.replay_enabled,
             mic_muted: !config.audio.mic_enabled,
@@ -215,6 +305,7 @@ impl Engine {
             events,
             tx,
             epoch: Instant::now(),
+            epoch_wall: std::time::SystemTime::now(),
             ring: PacketRing::new(0, u64::MAX),
             session: None,
             session_gen: 0,
@@ -230,6 +321,8 @@ impl Engine {
             pending_record: None,
             deferred_video: false,
             deferred_audio: false,
+            screen_name: None,
+            screen_size: None,
             metering: true,
             game: None,
             encoder_name: String::new(),
@@ -240,8 +333,19 @@ impl Engine {
             app_memory: 0,
             error: None,
             detector_stop: None,
+            watch: None,
+            focus: FocusState::default(),
+            gate: Gate::Open,
+            gated: Arc::new(AtomicBool::new(false)),
+            resume: None,
+            audio_floor_us: i64::MIN,
+            ts_shift_us: 0,
+            last_video_us: None,
+            delayed: VecDeque::new(),
         };
         e.apply_ring_limits();
+        e.gate = e.compute_gate();
+        e.gated.store(e.gate != Gate::Open, Ordering::Relaxed);
         e
     }
 
@@ -283,18 +387,20 @@ impl Engine {
         p
     }
 
-    fn audio_tracks(&self) -> Vec<Track> {
+    /// The track layout: Master, Game, Mic, then one track per listed app.
+    fn audio_tracks(&self) -> Vec<TrackSpec> {
         let a = &self.config.audio;
         let mut t = Vec::new();
         if a.master_enabled {
-            t.push(Track::Master);
+            t.push(TrackSpec::new(Track::Master, "Master"));
         }
-        t.push(Track::Game);
+        t.push(TrackSpec::new(Track::Game, "Game"));
         if a.mic_enabled {
-            t.push(Track::Mic);
+            t.push(TrackSpec::new(Track::Mic, "Mic"));
         }
-        if a.comms_enabled {
-            t.push(Track::Comms);
+        for (i, app) in a.app_track_list().iter().enumerate() {
+            let title = a.track_name(app).map(str::to_string).unwrap_or_else(|| crate::games::app_display_name(app));
+            t.push(TrackSpec::new(Track::App(i as u8), title));
         }
         t
     }
@@ -310,12 +416,11 @@ impl Engine {
         }
         let a = &self.config.audio;
         Some(audio::pipewire_capture::AudioRouting {
-            isolate: a.mode == AudioMode::AppIsolation,
-            game_apps: a.game_apps.clone(),
-            comms_apps: a.comms_apps.clone(),
-            comms_enabled: a.comms_enabled,
+            app_tracks: a.app_track_list(),
+            app_titles: a.app_track_list().iter().map(|e| a.track_name(e).map(str::to_string).unwrap_or_else(|| crate::games::app_display_name(e))).collect(),
+            blocked_apps: self.config.capture.blocked(),
             mic_enabled: a.mic_enabled,
-            mic_device: a.mic_device.clone(),
+            mic_device: a.mic_device.clone().filter(|d| !d.trim().is_empty()),
         })
     }
 
@@ -336,15 +441,53 @@ impl Engine {
         self.wants_encode() || self.pending_screenshot.is_some()
     }
 
+    /// Frames must flow right now: encoding with the gate open, or a
+    /// screenshot. While the gate is closed the share stays open but sends
+    /// nothing.
+    fn frames_flowing(&self) -> bool {
+        (self.wants_encode() && self.gate == Gate::Open) || self.pending_screenshot.is_some()
+    }
+
     /// Bring every stage in line with what is wanted right now. Cheap to
     /// call often: it only starts what is missing and stops what is unused.
+    /// Frames shared on the GPU go straight to the VAAPI encoder, so they
+    /// are only asked for while it is the one encoding, at 8-bit SDR BT.709
+    /// (what the GPU conversion makes). Set `CINDER_NO_GPU_CAPTURE` to always
+    /// copy frames to memory instead.
+    fn sync_gpu(&mut self) {
+        let p = self.profile();
+        let ready = self.video.as_ref().is_some_and(|v| v.stream.is_some());
+        let ok = self.backend == Backend::Portal
+            && ready
+            && self.encoder_name.contains("vaapi")
+            && p.bit_depth == 8
+            && p.effective_hdr() == HdrMode::Off
+            && p.color_space == cinder_core::preset::ColorSpace::Bt709
+            && self.config.capture.gpu_capture
+            && std::env::var_os("CINDER_NO_GPU_CAPTURE").is_none();
+        let target = ok.then(|| crate::source::GpuTarget {
+            width: p.width,
+            height: p.height,
+            full_range: p.color_range == cinder_core::preset::ColorRange::Full,
+        });
+        if let Some(s) = self.session.as_ref() {
+            s.set_gpu(target);
+        }
+    }
+
     fn sync_pipeline(&mut self) {
+        self.sync_gpu();
+        let ten_bit = self.profile().bit_depth == 10;
         if self.wants_frames() {
             if self.session.is_none() {
                 self.open_session();
             }
+            let flowing = self.frames_flowing();
+            let fps = self.profile().fps;
             if let Some(s) = self.session.as_mut() {
-                s.set_active(true);
+                s.set_prefer_10bit(ten_bit);
+                s.set_max_fps(fps);
+                s.set_active(flowing);
             }
         } else if let Some(s) = self.session.as_mut() {
             // Keep the share open but stop the frames: resuming needs no prompt.
@@ -403,6 +546,8 @@ impl Engine {
                 );
             }
         }
+        session.set_prefer_10bit(profile.bit_depth == 10);
+        session.set_max_fps(profile.fps);
         *self.frame_source.lock().expect("frame source poisoned") = Some(session.mailbox.clone());
         self.preview.set_source(Some(session.mailbox.clone()));
         self.session = Some(session);
@@ -430,7 +575,7 @@ impl Engine {
         self.stage_gen += 1;
         let stop = Arc::new(AtomicBool::new(false));
         let profile = self.profile();
-        spawn_video_encoder(profile.clone(), self.frame_source.clone(), self.tx.clone(), stop.clone(), self.epoch, self.stage_gen);
+        spawn_video_encoder(profile.clone(), self.frame_source.clone(), self.tx.clone(), stop.clone(), self.gated.clone(), self.epoch, self.stage_gen);
         self.video = Some(VideoStage { generation: self.stage_gen, stop, profile, stream: None });
     }
 
@@ -451,7 +596,13 @@ impl Engine {
         match self.backend {
             Backend::Simulated => {
                 self.controls.clear_sources();
-                let queues: Vec<_> = [Track::Game, Track::Mic, Track::Comms]
+                let a = &self.config.audio;
+                let mut tracks = vec![Track::Game];
+                if a.mic_enabled {
+                    tracks.push(Track::Mic);
+                }
+                tracks.extend((0..a.app_track_list().len()).map(|i| Track::App(i as u8)));
+                let queues: Vec<_> = tracks
                     .into_iter()
                     .map(|t| {
                         let q = audio::SourceQueue::new(t);
@@ -488,17 +639,160 @@ impl Engine {
         }
         if std::mem::take(&mut self.deferred_audio) {
             self.mixer = None;
+            self.audio_in = None;
         }
     }
 
+    /// What the game / focus watcher needs to look for.
+    fn watch(&self) -> Option<crate::games::Watch> {
+        let c = &self.config;
+        let blocked = c.capture.blocked();
+        let detect_games = c.games.detection_enabled || c.capture.games_only;
+        // Always watching on a real desktop: the Game audio track needs to
+        // know which games are running.
+        if self.backend != Backend::Portal {
+            return None;
+        }
+        Some(crate::games::Watch { games: c.games.clone(), detect_games, fast: c.capture.games_only || !blocked.is_empty(), blocked, audio_games: true })
+    }
+
+    /// (Re)start the watcher if what it watches for changed.
     fn restart_detector(&mut self) {
+        let want = self.watch();
+        if want == self.watch && (want.is_none() || self.detector_stop.is_some()) {
+            return;
+        }
         if let Some(s) = self.detector_stop.take() {
             s.store(true, Ordering::Relaxed);
         }
-        if self.backend == Backend::Portal && self.config.games.detection_enabled {
+        self.watch = want.clone();
+        if let Some(w) = want {
             let stop = Arc::new(AtomicBool::new(false));
-            crate::games::run(self.config.games.clone(), self.tx.clone(), stop.clone());
+            crate::games::run(w, self.tx.clone(), stop.clone());
             self.detector_stop = Some(stop);
+        } else {
+            // Nothing watches any more: forget what was in front.
+            self.focus = FocusState::default();
+        }
+    }
+
+    // ---- capture gate ----------------------------------------------------------
+
+    fn compute_gate(&self) -> Gate {
+        if let Some(app) = &self.focus.blocked {
+            return Gate::Blocked(app.clone());
+        }
+        if self.config.capture.games_only {
+            return match (&self.game, self.focus.game_in_front) {
+                (None, _) => Gate::NoGame,
+                (Some(_), Some(false)) => Gate::GameBehind,
+                // In front, or the desktop doesn't say: a running game counts.
+                _ => Gate::Open,
+            };
+        }
+        Gate::Open
+    }
+
+    /// The delay only matters when the gate can close.
+    fn privacy_delay(&self) -> bool {
+        self.config.capture.games_only || !self.config.capture.blocked_apps.iter().all(|a| a.trim().is_empty())
+    }
+
+    /// Re-evaluate the gate after anything it depends on changed.
+    fn update_gate(&mut self) {
+        let gate = self.compute_gate();
+        if gate == self.gate {
+            return;
+        }
+        let was_open = self.gate == Gate::Open;
+        match &gate {
+            Gate::Open => tracing::info!("capture resumed"),
+            g => tracing::info!("capture paused: {}", g.reason().unwrap_or_default()),
+        }
+        self.gate = gate;
+        let open = self.gate == Gate::Open;
+        self.gated.store(!open, Ordering::Relaxed);
+        if let Some(rec) = self.recorder.as_mut() {
+            match (rec.held_since, open) {
+                (None, false) => rec.held_since = Some(Instant::now()),
+                (Some(at), true) => {
+                    rec.held_total += at.elapsed();
+                    rec.held_since = None;
+                }
+                _ => {}
+            }
+        }
+        if was_open && !open {
+            // Whatever is still waiting may already show what the gate is
+            // for; it is not kept.
+            let dropped = self.delayed.len();
+            self.delayed.clear();
+            if dropped > 0 {
+                tracing::debug!("dropped {dropped} packets from just before the pause");
+            }
+            if matches!(self.gate, Gate::Blocked(_)) {
+                // A screenshot asked for just now must not catch the app.
+                if self.pending_screenshot.take().is_some() {
+                    self.emit(Event::Error("The screenshot was cancelled: an app on your never-record list came to the front.".into()));
+                }
+            }
+        } else if !was_open && open {
+            let frame_us = 1_000_000 / self.profile().fps.max(1) as i64;
+            // Back in capture time: where the kept picture stopped.
+            self.resume = Some(Resume { from: self.last_video_us.map(|t| t + self.ts_shift_us + frame_us) });
+        }
+        self.sync_pipeline();
+    }
+
+    /// One packet from an encoder: through the gate, closed up after a
+    /// pause, then (after the privacy delay, when it applies) into the
+    /// buffer and the recording.
+    fn accept(&mut self, mut p: Packet) {
+        if self.gate != Gate::Open {
+            return;
+        }
+        let original = p.pts_us;
+        if let Some(resume) = self.resume {
+            if p.stream != PacketRing::VIDEO_STREAM || !p.keyframe {
+                return; // wait for the keyframe that restarts the picture
+            }
+            if let Some(from) = resume.from {
+                self.ts_shift_us += (p.pts_us - from).max(0);
+            }
+            self.audio_floor_us = p.pts_us;
+            self.resume = None;
+        }
+        if p.stream != PacketRing::VIDEO_STREAM && original < self.audio_floor_us {
+            return;
+        }
+        p.pts_us -= self.ts_shift_us;
+        p.dts_us -= self.ts_shift_us;
+        if self.privacy_delay() {
+            self.delayed.push_back((original, p));
+        } else {
+            self.commit(p);
+        }
+    }
+
+    fn commit(&mut self, p: Packet) {
+        if p.stream == PacketRing::VIDEO_STREAM {
+            self.last_video_us = Some(p.pts_us);
+        }
+        self.write_to_recorder(&p);
+        if self.replay_enabled {
+            self.ring.push(p);
+        }
+    }
+
+    /// Commit delayed packets that have waited long enough (or all of them).
+    fn drain_delayed(&mut self, all: bool) {
+        let now = self.epoch.elapsed().as_micros() as i64;
+        while let Some((t, _)) = self.delayed.front() {
+            if !all && *t > now - PRIVACY_DELAY_US {
+                break;
+            }
+            let (_, p) = self.delayed.pop_front().expect("front exists");
+            self.commit(p);
         }
     }
 
@@ -509,6 +803,7 @@ impl Engine {
         }
         self.game = name.clone();
         self.emit(Event::GameDetected(name));
+        self.update_gate();
         match game {
             Some(g) if g.action == GameAction::AutoRecord && self.recorder.is_none() => self.start_recording(true),
             None if self.recorder.as_ref().is_some_and(|r| r.auto) => self.stop_recording(),
@@ -542,6 +837,7 @@ impl Engine {
             }
             self.tick();
         }
+        self.drain_delayed(true);
         if let Some(rec) = self.recorder.take() {
             self.finish_recording(rec);
         }
@@ -558,6 +854,7 @@ impl Engine {
         if self.backend == Backend::Simulated {
             self.simulate_game();
         }
+        self.drain_delayed(false);
         self.poll_screenshot();
         if self.session.as_ref().and_then(|s| s.idle_for()).is_some_and(|d| d >= SESSION_IDLE_RELEASE) {
             tracing::info!("closing the paused screen share after {} minutes unused", SESSION_IDLE_RELEASE.as_secs() / 60);
@@ -586,17 +883,20 @@ impl Engine {
                     return;
                 }
                 for p in packets {
-                    self.write_to_recorder(&p);
-                    if self.replay_enabled {
-                        self.ring.push(p);
-                    }
+                    self.accept(p);
                 }
+                self.drain_delayed(false);
+            }
+            EngineMsg::Focus(f) => {
+                self.focus = f;
+                self.update_gate();
             }
             EngineMsg::Levels(l) => {
                 if self.metering {
                     self.emit(Event::Levels(l));
                 }
             }
+            EngineMsg::Playing(apps) => self.emit(Event::Playing(apps)),
             EngineMsg::VideoReady { generation, info, encoder, size, notes } => {
                 let Some(v) = self.video.as_mut().filter(|v| v.generation == generation) else { return };
                 for n in notes {
@@ -605,6 +905,7 @@ impl Engine {
                 tracing::info!("encoding with {encoder} at {}x{}", size.0, size.1);
                 v.stream = Some(info);
                 self.encoder_name = encoder;
+                self.sync_gpu();
                 if let Some(auto) = self.pending_record.take() {
                     self.start_recording(auto);
                 }
@@ -621,6 +922,7 @@ impl Engine {
                 }
             }
             EngineMsg::Game(g) => self.on_game(g),
+            EngineMsg::Games(g) => self.controls.set_games(g),
             EngineMsg::Preview(p) => {
                 if self.preview_size.is_some() {
                     self.emit(Event::Preview(p));
@@ -641,7 +943,9 @@ impl Engine {
                 self.config.capture.portal_restore_token = Some(t.clone());
                 self.emit(Event::PortalToken(Some(t)));
             }
-            SourceEvent::Started => {
+            SourceEvent::Started(size) => {
+                self.screen_name = crate::displays::shared_label(size);
+                self.screen_size = size.filter(|(w, h)| *w > 0 && *h > 0).map(|(w, h)| (w as u32, h as u32));
                 self.error = None;
                 self.update_capture_state();
                 if self.session.as_ref().is_some_and(|s| s.is_active()) {
@@ -670,7 +974,8 @@ impl Engine {
 
     fn command(&mut self, cmd: Command) {
         match cmd {
-            Command::SaveClip => self.save_clip(),
+            Command::SaveClip => self.save_clip(None),
+            Command::SaveClipFor(secs) => self.save_clip(Some(secs)),
             Command::StartRecording => self.start_recording(false),
             Command::StopRecording => self.stop_recording(),
             Command::ToggleRecording => match (&self.recorder, self.pending_record) {
@@ -724,6 +1029,7 @@ impl Engine {
     }
 
     fn apply_config(&mut self, cfg: Config) {
+        crate::media::video_enc::set_vaapi_device(cfg.capture.gpu_device.clone());
         let old = std::mem::replace(&mut self.config, cfg);
         // The engine is the one that receives new restore tokens, so its
         // copy wins over a possibly older one from the UI. (Tokens are
@@ -735,8 +1041,7 @@ impl Engine {
 
         // Live settings: no restart of anything.
         let a = &self.config.audio;
-        self.controls.set_mic_gain_db(a.mic_gain_db);
-        self.controls.set_processing(a.mic_noise_suppression, a.mic_noise_gate_db);
+        self.controls.apply(a);
         if a.mic_enabled != old.audio.mic_enabled {
             self.mic_muted = !a.mic_enabled;
             self.controls.mic_muted.store(self.mic_muted, Ordering::Relaxed);
@@ -747,20 +1052,34 @@ impl Engine {
                 self.ring.clear();
             }
         }
-        if old.games != self.config.games {
-            self.restart_detector();
+        self.restart_detector();
+        if !self.privacy_delay() {
+            self.drain_delayed(true);
         }
+        self.update_gate();
 
         // Stage restarts, each only when its own inputs changed.
         let new_profile = self.profile();
         let video_changed = self.video.as_ref().is_some_and(|v| !Self::same_video(&v.profile, &new_profile));
         let mixer_changed = self.mixer.as_ref().is_some_and(|m| m.cfg != self.mixer_config());
         let routing_changed = self.audio_in.as_ref().is_some_and(|i| i.routing != self.routing());
-        if self.recorder.is_some() && (video_changed || mixer_changed) {
+        // Where each app goes and which tracks exist change together: moving
+        // an app mid-recording would put its sound on a track the file was
+        // not labelled for (or empty a track that is still in the file). A
+        // new microphone device alone is the same track, so it applies now.
+        let sources_changed = routing_changed && self.audio_in.as_ref().is_some_and(|i| !Self::same_but_mic_device(i.routing.as_ref(), self.routing().as_ref()));
+        if self.recorder.is_some() && (video_changed || mixer_changed || sources_changed) {
             // A file can't change its streams halfway; apply after it ends.
             self.deferred_video |= video_changed;
-            self.deferred_audio |= mixer_changed;
-            self.emit(Event::Deferred("These settings apply when the current recording stops.".into()));
+            if (mixer_changed || sources_changed) && !self.deferred_audio {
+                self.deferred_audio = true;
+            }
+            self.emit(Event::Deferred("Audio and video changes made while recording take effect when the recording stops.".into()));
+            if !sources_changed && routing_changed {
+                self.audio_in = None;
+            }
+            self.sync_pipeline();
+            return;
         } else {
             if video_changed {
                 self.video = None;
@@ -771,11 +1090,24 @@ impl Engine {
                 self.mixer = None;
             }
         }
-        if routing_changed {
-            // Same tracks, different sources: safe even mid-recording.
+        if routing_changed || mixer_changed {
+            // The layout and the routing are one unit.
             self.audio_in = None;
         }
         self.sync_pipeline();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn same_but_mic_device(a: Option<&audio::pipewire_capture::AudioRouting>, b: Option<&audio::pipewire_capture::AudioRouting>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => a.clone().with_mic_device(None) == b.clone().with_mic_device(None),
+            (a, b) => a == b,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn same_but_mic_device(_: Option<&audio::pipewire_capture::AudioRouting>, _: Option<&audio::pipewire_capture::AudioRouting>) -> bool {
+        true
     }
 
     fn status(&self) -> EngineStatus {
@@ -797,6 +1129,7 @@ impl Engine {
             recording_elapsed: rec.map(recording_elapsed).unwrap_or_default(),
             auto_session: rec.is_some_and(|r| r.auto),
             mic_muted: self.mic_muted,
+            capture_paused: self.gate.reason(),
             game: self.game.clone(),
             capture: self.capture_state,
             capture_session: self.session_gen,
@@ -808,6 +1141,10 @@ impl Engine {
             resolution: (profile.width, profile.height),
             fps: profile.fps,
             app_memory: self.app_memory,
+            audio_tracks: self.mixer.as_ref().map(|m| m.cfg.tracks.iter().map(|t| t.title.clone()).collect()).unwrap_or_default(),
+            audio_pending: self.deferred_audio,
+            screen: self.screen_name.clone(),
+            screen_size: self.screen_size,
         }
     }
 
@@ -816,9 +1153,9 @@ impl Engine {
     fn output_path(&mut self, kind: CaptureKind, ext: &str) -> PathBuf {
         let storage = &self.config.storage;
         let dir = match kind {
-            CaptureKind::Clip => &storage.clips_dir,
-            CaptureKind::Session | CaptureKind::Recording => &storage.sessions_dir,
-            CaptureKind::Screenshot => &storage.screenshots_dir,
+            CaptureKind::Clip => storage.folder_for(&storage.clips_dir, self.game.as_deref()),
+            CaptureKind::Session | CaptureKind::Recording => storage.folder_for(&storage.sessions_dir, self.game.as_deref()),
+            CaptureKind::Screenshot => storage.screenshots_dir.clone(),
         };
         let profile = self.profile();
         self.counter += 1;
@@ -850,7 +1187,9 @@ impl Engine {
 
     // ---- clips ------------------------------------------------------------
 
-    fn save_clip(&mut self) {
+    /// Save the last `secs` seconds, or the configured clip length.
+    fn save_clip(&mut self, secs: Option<u32>) {
+        self.drain_delayed(true);
         if !self.replay_enabled || self.ring.is_empty() {
             self.emit(Event::Error("The replay buffer is off or still empty.".into()));
             return;
@@ -859,24 +1198,34 @@ impl Engine {
             self.emit(Event::Error("Capture is still starting; try again in a moment.".into()));
             return;
         };
-        let want = self.config.capture.replay_seconds as i64 * 1_000_000;
-        let packets = self.ring.snapshot(want);
-        let duration = match (packets.first(), packets.last()) {
-            (Some(a), Some(b)) => Duration::from_micros((b.pts_us - a.pts_us).max(0) as u64),
+        let cap = &self.config.capture;
+        let secs = secs.map(|s| s.clamp(1, cap.replay_seconds.max(1))).unwrap_or_else(|| cap.clip_length());
+        let packets = self.ring.snapshot(secs as i64 * 1_000_000);
+        let (start, end) = match (packets.first(), packets.last()) {
+            (Some(a), Some(b)) => (a.pts_us, b.pts_us),
             _ => return,
         };
+        let duration = Duration::from_micros((end - start).max(0) as u64);
+        let started = self.epoch_wall + Duration::from_micros(start.max(0) as u64);
+        let buffer_cleared = self.config.capture.clear_after_save;
+        if buffer_cleared {
+            // The next clip starts after this one instead of overlapping it.
+            self.ring.clear();
+        }
+        let game = self.game.clone();
         let (container, ext) = self.container();
         let path = self.output_path(CaptureKind::Clip, ext);
         let events = self.events.clone();
         let convert = self.config.capture.auto_convert_mp4 && container == Container::Mkv;
+        let audio_offset = self.config.audio.sync_offset_us();
         // Muxing a few hundred MB takes a moment; keep the engine responsive.
-        std::thread::spawn(move || match mux::write_clip(&path, container, &streams, &packets) {
+        std::thread::spawn(move || match mux::write_clip(&path, container, &streams, &packets, audio_offset) {
             Ok(()) => {
                 let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 if convert {
                     let _ = mux::remux(&path, &path.with_extension("mp4"), Container::Mp4);
                 }
-                let _ = events.send(Event::ClipSaved { path, duration, bytes });
+                let _ = events.send(Event::ClipSaved { path, duration, bytes, game, buffer_cleared, started });
             }
             Err(e) => {
                 let _ = events.send(Event::Error(format!("Could not save clip: {e}")));
@@ -900,10 +1249,12 @@ impl Engine {
         let (container, ext) = self.container();
         let kind = if auto { CaptureKind::Session } else { CaptureKind::Recording };
         let path = self.output_path(kind, ext);
+        // The sync offset is fixed for the whole file.
         let mut muxer = match Muxer::create(&path, container, &streams) {
-            Ok(m) => m,
+            Ok(m) => m.with_audio_offset(self.config.audio.sync_offset_us()),
             Err(e) => return self.fail(format!("Could not start recording: {e}")),
         };
+        self.drain_delayed(true);
         let mut wait_key = true;
         if self.config.capture.include_buffer_in_recordings && self.replay_enabled {
             for p in self.ring.snapshot(i64::MAX) {
@@ -921,6 +1272,9 @@ impl Engine {
             wait_key,
             last_video_pts: None,
             resume_gap_from: None,
+            held_since: (self.gate != Gate::Open).then(Instant::now),
+            held_total: Duration::ZERO,
+            game: self.game.clone(),
         });
     }
 
@@ -964,6 +1318,7 @@ impl Engine {
 
     fn stop_recording(&mut self) {
         self.pending_record = None;
+        self.drain_delayed(true);
         if let Some(rec) = self.recorder.take() {
             self.finish_recording(rec);
         }
@@ -973,8 +1328,9 @@ impl Engine {
 
     fn finish_recording(&mut self, rec: Recorder) {
         let duration = recording_elapsed(&rec);
-        let (path, auto) = (rec.path.clone(), rec.auto);
+        let (path, auto, game) = (rec.path.clone(), rec.auto, rec.game.clone());
         let started = rec.muxer.started();
+        let began = self.epoch_wall + Duration::from_micros(rec.muxer.base_us().unwrap_or(0).max(0) as u64);
         let res = rec.muxer.finish();
         if !started {
             let _ = std::fs::remove_file(&path);
@@ -990,7 +1346,7 @@ impl Engine {
                         let _ = mux::remux(&p, &p.with_extension("mp4"), Container::Mp4);
                     });
                 }
-                self.emit(Event::RecordingSaved { path, duration, bytes, auto_session: auto });
+                self.emit(Event::RecordingSaved { path, duration, bytes, auto_session: auto, game, started: began });
             }
             Err(e) => self.fail(format!("Could not finish recording: {e}")),
         }
@@ -1001,7 +1357,15 @@ impl Engine {
     /// Take the next frame the screen delivers, so the shot is current. A
     /// paused share is resumed for it (no prompt: the session is still open).
     fn request_snapshot(&mut self, kind: ScreenshotKind, area: Option<crate::area::Rect>) {
+        if let Gate::Blocked(app) = &self.gate {
+            self.emit(Event::Error(format!("No screenshot: \"{app}\" is on your never-record list and is in front.")));
+            return;
+        }
         let seq = self.session.as_ref().map(|s| s.mailbox.seq()).unwrap_or(0);
+        // Frames shared on the GPU carry no pixels in memory unless asked.
+        if let Some(s) = self.session.as_ref() {
+            s.want_cpu(true);
+        }
         self.pending_screenshot = Some(PendingShot { kind, area, after_seq: seq, asked: Instant::now() });
         self.sync_pipeline();
     }
@@ -1010,8 +1374,11 @@ impl Engine {
         let Some(shot) = self.pending_screenshot else { return };
         let latest = self.session.as_ref().and_then(|s| s.mailbox.latest());
         match latest {
-            Some((seq, frame)) if seq > shot.after_seq => {
+            Some((seq, frame)) if seq > shot.after_seq && !frame.data.is_empty() => {
                 self.pending_screenshot = None;
+                if let Some(s) = self.session.as_ref() {
+                    s.want_cpu(false);
+                }
                 self.save_screenshot(&frame, shot.area);
                 let _ = shot.kind;
                 self.sync_pipeline();
@@ -1029,6 +1396,10 @@ impl Engine {
     /// `EngineMsg::AreaPicked`.
     fn pick_area(&mut self, kind: ScreenshotKind) {
         if self.picking_area {
+            return;
+        }
+        if let Gate::Blocked(app) = &self.gate {
+            self.emit(Event::Error(format!("No screenshot: \"{app}\" is on your never-record list and is in front.")));
             return;
         }
         if matches!(self.backend, Backend::Simulated) {
@@ -1090,7 +1461,8 @@ impl Engine {
             }
         };
         let clipboard = self.config.capture.screenshot_to_clipboard;
-        std::thread::spawn(move || match crate::screenshot::save(&frame, &path, fmt) {
+        let peak = self.profile().hdr_peak_nits as f32;
+        std::thread::spawn(move || match crate::screenshot::save(&frame, &path, fmt, peak) {
             Ok(png_for_clipboard) => {
                 let copied = clipboard && crate::screenshot::copy_png_to_clipboard(&png_for_clipboard);
                 let _ = events.send(Event::ScreenshotSaved { path, copied_to_clipboard: copied });
@@ -1117,7 +1489,8 @@ impl Engine {
 
 fn recording_elapsed(r: &Recorder) -> Duration {
     let paused_now = r.paused_at.map(|p| p.elapsed()).unwrap_or_default();
-    r.started.elapsed().saturating_sub(r.paused_total + paused_now)
+    let held_now = r.held_since.map(|p| p.elapsed()).unwrap_or_default();
+    r.started.elapsed().saturating_sub(r.paused_total + paused_now + r.held_total + held_now)
 }
 
 /// Encode at a constant frame rate: each tick takes the newest frame from
@@ -1126,11 +1499,28 @@ fn recording_elapsed(r: &Recorder) -> Duration {
 /// tick's timestamp. Keyframes are requested exactly every keyframe
 /// interval, so the replay buffer can slide in precise steps whatever the
 /// encoder's own GOP handling does.
-fn spawn_video_encoder(profile: EncoderProfile, source: FrameSource, tx: Sender<EngineMsg>, stop: Arc<AtomicBool>, epoch: Instant, generation: u64) {
+fn spawn_video_encoder(profile: EncoderProfile, source: FrameSource, tx: Sender<EngineMsg>, stop: Arc<AtomicBool>, gated: Arc<AtomicBool>, epoch: Instant, generation: u64) {
     std::thread::Builder::new()
         .name("cinder-video-enc".into())
         .spawn(move || {
-            let (mut enc, notes) = match VideoEncoder::open_best(&profile) {
+            crate::yield_to_games();
+            let latest = || source.lock().expect("frame source poisoned").clone().and_then(|m| m.latest());
+            // HDR10 or SDR file. Auto follows the screen, so it waits for the
+            // first frame to see what the desktop sends.
+            let hdr = match profile.effective_hdr() {
+                HdrMode::Off => false,
+                HdrMode::On => true,
+                HdrMode::Auto => loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some((_, f)) = latest() {
+                        break f.color == crate::media::color::SourceColor::Hdr10;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                },
+            };
+            let (mut enc, notes) = match VideoEncoder::open_best(&profile, hdr) {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = tx.send(EngineMsg::VideoFailed(generation, e.to_string()));
@@ -1157,8 +1547,16 @@ fn spawn_video_encoder(profile: EncoderProfile, source: FrameSource, tx: Sender<
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let mailbox = source.lock().expect("frame source poisoned").clone();
-                if let Some((_, f)) = mailbox.and_then(|m| m.latest()) {
+                if gated.load(Ordering::Relaxed) {
+                    // Capture is paused: encode nothing, forget the last
+                    // frame (it may show what the pause is for), and start
+                    // again on a keyframe.
+                    held = None;
+                    last_key = None;
+                    next_tick_us = epoch.elapsed().as_micros() as i64 + frame_us;
+                    continue;
+                }
+                if let Some((_, f)) = latest() {
                     held = Some(f);
                 }
                 let Some(frame) = held.as_ref() else {

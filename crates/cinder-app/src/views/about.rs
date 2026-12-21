@@ -1,6 +1,6 @@
 //! About: the brand, the exact build, and credits.
 
-use super::{badge, brand_glyph, button, card, card_titled, rows, El, Kind, Size};
+use super::{badge, brand_glyph, button, card, card_titled, icon, rows, El, Kind, Size};
 use crate::app::{Cinder, Message};
 use crate::icons::Icon;
 use crate::style::{Skin, Type};
@@ -47,7 +47,7 @@ pub fn view(app: &Cinder) -> El<'_> {
             container(brand_glyph(112.0)).padding(skin.sp(1.0)),
             column![
                 text("Cinder").size(44.0).font(skin.weight(Weight::Semibold)).line_height(1.0),
-                svg(WORDMARK.clone()).height(13.0).width(13.0 * 653.0 / 74.0).style(Skin::icon_tint(Color { a: 0.8, ..skin.muted })),
+                svg(WORDMARK.clone()).height(14.0).width((14.0_f32 * 653.0 / 79.0).round()).style(Skin::icon_tint(Color { a: 0.8, ..skin.muted })),
                 space::vertical().height(skin.sp(1.0)),
                 text("Instant replays, recordings, screenshots and quick edits for Linux.").size(skin.type_size(Type::Body)).style(skin.muted_text()),
                 version_row,
@@ -120,10 +120,51 @@ pub fn view(app: &Cinder) -> El<'_> {
         ),
     );
 
-    scrollable(column![hero, row![column![build, links].spacing(skin.sp(2.0)).width(Length::FillPortion(1)), container(credits).width(Length::FillPortion(1))].spacing(skin.sp(2.0))].spacing(skin.sp(2.0)).max_width(1100).padding(iced::Padding { right: 14.0, ..Default::default() }))
+    let mut page = column![hero].spacing(skin.sp(2.0));
+    if let Some(card) = update_card(app) {
+        page = page.push(card);
+    }
+    page = page.push(row![column![build, links].spacing(skin.sp(2.0)).width(Length::FillPortion(1)), container(credits).width(Length::FillPortion(1))].spacing(skin.sp(2.0)));
+    scrollable(page.max_width(1100).padding(iced::Padding { right: 14.0, ..Default::default() }))
         .style(skin.scroll())
         .height(Length::Fill)
         .into()
+}
+
+/// What the update check found: a release to get, or a quiet status line.
+fn update_card(app: &Cinder) -> Option<El<'_>> {
+    use crate::update::UpdateState;
+    let skin = app.skin;
+    let check = |label: &str| button(skin, Kind::Ghost, Some(Icon::RefreshCw), label, (app.update != UpdateState::Checking).then_some(Message::CheckUpdates(true)), Size::Sm);
+    match &app.update {
+        UpdateState::Available(r) => {
+            let mut col = column![
+                row![
+                    icon(Icon::Download, 18.0, skin.accent),
+                    text(format!("Cinder {} is available", r.version)).size(skin.type_size(Type::Heading)).font(skin.weight(Weight::Semibold)).width(Length::Fill),
+                    badge(skin, &format!("YOU HAVE {VERSION}"), skin.muted),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+            ]
+            .spacing(skin.sp(1.0));
+            for h in &r.highlights {
+                col = col.push(row![text("•").style(skin.muted_text()), text(h.clone()).size(skin.type_size(Type::Label))].spacing(8));
+            }
+            col = col.push(
+                row![
+                    button(skin, Kind::Primary, Some(Icon::ExternalLink), "Open release page", Some(Message::OpenUrl(r.url.clone())), Size::Md),
+                    button(skin, Kind::Ghost, None, "Skip this version", Some(Message::SkipUpdate), Size::Md),
+                ]
+                .spacing(8),
+            );
+            Some(container(col).padding(skin.sp(2.0)).width(Length::Fill).style(skin.highlight(skin.accent)).into())
+        }
+        UpdateState::Checking => Some(card(skin, row![icon(Icon::RefreshCw, 16.0, skin.muted), text("Checking for updates…").size(skin.type_size(Type::Label))].spacing(10).align_y(Alignment::Center))),
+        UpdateState::UpToDate => Some(card(skin, row![icon(Icon::CircleCheck, 16.0, skin.success), text(format!("You have the newest release ({VERSION}).")).size(skin.type_size(Type::Label)).width(Length::Fill), check("Check again")].spacing(10).align_y(Alignment::Center))),
+        UpdateState::Failed(e) => Some(card(skin, row![icon(Icon::CircleAlert, 16.0, skin.warning), text(format!("Couldn't check for updates: {e}")).size(skin.type_size(Type::Label)).width(Length::Fill), check("Try again")].spacing(10).align_y(Alignment::Center))),
+        UpdateState::Idle => Some(card(skin, row![icon(Icon::Download, 16.0, skin.muted), text("Updates are checked on GitHub once a day when switched on in Settings > General.").size(skin.type_size(Type::Label)).width(Length::Fill), check("Check now")].spacing(10).align_y(Alignment::Center))),
+    }
 }
 
 #[cfg(test)]

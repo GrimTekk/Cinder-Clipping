@@ -188,7 +188,7 @@ pub fn crop(frame: &RawVideoFrame, area: Rect, monitors: &[Monitor]) -> Result<R
         let start = y as usize * frame.stride + x0 as usize * 4;
         data.extend_from_slice(&frame.data[start..start + w as usize * 4]);
     }
-    Ok(RawVideoFrame { width: w, height: h, stride: w as usize * 4, data: data.into(), pts_us: frame.pts_us })
+    Ok(RawVideoFrame { width: w, height: h, stride: w as usize * 4, data: data.into(), pts_us: frame.pts_us, format: frame.format, color: frame.color, gpu: None })
 }
 
 #[cfg(test)]
@@ -234,7 +234,7 @@ mod tests {
                 data[i + 1] = y as u8;
             }
         }
-        RawVideoFrame { width: w, height: h, stride: (w * 4) as usize, data: data.into(), pts_us: 0 }
+        RawVideoFrame::bgrx(w, h, (w * 4) as usize, data.into(), 0)
     }
 
     #[test]

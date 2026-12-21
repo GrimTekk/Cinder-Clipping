@@ -19,6 +19,12 @@
 //!
 //! When several games run at once, the one with the focused (or
 //! fullscreen) window wins.
+//!
+//! The same watcher reports what is in front ([`FocusState`]): whether the
+//! game's window is focused or fullscreen (for games-only capture), and
+//! whether a blocked app is (for the "never record these apps" list). When
+//! either feature is on, windows are checked five times a second so capture
+//! pauses promptly; processes are still read every two seconds.
 
 use crate::windows::{WindowInfo, WindowWatcher};
 use cinder_core::config::{GameAction, Games};
@@ -35,6 +41,55 @@ pub struct DetectedGame {
     pub action: GameAction,
     /// Lower-case process name, used for audio isolation.
     pub process: String,
+}
+
+/// What is in front of the user, as far as the desktop tells.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FocusState {
+    /// The game's window is focused or fullscreen (`Some(true)`), another
+    /// window is focused (`Some(false)`), or the desktop doesn't say which
+    /// window is focused, or no game runs (`None`).
+    pub game_in_front: Option<bool>,
+    /// A blocked app that is in front: its window is focused or fullscreen.
+    /// On desktops that don't say which window is focused, a blocked app
+    /// that is running at all. The value is the blocklist entry it matched.
+    pub blocked: Option<String>,
+}
+
+/// What the watcher thread looks for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Watch {
+    pub games: Games,
+    /// Detect games (game detection on, or games-only capture).
+    pub detect_games: bool,
+    /// Lower-case blocklist entries.
+    pub blocked: Vec<String>,
+    /// Check windows several times a second (games-only or a blocklist).
+    pub fast: bool,
+    /// Report every running game, for the Game audio track.
+    pub audio_games: bool,
+}
+
+/// The blocklist entry matching an app in front (see [`FocusState::blocked`]).
+pub fn blocked_app(blocked: &[String], procs: &[Proc], windows: &[WindowInfo]) -> Option<String> {
+    if blocked.is_empty() {
+        return None;
+    }
+    let hit_window = |w: &WindowInfo| -> Option<String> {
+        let (class, title) = (w.class.to_ascii_lowercase(), w.title.to_ascii_lowercase());
+        let proc = w.pid.and_then(|pid| procs.iter().find(|p| p.pid == pid));
+        blocked
+            .iter()
+            .find(|m| class.contains(m.as_str()) || title.contains(m.as_str()) || proc.is_some_and(|p| matches_rule(m, p)))
+            .cloned()
+    };
+    let focus_known = windows.iter().any(|w| w.focused);
+    if focus_known {
+        return windows.iter().filter(|w| w.focused || w.fullscreen).find_map(hit_window);
+    }
+    // No focus information (GNOME, some KDE setups): be safe and treat a
+    // blocked app with any window, or running at all, as in front.
+    windows.iter().find_map(hit_window).or_else(|| procs.iter().find_map(|p| blocked.iter().find(|m| matches_rule(m, p)).cloned()))
 }
 
 /// Wine/Proton helper executables that are never "the game".
@@ -323,6 +378,8 @@ pub struct DesktopEntry {
     pub flatpak: Option<String>,
     pub wm_class: Option<String>,
     pub is_game: bool,
+    /// Kept out of app menus (`NoDisplay=true`): helpers, handlers.
+    pub no_display: bool,
 }
 
 impl DesktopEntry {
@@ -355,6 +412,7 @@ pub fn parse_desktop(text: &str) -> Option<DesktopEntry> {
             "StartupWMClass" if !v.is_empty() => e.wm_class = Some(v.to_owned()),
             "X-Flatpak" if !v.is_empty() => e.flatpak = Some(v.to_owned()),
             "Hidden" => hidden = v == "true",
+            "NoDisplay" => e.no_display = v == "true",
             "Type" if v != "Application" => return None,
             "Exec" => {
                 let mut toks = v.split_whitespace().filter(|t| !t.starts_with('%'));
@@ -477,6 +535,25 @@ fn matches_rule(m: &str, p: &Proc) -> bool {
 
 /// Decide the current game.
 pub fn detect(snap: &Snapshot<'_>, cfg: &Games, ctx: &mut Context) -> Option<DetectedGame> {
+    detect_in_front(snap, cfg, ctx).0
+}
+
+/// Decide the current game, and whether it is in front (see
+/// [`FocusState::game_in_front`]).
+pub fn detect_in_front(snap: &Snapshot<'_>, cfg: &Games, ctx: &mut Context) -> (Option<DetectedGame>, Option<bool>) {
+    let Some((game, score)) = detect_scored(snap, cfg, ctx) else { return (None, None) };
+    let front = if score > 0 {
+        Some(true)
+    } else if snap.windows.iter().any(|w| w.focused) {
+        Some(false)
+    } else {
+        None
+    };
+    (Some(game), front)
+}
+
+/// Every game that is running, by the same rules as [`detect`].
+fn candidates(snap: &Snapshot<'_>, cfg: &Games, ctx: &mut Context) -> Vec<Candidate> {
     let ignored = |name: &str| {
         let n = name.to_ascii_lowercase();
         cfg.rules.iter().any(|r| r.action == GameAction::Ignore && !r.matcher.trim().is_empty() && n.contains(&r.matcher.trim().to_ascii_lowercase()))
@@ -542,6 +619,11 @@ pub fn detect(snap: &Snapshot<'_>, cfg: &Games, ctx: &mut Context) -> Option<Det
                 }
         }
     }
+    found
+}
+
+fn detect_scored(snap: &Snapshot<'_>, cfg: &Games, ctx: &mut Context) -> Option<(DetectedGame, u8)> {
+    let found = candidates(snap, cfg, ctx);
     if found.is_empty() {
         return None;
     }
@@ -578,7 +660,65 @@ pub fn detect(snap: &Snapshot<'_>, cfg: &Games, ctx: &mut Context) -> Option<Det
             .unwrap_or(0)
     };
     let best = found.into_iter().max_by_key(|c| (c.rank >= 5, front_score(c), c.rank))?;
-    Some(DetectedGame { name: best.name, action: best.action, process: best.process })
+    let score = front_score(&best);
+    Some((DetectedGame { name: best.name, action: best.action, process: best.process }, score))
+}
+
+/// A game that is running, with what its sound streams may be known by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningGame {
+    pub name: String,
+    /// The game's processes and all their children.
+    pub pids: Vec<u32>,
+    /// Lower-case names: its process and its own name.
+    pub keys: Vec<String>,
+}
+
+/// Every running game (several can run at once), for the Game track.
+pub fn running_games(snap: &Snapshot<'_>, cfg: &Games, ctx: &mut Context) -> Vec<RunningGame> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for p in snap.procs {
+        children.entry(p.ppid).or_default().push(p.pid);
+    }
+    let mut out: Vec<RunningGame> = Vec::new();
+    let mut found = candidates(snap, cfg, ctx);
+    // Your rules first; one process is one game, whatever else it matches.
+    found.sort_by_key(|c| std::cmp::Reverse(c.rank));
+    for c in found {
+        let i = match out.iter().position(|g| g.name == c.name || c.pid.is_some_and(|p| g.pids.contains(&p))) {
+            Some(i) => i,
+            None => {
+                out.push(RunningGame { name: c.name.clone(), pids: Vec::new(), keys: vec![c.name.to_ascii_lowercase()] });
+                out.len() - 1
+            }
+        };
+        let g = &mut out[i];
+        if !c.process.is_empty() && !g.keys.contains(&c.process) {
+            g.keys.push(c.process.clone());
+        }
+        // The game's process tree: sound often comes from a child.
+        let mut stack: Vec<u32> = c.pid.into_iter().collect();
+        while let Some(pid) = stack.pop() {
+            if g.pids.contains(&pid) || g.pids.len() > 256 {
+                continue;
+            }
+            g.pids.push(pid);
+            stack.extend(children.get(&pid).into_iter().flatten().copied());
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    for g in &mut out {
+        g.pids.sort_unstable();
+    }
+    out
+}
+
+/// Whether a sound stream (its process id and lower-case program, app name
+/// and app id) belongs to this game. Sandboxed apps report process ids from
+/// their own namespace, so names count too.
+pub fn stream_is_game(g: &RunningGame, pid: Option<u32>, names: [&str; 3]) -> bool {
+    pid.is_some_and(|p| g.pids.binary_search(&p).is_ok())
+        || g.keys.iter().any(|k| k.len() >= 3 && names.iter().any(|n| !n.is_empty() && (n.contains(k.as_str()) || (n.len() >= 3 && k.contains(n)))))
 }
 
 // ---- for the manual picker ----------------------------------------------------------
@@ -658,14 +798,72 @@ pub fn running_apps() -> Vec<RunningApp> {
     out
 }
 
+/// Every installed app from the desktop's app menu (native, Flatpak and
+/// Snap), with what a rule should match for it: the Flatpak id when there is
+/// one, since that is what the sandboxed process reports, else the program.
+pub fn installed_apps() -> Vec<RunningApp> {
+    let mut out: Vec<RunningApp> = Vec::new();
+    for e in desktop_entries() {
+        if e.no_display {
+            continue;
+        }
+        let (matcher, detail) = match (&e.flatpak, &e.exec, &e.wm_class) {
+            (Some(id), _, _) => (id.clone(), format!("Flatpak · {id}")),
+            (None, Some(x), _) if x == "snap" || x.ends_with(".snap") => continue,
+            (None, Some(x), _) => (x.clone(), format!("App · {x}")),
+            (None, None, Some(c)) => (c.clone(), format!("Window · {c}")),
+            (None, None, None) => continue,
+        };
+        if out.iter().any(|a| a.matcher.eq_ignore_ascii_case(&matcher)) {
+            continue;
+        }
+        out.push(RunningApp { name: e.name.clone(), matcher, detail, likely_game: e.is_game && !e.is_launcher(), windowed: false });
+    }
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
+    out
+}
+
+/// Other names an audio stream may carry for a list entry. Apps picked
+/// from the app menu are stored by Flatpak id (`com.spotify.Client`), but
+/// their sound streams often only name the program (`spotify`): the id's
+/// distinctive parts stand in for it. Generic parts (`com`, `client`…)
+/// never do.
+pub fn audio_aliases(entry: &str) -> Vec<String> {
+    const GENERIC: [&str; 16] = ["com", "org", "net", "io", "dev", "app", "apps", "client", "desktop", "github", "gitlab", "gnome", "kde", "freedesktop", "flathub", "www"];
+    let e = entry.trim().to_ascii_lowercase();
+    let parts: Vec<&str> = e.split('.').collect();
+    if parts.len() < 3 {
+        return Vec::new();
+    }
+    parts[1..].iter().filter(|p| p.len() >= 3 && !GENERIC.contains(p)).map(|p| p.to_string()).collect()
+}
+
+/// What to call an app on a list entry such as `discord` or
+/// `com.spotify.Client`: its name from the app menu when one matches (looked
+/// up once per run), else the entry with a capital letter.
+pub fn app_display_name(entry: &str) -> String {
+    static NAMES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| installed_apps().into_iter().map(|a| (a.matcher.to_ascii_lowercase(), a.name)).collect());
+    let e = entry.trim().to_ascii_lowercase();
+    if let Some((_, n)) = names.iter().find(|(m, _)| *m == e) {
+        return n.clone();
+    }
+    // A reverse-DNS id: its most distinctive part ("com.spotify.Client").
+    let base = audio_aliases(&e).into_iter().last().unwrap_or_else(|| e.clone());
+    let mut c = base.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
 /// A rule matcher for an executable the user picked from a file dialog.
 pub fn matcher_for_executable(path: &Path) -> (String, String) {
     let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
     (pretty_exe_name(&file), file.to_ascii_lowercase())
 }
 
-/// Run detection every 2 s; sends a message only when the game changes.
-pub fn run(cfg: Games, tx: Sender<crate::engine::EngineMsg>, stop: Arc<AtomicBool>) {
+/// Watch processes and windows; sends a message only when the game or what
+/// is in front changes. Processes are read every 2 s; windows every 200 ms
+/// in fast mode, otherwise along with the processes.
+pub fn run(watch: Watch, tx: Sender<crate::engine::EngineMsg>, stop: Arc<AtomicBool>) {
     std::thread::Builder::new()
         .name("cinder-games".into())
         .spawn(move || {
@@ -674,6 +872,11 @@ pub fn run(cfg: Games, tx: Sender<crate::engine::EngineMsg>, stop: Arc<AtomicBoo
             let mut scanner = ProcScanner::default();
             let mut windows = WindowWatcher::default();
             let mut current: Option<DetectedGame> = None;
+            let mut games: Option<Vec<RunningGame>> = None;
+            let mut focus = FocusState::default();
+            let mut procs: Vec<Proc> = Vec::new();
+            let mut procs_at: Option<Instant> = None;
+            let tick = if watch.fast { Duration::from_millis(200) } else { Duration::from_secs(2) };
             while !stop.load(Ordering::Relaxed) {
                 // Pick up newly installed games now and then.
                 if loaded.elapsed() > Duration::from_secs(120) {
@@ -681,20 +884,43 @@ pub fn run(cfg: Games, tx: Sender<crate::engine::EngineMsg>, stop: Arc<AtomicBoo
                     ctx = Context { steam_names: names, ..Context::load() };
                     loaded = Instant::now();
                 }
-                let procs = scanner.scan();
+                if procs_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                    procs = scanner.scan();
+                    procs_at = Some(Instant::now());
+                }
                 let wins = windows.windows();
-                let found = detect(&Snapshot { procs: &procs, windows: &wins }, &cfg, &mut ctx);
+                let snap = Snapshot { procs: &procs, windows: &wins };
+                let (found, front) = if watch.detect_games { detect_in_front(&snap, &watch.games, &mut ctx) } else { (None, None) };
+                let now = FocusState { game_in_front: front, blocked: blocked_app(&watch.blocked, &procs, &wins) };
+                // What is in front goes first: the engine must pause before
+                // it reacts to anything else.
+                if now != focus {
+                    focus = now.clone();
+                    if tx.send(crate::engine::EngineMsg::Focus(now)).is_err() {
+                        break;
+                    }
+                }
                 if found != current {
                     current = found.clone();
                     if tx.send(crate::engine::EngineMsg::Game(found)).is_err() {
                         break;
                     }
                 }
-                for _ in 0..20 {
+                if watch.audio_games {
+                    let now = running_games(&snap, &watch.games, &mut ctx);
+                    if games.as_ref() != Some(&now) {
+                        games = Some(now.clone());
+                        if tx.send(crate::engine::EngineMsg::Games(now)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                let until = Instant::now() + tick;
+                while Instant::now() < until {
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(Duration::from_millis(50).min(tick));
                 }
             }
         })
@@ -713,6 +939,27 @@ mod tests {
     fn detect_in(procs: &[Proc], windows: &[WindowInfo], cfg: &Games, entries: Vec<DesktopEntry>) -> Option<DetectedGame> {
         let mut ctx = Context { entries, ..Default::default() };
         detect(&Snapshot { procs, windows }, cfg, &mut ctx)
+    }
+
+    #[test]
+    fn running_games_cover_every_game_and_its_children() {
+        let mut cfg = Games::default();
+        cfg.rules.push(GameRule { name: "Sober".into(), matcher: "sober".into(), action: GameAction::BufferOnly });
+        let mut wine = p("x", &["Z:\\a\\Hades.exe"]);
+        wine.pid = 200;
+        let mut child = p("pressure-vessel", &["pv"]);
+        child.pid = 201;
+        child.ppid = 200;
+        let mut sober = p("sober", &["/app/bin/sober"]);
+        sober.pid = 300;
+        let procs = [wine, child, sober];
+        let mut ctx = Context::default();
+        let g = running_games(&Snapshot { procs: &procs, windows: &[] }, &cfg, &mut ctx);
+        assert_eq!(g.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Hades", "Sober"]);
+        assert_eq!(g[0].pids, vec![200, 201]);
+        assert!(stream_is_game(&g[0], Some(201), ["", "", ""]), "sound from a child process");
+        assert!(stream_is_game(&g[1], Some(9), ["", "sober", "org.vinegarhq.sober"]), "a sandboxed pid, matched by name");
+        assert!(!stream_is_game(&g[1], Some(9), ["firefox", "firefox", ""]));
     }
 
     #[test]
@@ -825,6 +1072,44 @@ mod tests {
         assert_eq!(sandbox_from_cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.vinegarhq.Sober-12345.scope"), Some(Sandbox::Flatpak("org.vinegarhq.Sober".into())));
         assert_eq!(sandbox_from_cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/snap.steam.steam-abcd.scope"), Some(Sandbox::Snap("steam".into())));
         assert_eq!(sandbox_from_cgroup("0::/user.slice/user-1000.slice/session-2.scope"), None);
+    }
+
+    #[test]
+    fn game_in_front_follows_focus() {
+        let cfg = Games::default();
+        let wine = Proc { pid: 20, comm: "celeste.exe".into(), args: vec!["Z:\\games\\Celeste.exe".into()], ..Default::default() };
+        let mut ctx = Context::default();
+        let game_win = WindowInfo { class: "celeste.exe".into(), pid: Some(20), focused: true, ..Default::default() };
+        let (g, front) = detect_in_front(&Snapshot { procs: std::slice::from_ref(&wine), windows: std::slice::from_ref(&game_win) }, &cfg, &mut ctx);
+        assert!(g.is_some());
+        assert_eq!(front, Some(true));
+        let other = WindowInfo { class: "org.kde.dolphin".into(), focused: true, ..Default::default() };
+        let back = WindowInfo { focused: false, ..game_win.clone() };
+        assert_eq!(detect_in_front(&Snapshot { procs: std::slice::from_ref(&wine), windows: &[back.clone(), other] }, &cfg, &mut ctx).1, Some(false));
+        // Fullscreen on another monitor still counts as in front.
+        let full = WindowInfo { fullscreen: true, ..back.clone() };
+        let other = WindowInfo { class: "kitty".into(), focused: true, ..Default::default() };
+        assert_eq!(detect_in_front(&Snapshot { procs: std::slice::from_ref(&wine), windows: &[full, other] }, &cfg, &mut ctx).1, Some(true));
+        // No focus information at all.
+        assert_eq!(detect_in_front(&Snapshot { procs: &[wine], windows: &[back] }, &cfg, &mut ctx).1, None);
+    }
+
+    #[test]
+    fn blocked_apps_in_front() {
+        let blocked = vec!["keepassxc".to_string(), "signal".to_string()];
+        let kp = WindowInfo { class: "org.keepassxc.KeePassXC".into(), focused: true, ..Default::default() };
+        assert_eq!(blocked_app(&blocked, &[], std::slice::from_ref(&kp)), Some("keepassxc".into()));
+        let behind = WindowInfo { focused: false, ..kp.clone() };
+        let game = WindowInfo { class: "cs2".into(), focused: true, ..Default::default() };
+        assert_eq!(blocked_app(&blocked, &[], &[behind.clone(), game]), None, "a blocked app behind the game is fine");
+        // By process, through the window's pid (X11).
+        let sig = Proc { pid: 5, comm: "signal-desktop".into(), ..Default::default() };
+        let w = WindowInfo { class: "Electron".into(), pid: Some(5), focused: true, ..Default::default() };
+        assert_eq!(blocked_app(&blocked, std::slice::from_ref(&sig), &[w]), Some("signal".into()));
+        // No focus information: running at all is enough.
+        assert_eq!(blocked_app(&blocked, &[sig], &[]), Some("signal".into()));
+        assert_eq!(blocked_app(&blocked, &[], &[behind]), Some("keepassxc".into()));
+        assert_eq!(blocked_app(&[], &[], &[kp]), None);
     }
 
     #[test]

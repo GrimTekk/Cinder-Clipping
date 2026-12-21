@@ -19,7 +19,7 @@ pub fn probe_all() -> Vec<ProbeResult> {
         for codec in Codec::ALL {
             let name = backend.ffmpeg_name(codec).expect("concrete backend");
             let profile = EncoderProfile { width: 640, height: 360, fps: 30, codec, backend, ..Preset::Balanced1080p60.profile() };
-            let res = VideoEncoder::open(&profile, backend);
+            let res = VideoEncoder::open(&profile, backend, false);
             out.push(ProbeResult { backend, codec, ffmpeg_name: name, ok: res.is_ok(), error: res.err().map(|e| e.to_string()) });
         }
     }

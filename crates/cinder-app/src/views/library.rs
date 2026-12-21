@@ -2,8 +2,9 @@
 //! folder or search, and edit an item's details in the side panel.
 
 use super::menu::{more_button, with_menu, MenuTarget};
-use super::{badge, button, divider, empty_state, icon, icon_button, overline, page_header, segmented, subtitle, El, Kind, Size};
+use super::{button, divider, empty_state, icon, icon_button, overline, segmented, subtitle, El, Kind, Size};
 use crate::app::{Cinder, LibraryFilter, LibraryLayout, LibrarySort, MetaField, Message};
+use crate::style::Skin;
 use crate::icons::Icon;
 use crate::library::{human_age, human_bytes, LibraryItem, Meta, Totals};
 use crate::style::Type;
@@ -11,11 +12,9 @@ use crate::widgets::{pill_track, pressable};
 use cinder_core::cleanup::MediaKind;
 use cinder_engine::media::mux::ConvertTarget;
 use iced::font::Weight;
-use iced::widget::{column, container, image, pick_list, responsive, row, scrollable, space, stack, text, text_input, Column, Row};
+use iced::widget::{column, container, image, responsive, row, scrollable, space, stack, text, text_input, Column, Row};
 use iced::{Alignment, Border, Color, ContentFit, Length, Shadow};
 
-const RAIL_W: f32 = 196.0;
-const DETAILS_W: f32 = 340.0;
 
 pub fn view(app: &Cinder) -> El<'_> {
     let skin = app.skin;
@@ -28,23 +27,29 @@ pub fn view(app: &Cinder) -> El<'_> {
         .width(240)
         .style(skin.input());
     let layout = segmented(skin, &[(LibraryLayout::Grid, "Grid"), (LibraryLayout::List, "List")], app.library_layout, Message::SetLibraryLayout);
-    let header = page_header(
-        skin,
-        "Library",
-        subtitle(skin, format!("{} captures · {} on disk", totals.count(), human_bytes(totals.total_bytes()))),
-        vec![
-            search.into(),
-            pick_list(LibrarySort::ALL, Some(app.library_sort), Message::SetLibrarySort)
-                .text_size(skin.type_size(Type::Label))
-                .padding([8, 10])
-                .style(skin.pick())
-                .menu_style(skin.menu())
-                .into(),
+    // What is being looked at: a folder, Favourites, or one of the tabs.
+    let shown = app.visible_items();
+    let bytes: u64 = shown.iter().map(|i| i.bytes).sum();
+    let count = if shown.len() == 1 { "1 capture".to_string() } else { format!("{} captures", shown.len()) };
+    let (title, about): (String, String) = match (&app.library_folder, app.library_filter) {
+        (Some(f), _) => (f.clone(), format!("Folder · {count} · {}", human_bytes(bytes))),
+        (None, LibraryFilter::Starred) => ("Favourites".into(), format!("{count} · never cleaned up")),
+        _ => (app.tab.label().to_string(), format!("{count} · {} · {} in the whole library", human_bytes(bytes), human_bytes(totals.total_bytes()))),
+    };
+    let header = row![
+        column![text(title).size(skin.type_size(Type::Title)).font(skin.type_font(Type::Title)).line_height(1.1), subtitle(skin, about)].spacing(4).width(Length::Fill),
+        row![
+            search,
+            super::dropdown::pick(skin, &LibrarySort::ALL, Some(app.library_sort), Message::SetLibrarySort),
             layout,
-            icon_button(skin, Icon::RefreshCw, Some(Message::RefreshLibrary)),
-            icon_button(skin, Icon::FolderOpen, Some(Message::OpenPath(app.config.storage.clips_dir.clone()))),
-        ],
-    );
+            super::tooltip_key(skin, icon_button(skin, Icon::RefreshCw, Some(Message::RefreshLibrary)), "Look for new files", ""),
+            super::tooltip_key(skin, icon_button(skin, Icon::FolderOpen, Some(Message::OpenPath(app.config.storage.clips_dir.clone()))), "Open the clips folder", ""),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(skin.sp(2.0))
+    .align_y(Alignment::Center);
 
     let items = app.visible_items();
 
@@ -57,7 +62,14 @@ pub fn view(app: &Cinder) -> El<'_> {
             Some(button(skin, Kind::Secondary, Some(Icon::House), "Go to Home", Some(Message::SelectTab(crate::app::Tab::Home)), Size::Md)),
         )
     } else if items.is_empty() {
-        empty_state(skin, Icon::Search, "No matches", "Try another filter, folder or search.", None)
+        match (&app.library_folder, app.library_filter) {
+            (Some(_), _) => empty_state(skin, Icon::Folder, "This folder is empty", "Drag captures onto it in the sidebar, or pick it under Folder in a capture's details.", None),
+            (None, LibraryFilter::Starred) => empty_state(skin, Icon::Star, "No favourites yet", "Star a capture, or drag it onto Favourites, to keep it here. Favourites are never cleaned up.", None),
+            _ if !app.library_search.trim().is_empty() => empty_state(skin, Icon::Search, "No matches", "Try another word, or another tab.", None),
+            (None, LibraryFilter::Sessions) => empty_state(skin, Icon::Video, "No sessions yet", "Recordings you start and stop yourself land here.", None),
+            (None, LibraryFilter::Screenshots) => empty_state(skin, Icon::Image, "No screenshots yet", "Take one with the Screenshot shortcut.", None),
+            _ => empty_state(skin, Icon::Film, "No clips yet", "Save the last moments of play with the Save clip shortcut.", None),
+        }
     } else {
         match app.library_layout {
             LibraryLayout::Grid => grid(app, items),
@@ -65,11 +77,7 @@ pub fn view(app: &Cinder) -> El<'_> {
         }
     };
 
-    let show_rail = if app.selected.is_some() { app.window_width >= 1380.0 } else { app.window_width >= 960.0 };
-    let mut body = Row::new().spacing(skin.sp(2.0)).height(Length::Fill);
-    if show_rail {
-        body = body.push(rail(app));
-    }
+    let mut body = Row::new().spacing(skin.sp(2.5)).height(Length::Fill);
     let mut main = Column::new().spacing(skin.sp(1.5)).width(Length::Fill).height(Length::Fill);
     if let Some(bar) = undo_bar(app) {
         main = main.push(bar);
@@ -77,10 +85,8 @@ pub fn view(app: &Cinder) -> El<'_> {
     if !app.marked.is_empty() {
         main = main.push(bulk_bar(app));
     }
-    body = body.push(main.push(container(content).width(Length::Fill).height(Length::Fill)));
-    if let Some(item) = app.selected_item() {
-        body = body.push(details(app, item));
-    }
+    let shown = super::reveal(container(content).width(Length::Fill).height(Length::Fill), app.anim_progress(crate::app::Anim::LibraryView), 10.0, skin.bg, 0.0);
+    body = body.push(main.push(shown));
     column![header, body].spacing(skin.sp(2.5)).into()
 }
 
@@ -105,12 +111,7 @@ fn bulk_bar(app: &Cinder) -> El<'_> {
         .spacing(1),
         space::horizontal(),
         button(skin, Kind::Quiet, Some(Icon::Star), if all_starred { "Unstar" } else { "Star" }, Some(Message::BulkStar(!all_starred)), Size::Sm),
-        pick_list(folder_opts, None::<String>, |f| Message::BulkFolder((f != "No folder").then_some(f)))
-            .placeholder("Move to folder")
-            .text_size(skin.type_size(Type::Label))
-            .padding([6, 10])
-            .style(skin.pick())
-            .menu_style(skin.menu()),
+        super::dropdown::dropdown(skin, "Move to folder", folder_opts.into_iter().map(|f| { let m = Message::BulkFolder((f != "No folder").then(|| f.clone())); (f, m) }).collect(), None),
         button(skin, Kind::Quiet, Some(Icon::Film), "Add to Editor", (videos > 0).then_some(Message::BulkToEditor), Size::Sm),
         button(skin, Kind::Danger, Some(Icon::Trash2), "Move to trash", Some(Message::BulkTrash), Size::Sm),
         super::tooltip_key(skin, icon_button(skin, Icon::X, Some(Message::ClearMarks)), "Clear selection", "Esc"),
@@ -143,78 +144,142 @@ fn library_name(p: &std::path::Path) -> String {
     crate::library::file_name(p)
 }
 
-// ---- left rail: kinds and folders -----------------------------------------------------
+// ---- the sidebar's Folders -------------------------------------------------------------
 
-fn rail(app: &Cinder) -> El<'_> {
+/// Favourites, game folders and the user's own, for the app's sidebar. Each
+/// opens its captures, takes captures dropped on it, and (but Favourites)
+/// has a right-click menu.
+pub fn sidebar_folders(app: &Cinder, compact: bool) -> El<'_> {
     let skin = app.skin;
-    let count = |f: LibraryFilter| app.library.iter().filter(|i| f.matches(i)).count();
-    let kind_icon = |f: LibraryFilter| match f {
-        LibraryFilter::All => Icon::Layers,
-        LibraryFilter::Clips => Icon::History,
-        LibraryFilter::Sessions => Icon::Video,
-        LibraryFilter::Screenshots => Icon::Image,
-        LibraryFilter::Starred => Icon::Star,
+    let on_page = app.tab == crate::app::Tab::Library;
+    let entry = move |glyph: Icon, tint: Color, emoji: String, label: String, n: usize, selected: bool, msg: Message| -> El<'_> {
+        // The folder's emoji when it has one, else its icon in its colour.
+        let mark: El<'_> = if emoji.is_empty() {
+            icon(glyph, 16.0, if selected { tint } else { Color { a: 0.8, ..tint } })
+        } else {
+            container(text(emoji).size(15)).center_x(18).into()
+        };
+        let content: El<'_> = if compact {
+            container(mark).width(Length::Fill).align_x(Alignment::Center).into()
+        } else {
+            row![
+                mark,
+                text(label).size(skin.type_size(Type::Label)).style(Skin::colored(if selected { skin.text } else { skin.muted })).width(Length::Fill).wrapping(iced::widget::text::Wrapping::None),
+                text(n.to_string()).size(skin.type_size(Type::Caption)).style(skin.faint_text()),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
+        };
+        pressable(container(content).height(Length::Fill).align_y(Alignment::Center).clip(true))
+            .on_press(msg)
+            .selected(selected)
+            .padding([0.0, if compact { 0.0 } else { 12.0 }])
+            .height(34.0)
+            .width(Length::Fill)
+            .speed(skin.motion)
+            .style(skin.nav_i())
+            .into()
     };
-    let entry = |glyph: Icon, label: String, n: Option<usize>, selected: bool, msg: Message| -> El<'_> {
-        let mut r = row![icon(glyph, 15.0, if selected { skin.accent } else { skin.muted }), text(label).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).width(Length::Fill)]
-            .spacing(10)
-            .align_y(Alignment::Center);
-        if let Some(n) = n {
-            r = r.push(text(n.to_string()).size(skin.type_size(Type::Caption)).style(skin.faint_text()));
+
+    let starred = app.library.iter().filter(|i| i.starred).count();
+    let fav_on = on_page && app.library_folder.is_none() && app.library_filter == LibraryFilter::Starred;
+    let favourites = drop_target(app, crate::app::DropTarget::Favourites, entry(Icon::Star, super::hue::YELLOW, String::new(), "Favourites".into(), starred, fav_on, Message::SetLibraryFilter(LibraryFilter::Starred)));
+
+    let is_game = |f: &String| app.library.iter().any(|i| i.folder.as_ref() == Some(f) && i.game.eq_ignore_ascii_case(f));
+    // Game folders first, then the user's own, each by name.
+    let mut list: Vec<&String> = app.folders.iter().collect();
+    list.sort_by_key(|f| (!is_game(f), f.to_lowercase()));
+    let mut items: Vec<El<'_>> = vec![favourites];
+    let mut sel = fav_on.then_some(0);
+    for f in list {
+        if let Some((_, draft)) = app.renaming_folder.as_ref().filter(|(old, _)| old == f) {
+            items.push(
+                text_input("Folder name", draft)
+                    .id(iced::widget::Id::new("folder-rename"))
+                    .on_input(Message::FolderRenameInput)
+                    .on_submit(Message::FolderRenameDone)
+                    .padding([6, 10])
+                    .size(skin.type_size(Type::Label))
+                    .style(skin.input())
+                    .into(),
+            );
+            continue;
         }
-        pressable(r).on_press(msg).selected(selected).padding([7.0, 10.0]).width(Length::Fill).speed(skin.motion).style(skin.nav_i()).into()
-    };
-    let pill_bg = skin.wash(if skin.dark { 0.07 } else { 0.06 });
-    let kinds_sel = if app.library_folder.is_none() { LibraryFilter::ALL.iter().position(|f| *f == app.library_filter) } else { None };
-    let kinds = pill_track(
-        Column::with_children(
-            LibraryFilter::ALL.iter().map(|&f| entry(kind_icon(f), f.label().to_string(), Some(count(f)), app.library_folder.is_none() && app.library_filter == f, Message::SetLibraryFilter(f))),
-        )
-        .spacing(2),
-        kinds_sel,
-    )
-    .background(pill_bg)
-    .border(Border { radius: skin.radius.into(), ..Border::default() })
-    .speed(skin.motion);
-
-    let folder_sel = app.library_folder.as_ref().and_then(|f| app.folders.iter().position(|x| x == f));
-    let folders = pill_track(
-        Column::with_children(app.folders.iter().map(|f| {
-            let n = app.library.iter().filter(|i| i.folder.as_ref() == Some(f)).count();
-            entry(Icon::Folder, f.clone(), Some(n), app.library_folder.as_ref() == Some(f), Message::SetLibraryFolder(Some(f.clone())))
-        }))
-        .spacing(2),
-        folder_sel,
-    )
-    .background(pill_bg)
-    .border(Border { radius: skin.radius.into(), ..Border::default() })
-    .speed(skin.motion);
-
-    let new_folder: El<'_> = match &app.new_folder {
-        Some(draft) => row![
-            text_input("Folder name", draft)
-                .on_input(|s| Message::NewFolderDraft(Some(s)))
-                .on_submit(Message::CreateFolder)
-                .padding([6, 10])
-                .size(skin.type_size(Type::Label))
-                .style(skin.input()),
-            icon_button(skin, Icon::Check, Some(Message::CreateFolder)),
-            icon_button(skin, Icon::X, Some(Message::NewFolderDraft(None))),
-        ]
-        .spacing(2)
-        .align_y(Alignment::Center)
-        .into(),
-        None => button(skin, Kind::Ghost, Some(Icon::FolderPlus), "New folder", Some(Message::NewFolderDraft(Some(String::new()))), Size::Sm),
-    };
-    let mut col = column![overline(skin, "Browse"), kinds, space::vertical().height(skin.sp(1.5)), overline(skin, "Folders")].spacing(skin.sp(0.75));
-    if app.folders.is_empty() && app.new_folder.is_none() {
-        col = col.push(text("Group clips into folders like \"Best of\" or a game.").size(skin.type_size(Type::Caption)).style(skin.faint_text()));
+        let n = app.library.iter().filter(|i| i.folder.as_ref() == Some(f)).count();
+        let on = on_page && app.library_folder.as_ref() == Some(f);
+        if on {
+            sel = Some(items.len());
+        }
+        let emoji = app.folder_looks.get(f).map(|l| l.emoji.clone()).unwrap_or_default();
+        let e = entry(if is_game(f) { Icon::Gamepad2 } else { Icon::Folder }, folder_color(app, f), emoji, f.clone(), n, on, Message::SetLibraryFolder(Some(f.clone())));
+        items.push(with_menu(drop_target(app, crate::app::DropTarget::Folder(f.clone()), e), MenuTarget::Folder(f.clone())));
     }
-    col = col.push(folders).push(new_folder);
-    if let Some(f) = &app.library_folder {
-        col = col.push(space::vertical()).push(button(skin, Kind::Ghost, Some(Icon::Trash2), "Delete this folder", Some(Message::DeleteFolder(f.clone())), Size::Sm));
+    let pill_bg = super::style_mix(skin.surface, skin.text, if skin.dark { 0.06 } else { 0.0 });
+    let track = pill_track(Column::with_children(items).spacing(2), sel)
+        .background(pill_bg)
+        .border(Border { color: skin.hairline(), width: 1.0, radius: skin.radius.into() })
+        .speed(skin.motion);
+
+    let mut col = Column::new().spacing(skin.sp(0.75));
+    if !compact {
+        col = col.push(
+            row![
+                container(overline(skin, "Folders")).padding([0, 12]).width(Length::Fill),
+                super::tooltip_key(skin, icon_button(skin, Icon::FolderPlus, Some(Message::NewFolderDraft(Some(String::new())))), "New folder", ""),
+            ]
+            .align_y(Alignment::Center),
+        );
     }
-    container(col).width(RAIL_W).height(Length::Fill).into()
+    col = col.push(track);
+    if app.folders.is_empty() && !compact {
+        col = col.push(container(text("Saved game clips get a folder each. Make your own with +, and drag captures onto any of them.").size(skin.type_size(Type::Caption)).style(skin.faint_text())).padding([0, 12]));
+    }
+    scrollable(col).style(skin.scroll()).height(Length::Fill).into()
+}
+
+/// A folder's colour: the one chosen for it, else one picked by its name.
+pub fn folder_color(app: &Cinder, name: &str) -> Color {
+    app.folder_looks.get(name).and_then(|l| l.color).map(|c| super::hue::SWATCHES[c % super::hue::SWATCHES.len()]).unwrap_or_else(|| super::hue::of(name))
+}
+
+// ---- folders and dragging --------------------------------------------------------------
+
+/// Something a dragged capture can be dropped on: lights up while one is
+/// over it.
+pub fn drop_target<'a>(app: &'a Cinder, target: crate::app::DropTarget, content: El<'a>) -> El<'a> {
+    let skin = app.skin;
+    let Some(d) = app.lib_drag.as_ref().filter(|d| d.active) else { return content };
+    let over = d.over.as_ref() == Some(&target);
+    let ring = container(content).padding(2).style(skin.fill(if over { skin.soft(skin.accent, 0.22) } else { iced::Color::TRANSPARENT }, skin.radius));
+    iced::widget::mouse_area(ring).on_enter(Message::LibOver(Some(target))).on_exit(Message::LibOver(None)).into()
+}
+
+/// The capture being dragged: a small still that follows the cursor.
+pub fn drag_layer(app: &Cinder) -> Option<El<'_>> {
+    let d = app.lib_drag.as_ref().filter(|d| d.active)?;
+    let item = app.library.iter().find(|i| i.path == d.path)?;
+    let skin = app.skin;
+    let t = d.shown.interpolate(0.0, 1.0, app.now);
+    let (w, h) = (132.0 * (0.9 + 0.1 * t), 74.0 * (0.9 + 0.1 * t));
+    let n = if app.marked.len() > 1 && app.marked.contains(&d.path) { app.marked.len() } else { 1 };
+    let mut pic = iced::widget::Stack::new().push(container(thumb(app, item, h, skin.r_sm())).width(w).height(h));
+    if n > 1 {
+        pic = pic.push(container(super::badge(skin, &format!("{n}"), skin.accent)).padding(6).align_right(w));
+    }
+    let card = container(pic).style(move |_| iced::widget::container::Style {
+        border: Border { radius: skin.r_sm().into(), width: 2.0, color: iced::Color { a: t, ..skin.accent } },
+        shadow: skin.fx(iced::Shadow { color: iced::Color { a: 0.45 * t, ..iced::Color::BLACK }, offset: iced::Vector::new(0.0, 8.0), blur_radius: 22.0 }),
+        ..Default::default()
+    });
+    Some(
+        // Not opaque: the folder under the cursor must still see it.
+        container(card)
+            .padding(iced::Padding { left: (d.pos.x - w / 2.0).max(0.0), top: (d.pos.y - h / 2.0).max(0.0), ..Default::default() })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+    )
 }
 
 // ---- grid and list ---------------------------------------------------------------------
@@ -223,7 +288,8 @@ fn grid<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
     let skin = app.skin;
     responsive(move |size| {
         let gap = skin.sp(2.0);
-        let min = 200.0;
+        // Big enough to see what happened in a clip at a glance.
+        let min = 340.0;
         let cols = (((size.width - 14.0 + gap) / (min + gap)).floor() as usize).max(1);
         let col_w = (size.width - 14.0 - gap * (cols - 1) as f32) / cols as f32;
         let thumb_h = (col_w * 9.0 / 16.0).floor();
@@ -234,7 +300,7 @@ fn grid<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
             }
             r.into()
         });
-        scrollable(Column::with_children(rows).spacing(gap).padding(iced::Padding { right: 14.0, bottom: 8.0, ..Default::default() }))
+        scrollable(Column::new().spacing(gap).extend(rows).padding(iced::Padding { right: 14.0, bottom: 8.0, ..Default::default() }))
             .style(skin.scroll())
             .height(Length::Fill)
             .into()
@@ -245,28 +311,53 @@ fn grid<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
 fn card<'a>(app: &'a Cinder, item: &'a LibraryItem, thumb_h: f32) -> El<'a> {
     let skin = app.skin;
     let marked = app.marked.contains(&item.path);
-    let selected = marked || app.selected.as_ref() == Some(&item.path);
-    let meta = meta_line(item);
     let picture: El<'a> = if marked {
         stack![thumb(app, item, thumb_h, skin.radius), container(check_badge(app)).padding(8).align_bottom(thumb_h)].into()
     } else {
         thumb(app, item, thumb_h, skin.radius)
     };
+    // When, how big, how much: one quiet line.
+    let mut facts = vec![item.short_date()];
+    if item.width > 0 {
+        facts.push(format!("{}×{}", item.width, item.height));
+    }
+    facts.push(human_bytes(item.bytes));
+    let tag: El<'a> = if item.game.is_empty() {
+        text("Untagged").size(skin.type_size(Type::Caption)).style(skin.faint_text()).into()
+    } else {
+        text(item.game.clone()).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)).style(Skin::colored(super::hue::of(&item.game))).into()
+    };
+    let p = &item.path;
+    let act = |glyph: Icon, what: &'a str, m: Message| super::tooltip_key(skin, icon_button(skin, glyph, Some(m)), what, "");
+    let mut actions = Row::new().spacing(2).align_y(Alignment::Center);
+    if item.is_video() {
+        use crate::viewer::{Pane, ViewMsg};
+        actions = actions
+            .push(act(Icon::Scissors, "Trim", Message::View(ViewMsg::OpenWith(p.clone(), Pane::Trim))))
+            .push(act(Icon::Upload, "Share for Discord", Message::View(ViewMsg::OpenWith(p.clone(), Pane::Share))))
+            .push(act(Icon::Film, "Edit in the Editor", Message::OpenInEditor(p.clone())));
+    }
+    actions = actions
+        .push(act(Icon::FolderOpen, "Show in folder", Message::Reveal(p.clone())))
+        .push(space::horizontal())
+        .push(act(Icon::Trash2, "Delete", Message::TrashItem(p.clone())));
     let body = column![
         picture,
         column![
-            text(item.display_title().to_string()).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).wrapping(iced::widget::text::Wrapping::None),
-            text(meta).size(skin.type_size(Type::Caption)).style(skin.muted_text()).wrapping(iced::widget::text::Wrapping::None),
+            text(item.display_title()).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Semibold)).wrapping(iced::widget::text::Wrapping::None),
+            text(facts.join(" · ")).size(skin.type_size(Type::Caption)).style(skin.muted_text()).wrapping(iced::widget::text::Wrapping::None),
+            tag,
         ]
         .spacing(3)
-        .padding([2, 6]),
+        .padding([0, 6]),
+        container(actions).padding([0, 2]),
     ]
     .spacing(10);
-    // Left-click opens the detail panel; right-click (or ⋮ on the
-    // thumbnail) opens quick actions.
+    // A click opens the clip; right-click (or ⋮) has every action.
     let tile = pressable(container(body).clip(true))
         .on_press(Message::SelectItem(Some(item.path.clone())))
-        .selected(selected)
+        .on_down(Message::LibDragDown(item.path.clone()))
+        .selected(marked)
         .padding(6)
         .width(Length::Fill)
         .speed(skin.motion)
@@ -283,12 +374,14 @@ fn check_badge(app: &Cinder) -> El<'_> {
         .into()
 }
 
+#[allow(dead_code)]
 fn meta_line(item: &LibraryItem) -> String {
     let mut parts = Vec::new();
-    if !item.game.is_empty() {
+    // The game, unless it is already the name above.
+    if !item.game.is_empty() && !item.display_title().eq_ignore_ascii_case(&item.game) {
         parts.push(item.game.clone());
     }
-    parts.push(human_age(item.modified));
+    parts.push(item.short_date());
     parts.push(human_bytes(item.bytes));
     parts.join(" · ")
 }
@@ -296,27 +389,34 @@ fn meta_line(item: &LibraryItem) -> String {
 /// A thumbnail with its badges (length, star, kind).
 pub fn thumb<'a>(app: &'a Cinder, item: &'a LibraryItem, height: f32, radius: f32) -> El<'a> {
     let skin = app.skin;
-    let media: El<'a> = match app.thumbs.get(&item.path) {
+    // Big pictures use the sharp still when there is one.
+    let sharp = app.poster.as_ref().filter(|(p, _)| height > 240.0 && *p == item.path).map(|(_, h)| h);
+    let media: El<'a> = match sharp.or_else(|| app.thumbs.get(&item.path)) {
         Some(h) => image(h.clone()).content_fit(ContentFit::Cover).width(Length::Fill).height(Length::Fill).into(),
         None => container(icon(if item.is_video() { Icon::Film } else { Icon::Image }, 22.0, skin.soft(skin.muted, 0.5))).center(Length::Fill).into(),
     };
     let framed = container(media).width(Length::Fill).height(height).clip(true).style(skin.media(radius));
 
     let mut top = Row::new().spacing(6).align_y(Alignment::Center);
-    let (kind, color) = match item.kind {
-        MediaKind::Clip => ("CLIP", skin.accent),
-        MediaKind::Session => ("SESSION", skin.recording),
-        MediaKind::Screenshot => ("SHOT", skin.success),
-        MediaKind::BufferTemp => ("TEMP", skin.muted),
-    };
-    top = top.push(container(row![super::status_dot(skin, color, 6.0), text(kind).size(skin.type_size(Type::Overline)).font(skin.weight(Weight::Semibold))].spacing(5).align_y(Alignment::Center)).padding([3, 7]).style(skin.scrim_badge()));
-    if let Some(folder) = &item.folder {
-        top = top.push(container(row![icon(Icon::Folder, 11.0, Color::WHITE), text(folder.clone()).size(skin.type_size(Type::Overline))].spacing(4).align_y(Alignment::Center)).padding([3, 7]).style(skin.scrim_badge()));
+    // Saved in the last quarter of an hour.
+    let fresh = item.modified.elapsed().is_ok_and(|d| d.as_secs() < 15 * 60);
+    if fresh {
+        top = top.push(container(text("NEW").size(skin.type_size(Type::Overline)).font(skin.weight(Weight::Bold)).style(Skin::colored(skin.on_accent))).padding([3, 8]).style(skin.fill(skin.accent, 999.0)));
+    }
+    // Folders and Favourites mix kinds: say which this is.
+    if app.tab == crate::app::Tab::Library {
+        let (kind, color) = match item.kind {
+            MediaKind::Clip => ("CLIP", skin.accent),
+            MediaKind::Session => ("SESSION", skin.recording),
+            MediaKind::Screenshot => ("SHOT", skin.success),
+            MediaKind::BufferTemp => ("TEMP", skin.muted),
+        };
+        top = top.push(container(row![super::status_dot(skin, color, 6.0), text(kind).size(skin.type_size(Type::Overline)).font(skin.weight(Weight::Semibold))].spacing(5).align_y(Alignment::Center)).padding([3, 7]).style(skin.scrim_badge()));
     }
     top = top.push(space::horizontal());
-    let star = pressable(icon(Icon::Star, 14.0, if item.starred { skin.warning } else { Color { a: 0.85, ..Color::WHITE } }))
+    let star = pressable(icon(Icon::Star, 18.0, if item.starred { super::hue::YELLOW } else { Color { a: 0.9, ..Color::WHITE } }))
         .on_press(Message::ToggleStar(item.path.clone()))
-        .padding(5)
+        .padding(7)
         .style(move |i| iced::widget::button::Style {
             background: Some(Color { a: 0.45 + 0.2 * i.hover, ..Color::BLACK }.into()),
             border: Border { radius: 999.0.into(), ..Border::default() },
@@ -324,7 +424,7 @@ pub fn thumb<'a>(app: &'a Cinder, item: &'a LibraryItem, height: f32, radius: f3
             shadow: Shadow::default(),
             snap: true,
         });
-    top = top.push(star);
+    top = top.push(super::tooltip_key(skin, star.into(), if item.starred { "Remove from Favourites" } else { "Add to Favourites" }, ""));
     top = top.push(more_button(app, MenuTarget::LibraryItem(item.path.clone()), true));
 
     let mut bottom = Row::new().push(space::horizontal());
@@ -384,136 +484,112 @@ fn list<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
 
 // ---- details panel --------------------------------------------------------------------------
 
-fn details<'a>(app: &'a Cinder, item: &'a LibraryItem) -> El<'a> {
+pub fn detail_groups<'a>(app: &'a Cinder, item: &'a LibraryItem) -> El<'a> {
     let skin = app.skin;
-    let field = |label: &'a str, value: &'a str, placeholder: &'a str, f: MetaField| -> El<'a> {
+    let label = |l: &'a str| text(l).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)).style(skin.muted_text());
+    let field = |l: &'a str, value: &'a str, placeholder: &str, f: MetaField| -> El<'a> {
         column![
-            text(label).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)).style(skin.muted_text()),
-            text_input(placeholder, value)
-                .on_input(move |s| Message::MetaEdited(f, s))
-                .on_submit(Message::SaveMeta)
-                .padding([7, 10])
-                .size(skin.type_size(Type::Label))
-                .style(skin.input()),
+            label(l),
+            text_input(placeholder, value).on_input(move |s| Message::MetaEdited(f, s)).on_submit(Message::SaveMeta).padding([8, 11]).size(skin.type_size(Type::Label)).width(Length::Fill).style(skin.input()),
         ]
-        .spacing(5)
+        .spacing(6)
+        .width(Length::Fill)
+        .into()
+    };
+    // A themed group: coloured icon and title, then its contents.
+    let group = |glyph: Icon, tint: Color, title: &'a str, body: El<'a>| -> El<'a> {
+        container(
+            column![row![super::icon_tile(skin, glyph, tint, 24.0), text(title).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold))].spacing(10).align_y(Alignment::Center), body]
+                .spacing(skin.sp(1.25)),
+        )
+        .padding(skin.sp(1.5))
+        .width(Length::Fill)
+        .style(skin.well())
         .into()
     };
     let dirty = app.meta_draft != Meta::of(item);
     let d = &app.meta_draft;
 
-    let file_stem = item.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let rename = column![
-        text("File name").size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)).style(skin.muted_text()),
+    let about = column![
+        field("Title", &d.title, &item.display_title(), MetaField::Title),
+        field("Game", &d.game, "Which game is this?", MetaField::Game),
+        field("Tags", &d.tags, "clutch, funny, ranked", MetaField::Tags),
+        field("Notes", &d.notes, "Anything to remember", MetaField::Notes),
         row![
-            text_input("File name", &app.rename_draft)
-                .id(super::RENAME_INPUT)
-                .on_input(Message::RenameDraft)
-                .on_submit(Message::CommitRename)
-                .padding([7, 10])
-                .size(skin.type_size(Type::Label))
-                .style(skin.input()),
-            button(skin, Kind::Secondary, None, "Rename", (app.rename_draft.trim() != file_stem && !app.rename_draft.trim().is_empty()).then_some(Message::CommitRename), Size::Sm),
+            space::horizontal(),
+            button(skin, Kind::Ghost, None, "Revert", dirty.then(|| Message::SelectItem(Some(item.path.clone()))), Size::Sm),
+            button(skin, Kind::Primary, Some(Icon::Check), "Save", dirty.then_some(Message::SaveMeta), Size::Sm),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
     ]
-    .spacing(5);
+    .spacing(skin.sp(1.25));
 
+    let file_stem = item.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut folder_opts = vec!["No folder".to_string()];
     folder_opts.extend(app.folders.iter().cloned());
     let current = item.folder.clone().unwrap_or_else(|| "No folder".into());
     let path = item.path.clone();
-    let folder = column![
-        text("Folder").size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)).style(skin.muted_text()),
-        pick_list(folder_opts, Some(current), move |f| Message::MoveToFolder(path.clone(), (f != "No folder").then_some(f)))
-            .text_size(skin.type_size(Type::Label))
-            .padding([7, 10])
-            .width(Length::Fill)
-            .style(skin.pick())
-            .menu_style(skin.menu()),
+    let file = column![
+        column![
+            label("File name"),
+            row![
+                text_input("File name", &app.rename_draft).id(super::RENAME_INPUT).on_input(Message::RenameDraft).on_submit(Message::CommitRename).padding([8, 11]).size(skin.type_size(Type::Label)).width(Length::Fill).style(skin.input()),
+                button(skin, Kind::Secondary, None, "Rename", (app.rename_draft.trim() != file_stem && !app.rename_draft.trim().is_empty()).then_some(Message::CommitRename), Size::Sm),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6),
+        column![
+            label("Folder"),
+            super::dropdown::pick(skin, &folder_opts, Some(current), move |f| Message::MoveToFolder(path.clone(), (f != "No folder").then_some(f))),
+        ]
+        .spacing(6),
     ]
-    .spacing(5);
+    .spacing(skin.sp(1.25));
 
-    let info_row = |k: &'a str, v: String| -> El<'a> {
-        row![text(k).size(skin.type_size(Type::Caption)).style(skin.muted_text()).width(96), text(v).size(skin.type_size(Type::Caption))].spacing(8).into()
-    };
-    let mut info = column![].spacing(6);
+    // Facts as small tiles, two to a row.
+    let mut facts: Vec<(&str, String)> = Vec::new();
     if let Some(d) = item.duration {
-        info = info.push(info_row("Length", crate::app::fmt_duration(std::time::Duration::from_secs_f64(d))));
+        facts.push(("Length", crate::app::fmt_duration(std::time::Duration::from_secs_f64(d))));
     }
     if item.width > 0 {
-        info = info.push(info_row("Resolution", format!("{}×{}", item.width, item.height)));
+        facts.push(("Resolution", format!("{}×{}", item.width, item.height)));
     }
     if item.is_video() && item.duration.is_some() {
-        info = info.push(info_row("Audio tracks", item.audio_tracks.to_string()));
+        facts.push(("Audio tracks", item.audio_tracks.to_string()));
     }
-    info = info
-        .push(info_row("Size", human_bytes(item.bytes)))
-        .push(info_row("Added", human_age(item.modified)))
-        .push(info_row("Format", item.path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default()));
+    facts.push(("Size", human_bytes(item.bytes)));
+    facts.push(("Format", item.path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default()));
+    facts.push(("Added", human_age(item.modified)));
+    let fact = |(k, v): (&'a str, String)| -> El<'a> {
+        container(column![text(k).size(skin.type_size(Type::Caption) - 0.5).style(skin.faint_text()), text(v).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium))].spacing(2))
+            .padding([8, 10])
+            .width(Length::FillPortion(1))
+            .style(skin.fill(skin.wash(if skin.dark { 0.05 } else { 0.04 }), skin.r_sm()))
+            .into()
+    };
+    let mut fact_rows = Column::new().spacing(6);
+    let mut it = facts.into_iter().peekable();
+    while it.peek().is_some() {
+        let a = it.next().map(fact);
+        let b = it.next().map(fact).unwrap_or_else(|| space::horizontal().width(Length::FillPortion(1)).into());
+        fact_rows = fact_rows.push(row![a.unwrap(), b].spacing(6));
+    }
 
-    let mut actions = column![row![
-        container(button(skin, Kind::Primary, Some(Icon::Play), "Open", Some(Message::OpenPath(item.path.clone())), Size::Md)).width(Length::Fill),
-        icon_button(skin, Icon::FolderOpen, Some(Message::Reveal(item.path.clone()))),
-        icon_button(skin, Icon::Star, Some(Message::ToggleStar(item.path.clone()))),
-        icon_button(skin, Icon::Trash2, Some(Message::TrashItem(item.path.clone()))),
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center)]
-    .spacing(skin.sp(1.0));
+    let mut body = column![].spacing(skin.sp(1.25));
+    body = body
+        .push(group(Icon::Pencil, super::hue::ORANGE, "About", about.into()))
+        .push(group(Icon::Folder, super::hue::BLUE, "File", file.into()))
+        .push(group(Icon::Info, super::hue::PURPLE, "Info", fact_rows.into()));
     if item.is_video() {
         let converting = app.converting.contains(&item.path);
-        let conv = |label: &'a str, t: ConvertTarget| button(skin, Kind::Secondary, None, label, (!converting).then(|| Message::Convert(item.path.clone(), t)), Size::Sm);
-        actions = actions
-            .push(button(skin, Kind::Secondary, Some(Icon::Film), "Add to Editor", Some(Message::OpenInEditor(item.path.clone())), Size::Md))
-            .push(
-                column![
-                    row![overline(skin, "Convert, no re-encode"), space::horizontal(), if converting { badge(skin, "WORKING", skin.accent) } else { space::horizontal().width(0).into() }].align_y(Alignment::Center),
-                    row![conv("MP4", ConvertTarget::Mp4), conv("MP4 share", ConvertTarget::Mp4Share), conv("MOV", ConvertTarget::Mov)].spacing(6),
-                ]
-                .spacing(8),
-            );
+        let conv = |l: &'a str, t: ConvertTarget| button(skin, Kind::Secondary, None, l, (!converting).then(|| Message::Convert(item.path.clone(), t)), Size::Sm);
+        let mut c = column![row![conv("MP4", ConvertTarget::Mp4), conv("MP4 for sharing", ConvertTarget::Mp4Share), conv("MOV", ConvertTarget::Mov)].spacing(6)].spacing(8);
+        c = c.push(text(if converting { "Working on it…" } else { "A copy in another format, made in seconds: the picture and sound are not re-encoded." }).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
+        body = body.push(group(Icon::FileOutput, super::hue::GREEN, "Convert", c.into()));
     }
 
-    let header = row![
-        overline(skin, "Details"),
-        space::horizontal(),
-        more_button(app, MenuTarget::LibraryItem(item.path.clone()), false),
-        icon_button(skin, Icon::X, Some(Message::SelectItem(None))),
-    ]
-    .align_y(Alignment::Center);
-
-    let save = row![
-        space::horizontal(),
-        button(skin, Kind::Ghost, None, "Revert", dirty.then(|| Message::SelectItem(Some(item.path.clone()))), Size::Sm),
-        button(skin, Kind::Primary, Some(Icon::Check), "Save details", dirty.then_some(Message::SaveMeta), Size::Sm),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-
-    let body = column![
-        header,
-        thumb(app, item, (DETAILS_W - 40.0) * 9.0 / 16.0, skin.radius),
-        actions,
-        divider(skin),
-        field("Title", &d.title, item.display_title(), MetaField::Title),
-        field("Game", &d.game, "Which game is this?", MetaField::Game),
-        field("Tags", &d.tags, "clutch, funny, ranked", MetaField::Tags),
-        field("Notes", &d.notes, "Anything to remember", MetaField::Notes),
-        save,
-        divider(skin),
-        rename,
-        folder,
-        divider(skin),
-        info,
-    ]
-    .spacing(skin.sp(1.5));
-
-    container(scrollable(container(body).padding(iced::Padding { right: 16.0, ..Default::default() })).style(skin.scroll()).height(Length::Fill))
-        .padding(skin.sp(2.0))
-        .width(DETAILS_W)
-        .height(Length::Fill)
-        .style(skin.card())
-        .into()
+    body.into()
 }

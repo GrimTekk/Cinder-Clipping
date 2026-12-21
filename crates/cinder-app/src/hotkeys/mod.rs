@@ -125,16 +125,25 @@ pub enum HotkeyMsg {
     Status(HotkeyStatus),
 }
 
-/// The shortcut each action is bound to, from the config.
+/// The shortcut each action is bound to, from the config. Extra clip keys
+/// come last; two with the same length are one action, so only the first
+/// of them counts.
 pub fn bindings(h: &Hotkeys) -> Vec<(Action, String)> {
-    vec![
+    let mut list = vec![
         (Action::SaveClip, h.save_clip.clone()),
         (Action::ToggleRecording, h.toggle_recording.clone()),
         (Action::TogglePause, h.pause_recording.clone()),
         (Action::Screenshot, h.screenshot.clone()),
         (Action::ScreenshotRegion, h.screenshot_region.clone()),
         (Action::ToggleMic, h.toggle_mic.clone()),
-    ]
+    ];
+    for k in &h.extra_clips {
+        let a = Action::SaveClipFor(k.seconds.max(1));
+        if !list.iter().any(|(b, _)| *b == a) {
+            list.push((a, k.keys.clone()));
+        }
+    }
+    list
 }
 
 /// Parsed bindings plus the texts that didn't parse.
@@ -307,5 +316,26 @@ mod tests {
         assert_eq!(match_in_window(&h, &Key::Named(Named::F12), Modifiers::ALT | Modifiers::SHIFT), Some(Action::ScreenshotRegion));
         assert_eq!(match_in_window(&h, &Key::Character("m".into()), Modifiers::ALT), Some(Action::ToggleMic));
         assert_eq!(match_in_window(&h, &Key::Character("m".into()), Modifiers::empty()), None);
+        assert_eq!(match_in_window(&h, &Key::Named(Named::F11), Modifiers::ALT), None);
+    }
+
+    #[test]
+    fn extra_clip_keys_have_their_own_lengths() {
+        use cinder_core::config::ClipKey;
+        let h = Hotkeys {
+            extra_clips: vec![
+                ClipKey { keys: "Ctrl+F10".into(), seconds: 30 },
+                ClipKey { keys: "Shift+F10".into(), seconds: 15 },
+                // Same length again: ignored rather than registered twice.
+                ClipKey { keys: "Ctrl+Shift+F10".into(), seconds: 30 },
+            ],
+            ..Hotkeys::default()
+        };
+        assert_eq!(match_in_window(&h, &Key::Named(Named::F10), Modifiers::CTRL), Some(Action::SaveClipFor(30)));
+        assert_eq!(match_in_window(&h, &Key::Named(Named::F10), Modifiers::SHIFT), Some(Action::SaveClipFor(15)));
+        assert_eq!(match_in_window(&h, &Key::Named(Named::F10), Modifiers::CTRL | Modifiers::SHIFT), None);
+        // Portal ids are unique.
+        let names: std::collections::BTreeSet<String> = bindings(&h).iter().map(|(a, _)| a.name()).collect();
+        assert_eq!(names.len(), bindings(&h).len());
     }
 }

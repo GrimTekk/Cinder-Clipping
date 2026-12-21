@@ -4,7 +4,9 @@ use crate::media::RawVideoFrame;
 use cinder_core::config::ImageFormat;
 use std::path::Path;
 
-fn to_rgba(frame: &RawVideoFrame) -> image::RgbaImage {
+fn to_rgba(frame: &RawVideoFrame, peak_nits: f32) -> image::RgbaImage {
+    // Screenshots are SDR images: 10-bit and HDR screens are converted.
+    let frame = crate::media::color::to_bgrx8(frame, peak_nits);
     let mut img = image::RgbaImage::new(frame.width, frame.height);
     for y in 0..frame.height as usize {
         let row = &frame.data[y * frame.stride..y * frame.stride + frame.width as usize * 4];
@@ -16,11 +18,11 @@ fn to_rgba(frame: &RawVideoFrame) -> image::RgbaImage {
 }
 
 /// Save `frame` to `path`; returns the RGBA image for the clipboard.
-pub fn save(frame: &RawVideoFrame, path: &Path, format: ImageFormat) -> Result<image::RgbaImage, String> {
+pub fn save(frame: &RawVideoFrame, path: &Path, format: ImageFormat, peak_nits: f32) -> Result<image::RgbaImage, String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let img = to_rgba(frame);
+    let img = to_rgba(frame, peak_nits);
     let result = match format {
         ImageFormat::Png => img.save_with_format(path, image::ImageFormat::Png),
         ImageFormat::Webp => img.save_with_format(path, image::ImageFormat::WebP),
@@ -28,6 +30,36 @@ pub fn save(frame: &RawVideoFrame, path: &Path, format: ImageFormat) -> Result<i
     };
     result.map_err(|e| e.to_string())?;
     Ok(img)
+}
+
+/// Put a file on the clipboard as a file (a `text/uri-list`), so it can be
+/// pasted into Discord or a file manager. Served from a background thread,
+/// as on Wayland the owner keeps the clipboard alive.
+pub fn copy_file_to_clipboard(path: &std::path::Path) -> bool {
+    let path = path.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ok = (|| -> Result<(), arboard::Error> {
+            let mut cb = arboard::Clipboard::new()?;
+            #[cfg(target_os = "linux")]
+            {
+                use arboard::SetExtLinux;
+                let _ = tx.send(true);
+                cb.set().wait().file_list(&[path])?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                cb.set().file_list(&[path])?;
+                let _ = tx.send(true);
+            }
+            Ok(())
+        })();
+        if let Err(e) = ok {
+            tracing::warn!("clipboard: {e}");
+            let _ = tx.send(false);
+        }
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false)
 }
 
 /// Put an image on the clipboard. On Wayland the clipboard is served by the
@@ -70,11 +102,11 @@ mod tests {
 
     #[test]
     fn saves_all_formats() {
-        let frame = RawVideoFrame { width: 4, height: 2, stride: 16, data: vec![200; 32].into(), pts_us: 0 };
+        let frame = RawVideoFrame::bgrx(4, 2, 16, vec![200; 32].into(), 0);
         let dir = std::env::temp_dir().join(format!("cinder-shot-{}", std::process::id()));
         for (fmt, ext) in [(ImageFormat::Png, "png"), (ImageFormat::Webp, "webp"), (ImageFormat::Jpg, "jpg")] {
             let p = dir.join(format!("s.{ext}"));
-            save(&frame, &p, fmt).unwrap();
+            save(&frame, &p, fmt, 1000.0).unwrap();
             assert!(std::fs::metadata(&p).unwrap().len() > 0);
         }
         std::fs::remove_dir_all(dir).ok();

@@ -61,13 +61,27 @@ impl WindowWatcher {
                 }
             }
             if let Some(c) = &mut self.wayland {
+                let knows_focus = c.knows_focus();
                 match c.windows() {
                     Some(w) => {
                         // XWayland windows show up in both lists; keep the X11
-                        // copy, which knows the process id.
+                        // copy, which knows the process id. When the Wayland
+                        // list knows focus, it is the authority on it: X11's
+                        // active window goes stale while a native Wayland
+                        // window has focus.
+                        if knows_focus {
+                            for x in out.iter_mut() {
+                                x.focused = false;
+                            }
+                        }
                         for win in w {
-                            if !out.iter().any(|x: &WindowInfo| x.class.eq_ignore_ascii_case(&win.class) && x.title == win.title) {
-                                out.push(win);
+                            match out.iter_mut().find(|x| x.class.eq_ignore_ascii_case(&win.class) && x.title == win.title) {
+                                Some(x) if knows_focus => {
+                                    x.focused = win.focused;
+                                    x.fullscreen |= win.fullscreen;
+                                }
+                                Some(_) => {}
+                                None => out.push(win),
                             }
                         }
                     }
@@ -205,6 +219,11 @@ mod wayland {
             }
             queue.roundtrip(&mut state).ok()?;
             Some(Self { _conn: conn, queue, state })
+        }
+
+        /// The list says which window is focused (wlr; ext lists don't).
+        pub fn knows_focus(&self) -> bool {
+            self.state.wlr.is_some()
         }
 
         pub fn windows(&mut self) -> Option<Vec<WindowInfo>> {

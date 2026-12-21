@@ -33,13 +33,19 @@ pub struct TemplateContext<'a> {
     pub counter: u32,
 }
 
-pub const TOKENS: [&str; 7] = ["{game}", "{date}", "{time}", "{mode}", "{res}", "{fps}", "{n}"];
+pub const TOKENS: [&str; 8] = ["{game}", "{stamp}", "{date}", "{time}", "{mode}", "{res}", "{fps}", "{n}"];
+
+/// The default: short, unique and in time order, e.g. `Java_261218-140834`.
+pub const DEFAULT_TEMPLATE: &str = "{game}_{stamp}";
+/// The long default older versions used; moved to the new one on load.
+pub const OLD_DEFAULT_TEMPLATE: &str = "{game}_{date}_{time}_{mode}";
 
 /// Expand `template` and return a filesystem-safe file stem (no extension).
 pub fn render(template: &str, ctx: &TemplateContext<'_>) -> String {
     let game = ctx.game.map(sanitize).filter(|g| !g.is_empty()).unwrap_or_else(|| "Desktop".into());
     let out = template
         .replace("{game}", &game)
+        .replace("{stamp}", &ctx.when.format("%y%m%d-%H%M%S").to_string())
         .replace("{date}", &ctx.when.format("%Y-%m-%d").to_string())
         .replace("{time}", &ctx.when.format("%H-%M-%S").to_string())
         .replace("{mode}", ctx.kind.as_str())
@@ -83,6 +89,7 @@ mod tests {
     #[test]
     fn renders_default_template() {
         assert_eq!(render("{game}_{date}_{time}_{mode}", &ctx(Some("Deep Rock"))), "Deep Rock_2026-12-15_15-04-09_clip");
+        assert_eq!(render(DEFAULT_TEMPLATE, &ctx(Some("Deep Rock"))), "Deep Rock_261215-150409");
     }
 
     #[test]

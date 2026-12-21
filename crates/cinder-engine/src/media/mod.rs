@@ -5,12 +5,15 @@
 //! counts (audio); the muxer rescales to whatever the container wants.
 
 pub mod audio_enc;
+pub mod color;
 pub mod frame;
+pub mod gpu;
 pub mod mux;
 pub mod player;
 pub mod preview_audio;
 pub mod probe;
 pub mod render;
+pub mod share;
 pub mod thumbs;
 pub mod video_enc;
 
@@ -54,7 +57,8 @@ impl std::fmt::Debug for StreamInfo {
     }
 }
 
-/// One captured video frame in CPU memory, 4 bytes per pixel (BGRx).
+/// One captured video frame in CPU memory, 4 bytes per pixel: BGRx, or
+/// packed 10-bit RGB (see [`color::FrameFormat`]).
 ///
 /// The bytes live in a recycled [`frame::FrameBuf`], and frames travel
 /// between threads behind an `Arc`, so the encoder, screenshots and the live
@@ -66,6 +70,19 @@ pub struct RawVideoFrame {
     pub stride: usize,
     pub data: frame::FrameBuf,
     pub pts_us: i64,
+    pub format: color::FrameFormat,
+    pub color: color::SourceColor,
+    /// The same frame already converted on the GPU (NV12 at the recording
+    /// size), when the screen is shared as a DMA-BUF. `data` is then empty
+    /// unless a CPU copy was asked for (screenshots).
+    pub gpu: Option<std::sync::Arc<gpu::GpuFrame>>,
+}
+
+impl RawVideoFrame {
+    /// An 8-bit SDR BGRx frame (the usual case).
+    pub fn bgrx(width: u32, height: u32, stride: usize, data: frame::FrameBuf, pts_us: i64) -> Self {
+        Self { width, height, stride, data, pts_us, format: color::FrameFormat::Bgrx, color: color::SourceColor::Sdr, gpu: None }
+    }
 }
 
 impl From<Vec<u8>> for frame::FrameBuf {

@@ -1,307 +1,394 @@
-//! Home: the live dashboard. A preview of what is being captured with the
-//! main controls under it, the buffer, game and audio at a glance, and the
-//! latest captures.
+//! Home: the latest clip large with the next few beside it, the capture
+//! state as a row of tiles, then the shortcuts and folders. Calm at rest:
+//! nothing here moves unless something is happening.
 
-use super::{
-    badge, button, card, card_titled, icon, meter, overline, page_header, progress_bar, status_dot, status_line, switch, El, Kind,
-    Size,
-};
-use crate::app::{edit, fmt_duration, Cinder, Message, Tab};
+use super::{button, hue, icon, icon_tile, status_dot, status_line, El, Kind, Size};
+use crate::app::{fmt_duration, Cinder, Message, Tab};
 use crate::icons::Icon;
-use crate::library::{human_age, human_bytes, LibraryItem, Totals};
+use crate::library::{human_bytes, LibraryItem};
 use crate::style::{Skin, Type};
 use crate::widgets::pressable;
 use cinder_core::cleanup::MediaKind;
-use cinder_core::config::GameAction;
 use cinder_core::ipc::Action;
 use cinder_engine::{RecordingState, ScreenshotKind};
 use iced::font::Weight;
-use iced::widget::{column, container, responsive, row, scrollable, space, stack, text, Row};
+use iced::widget::{column, container, responsive, row, scrollable, space, text, Column, Row};
 use iced::{Alignment, Color, Length};
 
-/// Below this width the side column moves under the preview.
-const STACK_BELOW: f32 = 1240.0;
+/// Below this width the latest clips stack under the featured one.
+const STACK_BELOW: f32 = 1180.0;
 
 pub fn view(app: &Cinder) -> El<'_> {
     let skin = app.skin;
-    let (color, headline, detail) = status_line(app);
-    let sub = row![
-        status_dot(skin, color, 7.0),
-        text(headline).size(skin.type_size(Type::Body) - 0.5).font(skin.weight(Weight::Medium)),
-        text("·").style(skin.faint_text()),
-        text(detail).size(skin.type_size(Type::Body) - 0.5).style(skin.muted_text()),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let shots = row![
-        button(skin, Kind::Secondary, Some(Icon::Camera), "Screenshot", Some(Message::Screenshot(ScreenshotKind::Monitor)), Size::Md),
-        button(skin, Kind::Quiet, Some(Icon::Scan), "Region", Some(Message::Screenshot(ScreenshotKind::Region)), Size::Md),
-        button(skin, Kind::Quiet, Some(Icon::AppWindow), "Window", Some(Message::Screenshot(ScreenshotKind::Window)), Size::Md),
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center);
-    let header = page_header(skin, "Home", sub, vec![shots.into()]);
-
-    let side = column![buffer_card(app), game_card(app), audio_card(app)].spacing(skin.sp(2.0));
-    let top: El<'_> = if app.window_width < STACK_BELOW {
-        column![hero(app), row![column![buffer_card(app), game_card(app)].spacing(skin.sp(2.0)).width(Length::FillPortion(1)), container(audio_card(app)).width(Length::FillPortion(1))].spacing(skin.sp(2.0))]
-            .spacing(skin.sp(2.0))
-            .into()
-    } else {
-        row![container(hero(app)).width(Length::FillPortion(13)), container(side).width(Length::FillPortion(7))].spacing(skin.sp(2.0)).into()
-    };
-
-    scrollable(column![header, top, recent(app)].spacing(skin.sp(2.5)).padding(iced::Padding { right: 12.0, ..Default::default() }))
-        .style(skin.scroll())
-        .height(Length::Fill)
-        .into()
+    let body = column![header(app), clips(app), tiles(app), lower(app)].spacing(skin.sp(3.0));
+    scrollable(body.padding(iced::Padding { right: 12.0, bottom: 12.0, ..Default::default() })).style(skin.scroll()).height(Length::Fill).into()
 }
 
-/// The preview and the main controls.
-fn hero(app: &Cinder) -> El<'_> {
+/// "Recent clips", a way to all of them, and the big Save button.
+fn header(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let s = &app.status;
-    let recording = s.recording != RecordingState::Idle;
+    let (color, headline, detail) = status_line(app);
+    let title = column![
+        row![
+            text("Recent clips").size(skin.type_size(Type::Display) + 8.0).font(skin.type_font(Type::Title)).line_height(1.0),
+            pressable(row![text("See all").size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)), icon(Icon::ChevronRight, 14.0, skin.text)].spacing(4).align_y(Alignment::Center))
+                .on_press(Message::SelectTab(Tab::Clips))
+                .padding([7.0, 14.0])
+                .speed(skin.motion)
+                .style(skin.chip_i()),
+        ]
+        .spacing(skin.sp(2.0))
+        .align_y(Alignment::Center),
+        row![
+            status_dot(skin, color, 7.0),
+            text(headline).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)),
+            text("·").style(skin.faint_text()),
+            text(detail).size(skin.type_size(Type::Label)).style(skin.muted_text()),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(skin.sp(1.0))
+    .width(Length::Fill);
 
-    let preview = responsive(move |size| {
-        let h = (size.width * 9.0 / 16.0).min(520.0);
-        let media: El<'_> = match &app.preview {
-            // Drawn straight from a GPU texture at the preview's real size.
-            Some(frame) => crate::video::surface(crate::video::Surface::HomePreview, frame.clone()),
-            None => container(
+    // The one action that matters most, with its key.
+    let secs = app.config.capture.clip_length();
+    let what = if app.config.capture.clip_seconds.is_some() { format!("Save last {}", fmt_duration(std::time::Duration::from_secs(secs as u64))) } else { "Save the buffer".into() };
+    let key = app.config.hotkeys.save_clip.trim().to_string();
+    let mut save = row![
+        container(icon(Icon::History, 18.0, skin.on_accent)).padding(9).style(skin.fill(Color { a: 0.18, ..Color::BLACK }, 999.0)),
+        column![
+            text(what).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Semibold)).style(Skin::colored(skin.on_accent)),
+            text(if s.replay_enabled { "From the replay buffer" } else { "Turn the replay buffer on first" }).size(skin.type_size(Type::Caption)).style(Skin::colored(Color { a: 0.75, ..skin.on_accent })),
+        ]
+        .spacing(1),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    if !key.is_empty() {
+        save = save.push(container(text(key).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Bold)).style(Skin::colored(skin.on_accent))).padding([4, 8]).style(skin.fill(Color { a: 0.2, ..Color::BLACK }, skin.r_sm())));
+    }
+    let save = pressable(save).on_press_maybe(s.replay_enabled.then_some(Message::Run(Action::SaveClip))).padding([10.0, 18.0]).speed(skin.motion).style(skin.primary_pill_i());
+    let shot = super::tooltip_key(skin, round(skin, Icon::Camera, Some(Message::Screenshot(ScreenshotKind::Monitor))), "Screenshot", "");
+    let region = super::tooltip_key(skin, round(skin, Icon::Scan, Some(Message::Screenshot(ScreenshotKind::Region))), "Screenshot a region", "");
+    row![title, row![save, shot, region].spacing(10).align_y(Alignment::Center)].spacing(skin.sp(2.0)).align_y(Alignment::Center).into()
+}
+
+/// A round icon button, as next to the Save pill.
+fn round(skin: Skin, glyph: Icon, msg: Option<Message>) -> El<'static> {
+    pressable(container(icon(glyph, 18.0, skin.text)).center_x(24).center_y(24)).on_press_maybe(msg).padding(14.0).speed(skin.motion).style(skin.round_i()).into()
+}
+
+/// The newest video large, the next three beside it.
+fn clips(app: &Cinder) -> El<'_> {
+    let skin = app.skin;
+    let videos: Vec<&LibraryItem> = app.library.iter().filter(|i| i.is_video()).take(4).collect();
+    let Some((first, rest)) = videos.split_first() else {
+        return container(
+            row![
+                icon_tile(skin, Icon::Film, hue::BLUE, 44.0),
                 column![
-                    super::brand_glyph(44.0),
-                    text(match s.capture {
-                        cinder_engine::CaptureState::Starting => "Waiting for your desktop to share the screen",
-                        cinder_engine::CaptureState::Paused => "Capture is paused. Turn the replay buffer on to resume",
-                        _ if s.replay_enabled => "Waiting for the first frame",
-                        _ => "Preview appears while Cinder is capturing",
-                    })
-                        .size(skin.type_size(Type::Caption))
-                        .style(skin.muted_text()),
+                    text("No clips yet").size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)),
+                    text(format!(
+                        "Play something and press {} to keep the last moments. They land here.",
+                        if app.config.hotkeys.save_clip.trim().is_empty() { "Save clip".to_string() } else { app.config.hotkeys.save_clip.clone() }
+                    ))
+                    .size(skin.type_size(Type::Body) - 0.5)
+                    .style(skin.muted_text()),
                 ]
-                .spacing(12)
+                .spacing(4),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+        )
+        .padding(skin.sp(3.0))
+        .width(Length::Fill)
+        .style(skin.card())
+        .into();
+    };
+    let first: &LibraryItem = first;
+    let rest: Vec<&LibraryItem> = rest.to_vec();
+    let stacked = app.window_width < STACK_BELOW;
+    responsive(move |size| {
+        let gap = skin.sp(2.0);
+        let big_w = if stacked { size.width } else { size.width * 0.58 };
+        let big_h = (big_w * 9.0 / 16.0).min(440.0);
+        let big = featured(app, first, big_h);
+        let mut list = Column::with_children(rest.iter().map(|i| side_clip(app, i))).spacing(gap * 0.6);
+        // Room left beside the newest clip: say what will fill it.
+        if rest.len() < 3 && !stacked {
+            let tip = container(
+                column![
+                    icon(Icon::History, 20.0, skin.muted),
+                    text(if rest.is_empty() { "Your next clips line up here" } else { "More clips line up here" }).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)),
+                    text("The newest is always the big one; the three before it sit beside it.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+                ]
+                .spacing(6)
                 .align_x(Alignment::Center),
             )
-            .center(Length::Fill)
-            .into(),
+            .center_x(Length::Fill)
+            .padding(skin.sp(3.0))
+            .width(Length::Fill)
+            .style(skin.well());
+            list = list.push(tip);
+        }
+        let r: El<'_> = if stacked {
+            column![big, list].spacing(gap).into()
+        } else {
+            row![container(big).width(Length::FillPortion(58)), container(list).width(Length::FillPortion(42))].spacing(gap).into()
         };
-        let framed = container(media).width(Length::Fill).height(h).clip(true).style(skin.media(skin.radius));
-        stack![framed, preview_overlay(app)].into()
+        r
     })
-    .height(Length::Shrink);
-
-    let save = button(skin, Kind::Primary, Some(Icon::History), "Save clip", s.replay_enabled.then_some(Message::Run(Action::SaveClip)), Size::Lg);
-    let rec = if recording {
-        button(skin, Kind::Danger, Some(Icon::Square), "Stop", Some(Message::Run(Action::ToggleRecording)), Size::Lg)
-    } else {
-        button(skin, Kind::Secondary, Some(Icon::CircleDot), "Record", Some(Message::Run(Action::ToggleRecording)), Size::Lg)
-    };
-    let pause = button(
-        skin,
-        Kind::Secondary,
-        Some(if s.recording == RecordingState::Paused { Icon::Play } else { Icon::Pause }),
-        "",
-        recording.then_some(Message::Run(Action::TogglePause)),
-        Size::Lg,
-    );
-    let hk = &app.config.hotkeys;
-    let hint = text(format!("{}  save  ·  {}  record", hk.save_clip, hk.toggle_recording)).size(skin.type_size(Type::Caption)).style(skin.faint_text());
-    let controls = row![save, rec, pause, space::horizontal(), hint].spacing(skin.sp(1.0)).align_y(Alignment::Center);
-
-    card(skin, column![preview, controls].spacing(skin.sp(2.0)))
+    .height(Length::Shrink)
+    .into()
 }
 
-/// Badges drawn over the preview.
-fn preview_overlay(app: &Cinder) -> El<'_> {
+fn featured<'a>(app: &'a Cinder, item: &'a LibraryItem, h: f32) -> El<'a> {
     let skin = app.skin;
-    let s = &app.status;
-    let pulse = crate::app::pulse(app.now);
-    let state_chip: El<'_> = match s.recording {
-        RecordingState::Recording => chip_on_media(skin, Some(Color { a: 0.5 + 0.5 * pulse, ..skin.recording }), format!("REC  {}", fmt_duration(s.recording_elapsed))),
-        RecordingState::Paused => chip_on_media(skin, Some(skin.warning), format!("PAUSED  {}", fmt_duration(s.recording_elapsed))),
-        RecordingState::Idle if s.replay_enabled => chip_on_media(skin, Some(skin.success), format!("REPLAY  {}", fmt_duration(crate::app::buffer_shown(s)))),
-        RecordingState::Idle => chip_on_media(skin, None, "IDLE".into()),
-    };
-    let mut specs = Row::new().spacing(6);
-    if s.resolution.0 > 0 {
-        specs = specs.push(chip_on_media(skin, None, format!("{}×{}", s.resolution.0, s.resolution.1)));
-        specs = specs.push(chip_on_media(skin, None, format!("{} FPS", s.fps)));
+    let mut meta = vec![item.short_date()];
+    if item.width > 0 {
+        meta.push(format!("{}×{}", item.width, item.height));
     }
-    if !s.encoder.is_empty() {
-        specs = specs.push(chip_on_media(skin, None, s.encoder.to_uppercase()));
-    }
-    let mut top = row![state_chip, space::horizontal()].align_y(Alignment::Center);
-    if !app.config.audio.mic_enabled || s.mic_muted {
-        top = top.push(container(icon(Icon::MicOff, 14.0, Color::WHITE)).padding(6).style(skin.scrim_badge()));
-    }
-    container(column![top, space::vertical(), specs]).padding(12).width(Length::Fill).height(Length::Fill).into()
-}
-
-fn chip_on_media<'a>(skin: Skin, dot: Option<Color>, label: String) -> El<'a> {
-    let mut r = Row::new().spacing(6).align_y(Alignment::Center);
-    if let Some(c) = dot {
-        r = r.push(status_dot(skin, c, 7.0));
-    }
-    r = r.push(text(label).size(skin.type_size(Type::Overline) + 0.5).font(skin.mono()).style(Skin::colored(Color::WHITE)));
-    container(r).padding([4, 8]).style(skin.scrim_badge()).into()
-}
-
-fn buffer_card(app: &Cinder) -> El<'_> {
-    let skin = app.skin;
-    let s = &app.status;
-    let on = s.replay_enabled;
-    let shown = crate::app::buffer_shown(s);
-    let frac = if s.buffer_target.is_zero() { 0.0 } else { shown.as_secs_f32() / s.buffer_target.as_secs_f32() };
-    let big = row![
-        text(fmt_duration(shown)).size(skin.type_size(Type::Display)).font(skin.weight(Weight::Semibold)).line_height(1.0),
-        text(format!("/ {}", fmt_duration(s.buffer_target))).size(skin.type_size(Type::Body)).style(skin.muted_text()),
+    meta.push(human_bytes(item.bytes));
+    let game = if item.game.is_empty() { kind_name(item).to_string() } else { item.game.clone() };
+    // Fill width: a button otherwise shrinks to the picture's own size.
+    let pic = pressable(super::library::thumb(app, item, h, skin.radius)).on_press(play(&item.path)).padding(0.0).width(Length::Fill).speed(skin.motion).style(skin.media_i());
+    let info = row![
+        column![
+            text(game).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)).style(Skin::colored(hue::of(&item.game))),
+            text(item.display_title()).size(skin.type_size(Type::Title)).font(skin.type_font(Type::Title)).wrapping(iced::widget::text::Wrapping::None),
+            text(meta.join(" · ")).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+        ]
+        .spacing(4)
+        .width(Length::Fill)
+        .clip(true),
+        actions(app, item, true),
     ]
-    .spacing(8)
-    .align_y(Alignment::End);
-    let facts = row![
-        text(if s.buffer_disk_bytes > 0 { format!("Buffer {} in RAM · {} on disk", human_bytes(s.buffer_bytes), human_bytes(s.buffer_disk_bytes)) } else { format!("Buffer {} in RAM", human_bytes(s.buffer_bytes)) })
-            .size(skin.type_size(Type::Caption))
-            .style(skin.muted_text()),
-        space::horizontal(),
-        text(if on && s.buffer_full { "Full · oldest drops off" } else if on { "Filling" } else { "Paused" })
-            .size(skin.type_size(Type::Caption))
-            .style(skin.muted_text()),
-    ];
-    let total = (s.app_memory > 0).then(|| {
-        text(format!("Cinder is using {} of memory in total", human_bytes(s.app_memory))).size(skin.type_size(Type::Caption)).style(skin.faint_text())
-    });
-    let toggle = switch(skin, on, |_| Message::Run(Action::ToggleReplay));
-    let mut body = column![big, progress_bar(skin, if on { frac } else { 0.0 }, 6.0), facts].spacing(skin.sp(1.25));
-    if let Some(t) = total {
-        body = body.push(t);
-    }
-    card_titled(skin, "Replay buffer", Some(toggle), body)
+    .spacing(12)
+    .align_y(Alignment::Center);
+    let card = column![pic, container(info).padding([skin.sp(1.5), skin.sp(2.0)])].spacing(0);
+    let tile = container(card).width(Length::Fill).clip(true).style(skin.card());
+    super::menu::with_menu(tile, super::menu::MenuTarget::LibraryItem(item.path.clone()))
 }
 
-fn game_card(app: &Cinder) -> El<'_> {
+fn side_clip<'a>(app: &'a Cinder, item: &'a LibraryItem) -> El<'a> {
+    let skin = app.skin;
+    let mut meta = vec![item.short_date()];
+    meta.push(human_bytes(item.bytes));
+    let pic = container(super::library::thumb(app, item, 112.0, skin.radius)).width(200);
+    let mut words = column![
+        text(item.display_title()).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Semibold)).wrapping(iced::widget::text::Wrapping::None),
+        text(meta.join(" · ")).size(skin.type_size(Type::Caption)).style(skin.muted_text()).wrapping(iced::widget::text::Wrapping::None),
+    ]
+    .spacing(3);
+    if !item.game.is_empty() && !item.display_title().eq_ignore_ascii_case(&item.game) {
+        words = words.push(text(item.game.clone()).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)).style(Skin::colored(hue::of(&item.game))));
+    }
+    let body = row![pic, column![words, actions(app, item, false)].spacing(10).width(Length::Fill).clip(true)].spacing(skin.sp(1.5)).align_y(Alignment::Center);
+    let tile = pressable(body).on_press(Message::SelectItem(Some(item.path.clone()))).padding(6.0).width(Length::Fill).speed(skin.motion).style(skin.row_i());
+    super::menu::with_menu(tile, super::menu::MenuTarget::LibraryItem(item.path.clone()))
+}
+
+/// Edit, open, show, trash: the same small row everywhere on Home.
+fn actions<'a>(app: &'a Cinder, item: &'a LibraryItem, big: bool) -> El<'a> {
+    let skin = app.skin;
+    let p = &item.path;
+    let b = |glyph: Icon, what: &'a str, msg: Message| super::tooltip_key(skin, super::icon_button(skin, glyph, Some(msg)), what, "");
+    let mut r = Row::new().spacing(2).align_y(Alignment::Center);
+    r = r.push(b(Icon::Scissors, "Edit in the Editor", Message::OpenInEditor(p.clone())));
+    if big {
+        r = r.push(button(skin, Kind::Primary, Some(Icon::Play), "Play", Some(play(p)), Size::Md));
+    } else {
+        r = r.push(b(Icon::Play, "Play", play(p)));
+    }
+    r = r.push(b(Icon::Star, if item.starred { "Remove from Favourites" } else { "Add to Favourites" }, Message::ToggleStar(p.clone())));
+    r = r.push(b(Icon::FolderOpen, "Show in folder", Message::Reveal(p.clone())));
+    r = r.push(b(Icon::Trash2, "Move to trash", Message::TrashItem(p.clone())));
+    r.into()
+}
+
+fn kind_name(item: &LibraryItem) -> &'static str {
+    match item.kind {
+        MediaKind::Session => "Session",
+        MediaKind::Screenshot => "Screenshot",
+        _ => "Clip",
+    }
+}
+
+/// Replay, mic, game, recording: on or off at a glance, a click to change.
+fn tiles(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let s = &app.status;
-    let detection = app.config.games.detection_enabled;
-    let body: El<'_> = match (&s.game, detection) {
-        (Some(g), _) => {
-            let rule = app.config.games.rules.iter().find(|r| r.name.eq_ignore_ascii_case(g)).map(|r| r.action).unwrap_or(app.config.games.default_action);
-            let (label, color) = match rule {
-                GameAction::AutoRecord => ("Recording the session", skin.recording),
-                GameAction::BufferOnly => ("Replay buffer only", skin.success),
-                GameAction::Ignore => ("Ignored", skin.muted),
-            };
-            row![
-                container(icon(Icon::Gamepad2, 20.0, skin.accent)).padding(10).style(skin.fill(skin.soft(skin.accent, 0.12), skin.radius)),
-                column![text(g.clone()).size(skin.type_size(Type::Heading)).font(skin.weight(Weight::Semibold)), badge(skin, label, color)].spacing(6),
+    let a = &app.config.audio;
+    let tile = |glyph: Icon, tint: Color, title: String, sub: String, on: bool, msg: Option<Message>| -> El<'_> {
+        let body = row![
+            icon(glyph, 18.0, if on { tint } else { skin.muted }),
+            column![
+                text(title).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)).wrapping(iced::widget::text::Wrapping::None),
+                text(sub).size(skin.type_size(Type::Caption)).style(skin.muted_text()).wrapping(iced::widget::text::Wrapping::None),
             ]
+            .spacing(1)
+            .width(Length::Fill)
+            .clip(true),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        pressable(body)
+            .on_press_maybe(msg)
+            .selected(on)
+            .padding([14.0, 16.0])
+            .width(Length::FillPortion(1))
+            .speed(skin.motion)
+            .style(skin.status_tile_i(tint))
+            .into()
+    };
+    let buffer = crate::app::buffer_shown(s);
+    let replay = tile(
+        Icon::History,
+        hue::GREEN,
+        "Replay buffer".into(),
+        if s.replay_enabled { format!("{} of {} · {} RAM", fmt_duration(buffer), fmt_duration(s.buffer_target), human_bytes(s.buffer_bytes)) } else { "Off".into() },
+        s.replay_enabled,
+        Some(Message::Run(Action::ToggleReplay)),
+    );
+    let mic_on = a.mic_enabled && !s.mic_muted;
+    let mic = tile(
+        if mic_on { Icon::Mic } else { Icon::MicOff },
+        hue::BLUE,
+        "Microphone".into(),
+        if !a.mic_enabled { "Not recorded".into() } else if s.mic_muted { "Muted".into() } else { "On".into() },
+        mic_on,
+        Some(if a.mic_enabled { Message::Run(Action::ToggleMic) } else { crate::app::edit(|c| c.audio.mic_enabled = true) }),
+    );
+    let game = tile(
+        Icon::Gamepad2,
+        hue::PURPLE,
+        s.game.clone().unwrap_or_else(|| "No game".into()),
+        if s.game.is_some() { "Playing now".into() } else if app.config.games.detection_enabled { "Waiting for one to start".into() } else { "Detection is off".into() },
+        s.game.is_some(),
+        Some(Message::OpenGamesSettings),
+    );
+    let recording = s.recording != RecordingState::Idle;
+    let rec = tile(
+        if recording { Icon::Square } else { Icon::CircleDot },
+        hue::RED,
+        match s.recording {
+            RecordingState::Recording => format!("Recording {}", fmt_duration(s.recording_elapsed)),
+            RecordingState::Paused => format!("Paused {}", fmt_duration(s.recording_elapsed)),
+            RecordingState::Idle => "Record".into(),
+        },
+        if recording { "Click to stop".into() } else { "A whole session".into() },
+        recording,
+        Some(Message::Run(Action::ToggleRecording)),
+    );
+    let screen = s.screen.clone().unwrap_or_else(|| if s.resolution.0 > 0 { format!("{}×{}", s.resolution.0, s.resolution.1) } else { "Not sharing".into() });
+    let capture = tile(
+        Icon::Monitor,
+        hue::ORANGE,
+        "Capturing".into(),
+        if s.resolution.0 > 0 { format!("{screen} · {} fps", s.fps) } else { screen },
+        s.resolution.0 > 0,
+        Some(Message::SelectTab(Tab::Settings)),
+    );
+    if app.window_width < STACK_BELOW {
+        column![row![replay, mic, game].spacing(skin.sp(1.0)), row![rec, capture].spacing(skin.sp(1.0))].spacing(skin.sp(1.0)).into()
+    } else {
+        row![replay, mic, game, rec, capture].spacing(skin.sp(1.0)).into()
+    }
+}
+
+/// Shortcuts on the left, folders on the right.
+fn lower(app: &Cinder) -> El<'_> {
+    let skin = app.skin;
+    let shortcuts = shortcuts(app);
+    let folders = folders(app);
+    if app.window_width < STACK_BELOW {
+        column![shortcuts, folders].spacing(skin.sp(3.0)).into()
+    } else {
+        row![container(shortcuts).width(Length::FillPortion(1)), container(folders).width(Length::FillPortion(1))].spacing(skin.sp(3.0)).into()
+    }
+}
+
+fn section_title<'a>(skin: Skin, title: &'a str, trailing: Option<El<'a>>) -> El<'a> {
+    let mut r = row![text(title).size(skin.type_size(Type::Title)).font(skin.type_font(Type::Title)).width(Length::Fill)].align_y(Alignment::Center);
+    if let Some(t) = trailing {
+        r = r.push(t);
+    }
+    r.into()
+}
+
+fn shortcuts(app: &Cinder) -> El<'_> {
+    let skin = app.skin;
+    let h = &app.config.hotkeys;
+    let list: Vec<(Icon, Color, &str, &String)> = vec![
+        (Icon::History, hue::GREEN, "Save clip", &h.save_clip),
+        (Icon::CircleDot, hue::RED, "Start / stop recording", &h.toggle_recording),
+        (Icon::Camera, hue::ORANGE, "Screenshot", &h.screenshot),
+        (Icon::Scan, hue::YELLOW, "Screenshot a region", &h.screenshot_region),
+        (Icon::Mic, hue::BLUE, "Mute / unmute mic", &h.toggle_mic),
+    ];
+    let row_of = |(glyph, tint, name, keys): (Icon, Color, &'static str, &String)| -> El<'_> {
+        row![icon_tile(skin, glyph, tint, 30.0), text(name).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).width(Length::Fill), super::settings::keycaps(skin, keys)]
             .spacing(12)
             .align_y(Alignment::Center)
             .into()
+    };
+    let mut col = Column::new().spacing(skin.sp(1.25));
+    for (i, r) in list.into_iter().enumerate() {
+        if i > 0 {
+            col = col.push(super::divider(skin));
         }
-        (None, true) => row![
-            container(icon(Icon::Gamepad2, 20.0, skin.muted)).padding(10).style(skin.fill(skin.wash(0.05), skin.radius)),
-            column![
-                text("No game running").size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)),
-                text("Steam, Proton, Wine, Flatpak and installed games are picked up automatically.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+        col = col.push(row_of(r));
+    }
+    let edit = button(skin, Kind::Ghost, Some(Icon::Pencil), "Change", Some(Message::OpenHotkeySettings), Size::Sm);
+    column![section_title(skin, "Shortcuts", Some(edit)), container(col).padding(skin.sp(2.0)).width(Length::Fill).style(skin.card())].spacing(skin.sp(1.5)).into()
+}
+
+fn folders(app: &Cinder) -> El<'_> {
+    let skin = app.skin;
+    let mut entries: Vec<(Icon, Color, String, usize, Message)> = Vec::new();
+    let starred = app.library.iter().filter(|i| i.starred).count();
+    entries.push((Icon::Star, hue::YELLOW, "Favourites".into(), starred, Message::SetLibraryFilter(crate::app::LibraryFilter::Starred)));
+    for f in app.folders.iter().take(7) {
+        let n = app.library.iter().filter(|i| i.folder.as_ref() == Some(f)).count();
+        let game = app.library.iter().any(|i| i.folder.as_ref() == Some(f) && i.game.eq_ignore_ascii_case(f));
+        entries.push((if game { Icon::Gamepad2 } else { Icon::Folder }, super::library::folder_color(app, f), f.clone(), n, Message::SetLibraryFolder(Some(f.clone()))));
+    }
+    let tile = |(glyph, tint, name, n, msg): (Icon, Color, String, usize, Message)| -> El<'_> {
+        pressable(
+            row![
+                icon_tile(skin, glyph, tint, 34.0),
+                column![
+                    text(name).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)).wrapping(iced::widget::text::Wrapping::None),
+                    text(if n == 1 { "1 capture".to_string() } else { format!("{n} captures") }).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+                ]
+                .spacing(1)
+                .width(Length::Fill)
+                .clip(true),
             ]
-            .spacing(2),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .into(),
-        (None, false) => row![
-            text("Game detection is off.").size(skin.type_size(Type::Body)).style(skin.muted_text()).width(Length::Fill),
-            button(skin, Kind::Secondary, None, "Turn on", Some(edit(|c| c.games.detection_enabled = true)), Size::Sm),
-        ]
-        .align_y(Alignment::Center)
-        .into(),
-    };
-    let manage = button(skin, Kind::Ghost, None, "Rules", Some(Message::OpenGamesSettings), Size::Sm);
-    card_titled(skin, "Game", Some(manage), body)
-}
-
-fn audio_card(app: &Cinder) -> El<'_> {
-    let skin = app.skin;
-    let a = &app.config.audio;
-    let m = &app.meters;
-    let mic_on = a.mic_enabled && !app.status.mic_muted;
-    let meters = column![
-        meter(skin, "Master", &m[0], a.master_enabled),
-        meter(skin, "Game", &m[1], true),
-        meter(skin, "Mic", &m[2], mic_on),
-        meter(skin, "Comms", &m[3], a.comms_enabled),
-    ]
-    .spacing(skin.sp(1.0));
-    let mic = pressable(
-        row![icon(if mic_on { Icon::Mic } else { Icon::MicOff }, 15.0, if mic_on { skin.accent } else { skin.muted }), text(if mic_on { "Mic on" } else { "Mic off" }).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium))]
-            .spacing(6)
+            .spacing(12)
             .align_y(Alignment::Center),
-    )
-    .on_press(if a.mic_enabled { Message::Run(Action::ToggleMic) } else { edit(|c| c.audio.mic_enabled = true) })
-    .selected(mic_on)
-    .padding([5.0, 10.0])
-    .speed(skin.motion)
-    .style(skin.chip_i());
-    card_titled(skin, "Audio", Some(mic.into()), meters)
-}
-
-/// The latest captures, as a strip of thumbnails.
-fn recent(app: &Cinder) -> El<'_> {
-    let skin = app.skin;
-    let totals = Totals::of(&app.library);
-    let summary = text(format!("{} captures · {}", totals.count(), human_bytes(totals.total_bytes()))).size(skin.type_size(Type::Caption)).style(skin.muted_text());
-    let all = button(skin, Kind::Ghost, Some(Icon::ChevronRight), "Library", Some(Message::SelectTab(Tab::Library)), Size::Sm);
-    let items: Vec<&LibraryItem> = app.library.iter().take(5).collect();
-    let body: El<'_> = if items.is_empty() {
-        row![
-            container(icon(Icon::Film, 18.0, skin.muted)).padding(10).style(skin.fill(skin.wash(0.05), skin.radius)),
-            text("Your clips, recordings and screenshots will show up here.").size(skin.type_size(Type::Body) - 0.5).style(skin.muted_text()),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .into()
-    } else {
-        let mut r = Row::with_children(items.into_iter().map(|i| recent_tile(app, i))).spacing(skin.sp(1.5));
-        for _ in app.library.len().min(5)..5 {
-            r = r.push(space::horizontal().width(Length::FillPortion(1)));
-        }
-        r.into()
-    };
-    card(skin, column![row![column![overline(skin, "Recent"), summary].spacing(4).width(Length::Fill), all].align_y(Alignment::Center), body].spacing(skin.sp(1.75)))
-}
-
-fn recent_tile<'a>(app: &'a Cinder, item: &'a LibraryItem) -> El<'a> {
-    let skin = app.skin;
-    let thumb = super::library::thumb(app, item, 96.0, skin.radius);
-    let kind = match item.kind {
-        MediaKind::Clip => "Clip",
-        MediaKind::Session => "Session",
-        MediaKind::Screenshot => "Screenshot",
-        MediaKind::BufferTemp => "Temp",
-    };
-    let body = column![
-        thumb,
-        column![
-            container(text(item.display_title().to_string()).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).clip(true),
-            text(format!("{kind} · {}", human_age(item.modified))).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
-        ]
-        .spacing(2)
-        .padding([0, 4]),
-    ]
-    .spacing(8);
-    let path = item.path.clone();
-    let tile = pressable(body)
-        .on_press(Message::OpenInLibrary(path))
-        .padding(4)
+        )
+        .on_press(msg)
+        .padding([12.0, 14.0])
         .width(Length::FillPortion(1))
         .speed(skin.motion)
-        .style(move |i| {
-            let mut s = skin.row_i()(i);
-            s.border.radius = skin.r_lg().into();
-            s
-        });
-    container(super::menu::with_menu(tile, super::menu::MenuTarget::LibraryItem(item.path.clone()))).width(Length::FillPortion(1)).into()
+        .style(skin.tile_i())
+        .into()
+    };
+    let mut grid = Column::new().spacing(skin.sp(1.0));
+    let mut it = entries.into_iter().map(tile).peekable();
+    while it.peek().is_some() {
+        let a = it.next().unwrap();
+        let b = it.next().unwrap_or_else(|| space::horizontal().width(Length::FillPortion(1)).into());
+        grid = grid.push(row![a, b].spacing(skin.sp(1.0)));
+    }
+    let all = button(skin, Kind::Ghost, Some(Icon::ChevronRight), "All clips", Some(Message::SelectTab(Tab::Clips)), Size::Sm);
+    column![section_title(skin, "Folders", Some(all)), grid].spacing(skin.sp(1.5)).into()
 }
 
+/// Play a clip in Cinder's own player.
+fn play(p: &std::path::Path) -> Message {
+    Message::View(crate::viewer::ViewMsg::OpenWith(p.to_path_buf(), crate::viewer::Pane::Play))
+}

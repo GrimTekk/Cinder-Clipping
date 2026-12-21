@@ -69,6 +69,24 @@ fn renders_a_timeline() {
         assert_eq!(info.audio_tracks, if audio == AudioMode::Tracks { 2 } else { 1 });
     }
 
+    // The keystroke overlay burns in through the subtitle renderer.
+    {
+        use cinder_core::overlay::{KeyEvent, KeyTrack, Overlay};
+        let keys = KeyTrack { events: vec![KeyEvent { t: 0.2, code: 17, down: true }, KeyEvent { t: 0.9, code: 17, down: false }] };
+        keys.save(&a).unwrap();
+        let mut k = tl.clone();
+        k.export.keys = true;
+        k.export.container = Container::Mkv;
+        k.export.audio = AudioMode::Mix;
+        let out = dir.join("keys.mkv");
+        let burn = render::Burn { overlay: Overlay { enabled: true, ..Overlay::default() }, accent: 0xFF5A2C };
+        let plan = render::plan_with(&k, &out, Some(&burn)).unwrap();
+        assert!(plan.graph.contains("ass=filename="), "{}", plan.graph);
+        render::run(&plan, |_| {}, &AtomicBool::new(false)).unwrap_or_else(|e| panic!("{e}\n{}", plan.graph));
+        assert!(thumbs::info(&out).unwrap().duration > 3.5);
+        assert!(!plan.ass_file.as_ref().unwrap().0.exists(), "the script is removed afterwards");
+    }
+
     // Playback from 2.5 s walks the split, sped-up clip and the second file in order.
     let segs = std::sync::Arc::new(player::segments(&tl));
     assert_eq!(segs.len(), 3);

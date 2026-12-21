@@ -35,6 +35,10 @@ pub struct Clip {
     pub fps: f64,
     /// How many audio streams the source has. Lane `k` plays stream `k`.
     pub audio_tracks: u32,
+    /// The titles of those streams ("Master", "Game", "Discord"…), when
+    /// the file has them.
+    #[serde(default)]
+    pub audio_names: Vec<String>,
 }
 
 impl Clip {
@@ -80,10 +84,47 @@ impl AudioClip {
 
 /// Mixer settings of one audio lane.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Lane {
     pub name: String,
     pub muted: bool,
     pub gain_db: f32,
+    /// Left/right balance, -1 (left only) to 1 (right only).
+    pub pan: f32,
+    /// Moves the lane's sound against the picture, in milliseconds.
+    /// Positive plays it later.
+    pub offset_ms: i32,
+    /// Listen to this lane alone in the preview (exports ignore solo).
+    pub solo: bool,
+    /// An app track that is silent in every clip: not shown, mixed or
+    /// exported (Cinder gives each listed app a track whether it played or
+    /// not).
+    pub silent: bool,
+    /// The name the user gave the lane; `name` stays the file's own, so the
+    /// lane still matches its track.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Lanes can be moved this far against the picture, either way.
+pub const MAX_LANE_OFFSET_MS: i32 = 1000;
+
+impl Lane {
+    /// The name to show and to write into exports.
+    pub fn title(&self) -> &str {
+        self.label.as_deref().map(str::trim).filter(|l| !l.is_empty()).unwrap_or(&self.name)
+    }
+
+    /// Left and right gains for the lane's balance (1 at the centre).
+    pub fn balance_gains(&self) -> (f32, f32) {
+        let p = self.pan.clamp(-1.0, 1.0);
+        ((1.0 - p).min(1.0), (1.0 + p).min(1.0))
+    }
+
+    /// Whether the mix is touched at all: no gain, balance or offset change.
+    pub fn is_neutral(&self) -> bool {
+        self.gain_db.abs() < 0.01 && self.pan.abs() < 0.01 && self.offset_ms == 0
+    }
 }
 
 /// Output resolution of an export.
@@ -169,6 +210,105 @@ pub enum AudioMode {
     Tracks,
     /// Everything unmuted is mixed into one track, for sharing.
     Mix,
+    /// One mix first (what players play), then every lane on its own (for
+    /// editing elsewhere).
+    MixAndTracks,
+}
+
+impl AudioMode {
+    pub const ALL: [AudioMode; 3] = [AudioMode::Mix, AudioMode::MixAndTracks, AudioMode::Tracks];
+    pub fn label(self) -> &'static str {
+        match self {
+            AudioMode::Mix => "One mix",
+            AudioMode::MixAndTracks => "Mix + tracks",
+            AudioMode::Tracks => "Separate",
+        }
+    }
+    pub fn description(self) -> &'static str {
+        match self {
+            AudioMode::Mix => "Every unmuted lane downmixed into one track. Plays the same everywhere.",
+            AudioMode::MixAndTracks => "A downmix first, so any player sounds right, then each lane as its own track for editing later.",
+            AudioMode::Tracks => "Each unmuted lane stays its own track, for DaVinci Resolve, Premiere and the like.",
+        }
+    }
+}
+
+/// One-tap export setups. Changing a setting by hand makes it `Custom`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExportPreset {
+    #[default]
+    Custom,
+    /// No re-encode when the edit allows it (cuts only): instant and
+    /// lossless, though cuts land on the nearest earlier keyframe.
+    Original,
+    /// Re-encoded at high quality with frame-exact cuts.
+    High,
+    /// 1080p, good quality: a sensible size for keeping.
+    Balanced,
+    /// 720p, small: quick to upload or send.
+    Small,
+    /// Sound only, as an M4A file.
+    AudioOnly,
+}
+
+impl ExportPreset {
+    pub const ALL: [ExportPreset; 5] = [ExportPreset::Original, ExportPreset::High, ExportPreset::Balanced, ExportPreset::Small, ExportPreset::AudioOnly];
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportPreset::Custom => "Custom",
+            ExportPreset::Original => "Original",
+            ExportPreset::High => "High",
+            ExportPreset::Balanced => "Balanced",
+            ExportPreset::Small => "Small",
+            ExportPreset::AudioOnly => "Audio",
+        }
+    }
+    pub fn description(self) -> &'static str {
+        match self {
+            ExportPreset::Custom => "Your own settings below.",
+            ExportPreset::Original => "Copies the footage untouched when the edit is only cuts: instant and lossless, but each cut snaps to the keyframe before it. Speed, mixing or music changes fall back to a high quality encode.",
+            ExportPreset::High => "Frame-exact cuts at near-original quality.",
+            ExportPreset::Balanced => "1080p at good quality: a sensible size to keep.",
+            ExportPreset::Small => "720p, 60 fps at most, compact: quick to upload or send.",
+            ExportPreset::AudioOnly => "Just the sound, as an M4A file.",
+        }
+    }
+
+    /// Set the export up for this preset.
+    pub fn apply(self, x: &mut ExportSettings) {
+        x.preset = self;
+        match self {
+            ExportPreset::Custom | ExportPreset::AudioOnly => {}
+            ExportPreset::Original => {
+                x.resolution = Resolution::Source;
+                x.fps = None;
+                x.codec = ExportCodec::H264;
+                x.quality = ExportQuality::High;
+                x.motion_blur.enabled = false;
+            }
+            ExportPreset::High => {
+                x.resolution = Resolution::Source;
+                x.fps = None;
+                x.codec = ExportCodec::H264;
+                x.quality = ExportQuality::High;
+            }
+            ExportPreset::Balanced => {
+                x.resolution = Resolution::P1080;
+                x.fps = None;
+                x.codec = ExportCodec::H264;
+                x.quality = ExportQuality::Good;
+            }
+            ExportPreset::Small => {
+                x.resolution = Resolution::P720;
+                x.fps = Some(60);
+                x.codec = ExportCodec::H264;
+                x.quality = ExportQuality::Draft;
+                x.audio = AudioMode::Mix;
+                x.motion_blur.enabled = false;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -210,6 +350,11 @@ pub struct ExportSettings {
     pub container: Container,
     pub audio: AudioMode,
     pub motion_blur: MotionBlur,
+    /// The preset these settings came from, or `Custom`.
+    pub preset: ExportPreset,
+    /// Burn in the keystroke overlay (for clips that have keys).
+    #[serde(default)]
+    pub keys: bool,
 }
 
 impl Default for ExportSettings {
@@ -220,14 +365,18 @@ impl Default for ExportSettings {
             codec: ExportCodec::H264,
             quality: ExportQuality::Good,
             container: Container::Mp4,
-            audio: AudioMode::Tracks,
+            audio: AudioMode::MixAndTracks,
             motion_blur: MotionBlur::default(),
+            preset: ExportPreset::High,
+            keys: false,
         }
     }
 }
 
-/// Names Cinder gives its own recordings' audio tracks.
-const LANE_NAMES: [&str; 4] = ["Master", "Game", "Mic", "Comms"];
+/// The track that is everything mixed; first in Cinder's own recordings.
+pub const MASTER: &str = "Master";
+/// Tracks that are never hidden for being silent.
+const CORE_LANES: [&str; 4] = ["Master", "Game", "Mic", "Audio"];
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -242,8 +391,36 @@ pub struct Timeline {
 
 impl Default for Lane {
     fn default() -> Self {
-        Self { name: "Music".into(), muted: false, gain_db: 0.0 }
+        Self { name: "Music".into(), muted: false, gain_db: 0.0, pan: 0.0, offset_ms: 0, solo: false, silent: false, label: None }
     }
+}
+
+/// Which lanes of `lanes` make up a single mixed track (see
+/// [`Timeline::mix_lanes`]). With `monitor`, solo applies as it does while
+/// listening in the Editor; exports leave it out.
+pub fn mix_lanes_of(lanes: &[Lane], monitor: bool) -> Vec<usize> {
+    let any_solo = monitor && lanes.iter().any(|l| l.solo);
+    let live = |i: usize| if any_solo { lanes[i].solo } else { !lanes[i].muted };
+    // Master is a copy of the other tracks mixed: it is never mixed in on
+    // top of them, so muting a track always takes its sound out.
+    shown_lanes_of(lanes).into_iter().filter(|&i| live(i)).collect()
+}
+
+/// Whether lane `i` is the Master track (everything mixed) of a file that
+/// also has the separate tracks.
+pub fn is_master(lanes: &[Lane], i: usize) -> bool {
+    i == 0 && lanes.len() > 1 && lanes[0].name == MASTER
+}
+
+/// The lanes the Editor shows and mixes: every lane but Master (a copy of
+/// the rest) and silent app tracks.
+pub fn shown_lanes_of(lanes: &[Lane]) -> Vec<usize> {
+    (0..lanes.len()).filter(|&i| !is_master(lanes, i) && !lanes[i].silent).collect()
+}
+
+/// Whether a track with this name is hidden when it never makes a sound.
+pub fn hides_when_silent(name: &str) -> bool {
+    !CORE_LANES.contains(&name) && !name.starts_with("Track ")
 }
 
 /// Where a timeline time falls.
@@ -322,7 +499,7 @@ impl Timeline {
     #[allow(clippy::too_many_arguments)]
     pub fn add_clip(&mut self, source: PathBuf, duration: f64, width: u32, height: u32, fps: f64, audio_tracks: u32) -> u64 {
         let id = self.id();
-        self.clips.push(Clip { id, source, source_duration: duration, in_s: 0.0, out_s: duration, speed: 1.0, width, height, fps, audio_tracks });
+        self.clips.push(Clip { id, source, source_duration: duration, in_s: 0.0, out_s: duration, speed: 1.0, width, height, fps, audio_tracks, audio_names: Vec::new() });
         self.sync_lanes();
         id
     }
@@ -334,18 +511,55 @@ impl Timeline {
         id
     }
 
-    /// One lane per audio stream of the clip with the most.
+    /// Give a clip the titles of its audio streams (read from the file).
+    pub fn set_audio_names(&mut self, id: u64, names: Vec<String>) {
+        if let Some(c) = self.clips.iter_mut().find(|c| c.id == id) {
+            c.audio_names = names;
+        }
+        self.sync_lanes();
+    }
+
+    /// One lane per audio stream of the clip with the most, named after
+    /// that clip's stream titles.
     pub fn sync_lanes(&mut self) {
-        let n = self.clips.iter().map(|c| c.audio_tracks).max().unwrap_or(0) as usize;
+        let widest = self.clips.iter().max_by_key(|c| c.audio_tracks);
+        let n = widest.map(|c| c.audio_tracks).unwrap_or(0) as usize;
+        let names: Vec<String> = widest.map(|c| c.audio_names.clone()).unwrap_or_default();
+        // The file's own track titles; without them a lane keeps the name it
+        // has (timelines saved before titles were read), else "Track n".
+        // Untitled tracks are never guessed to be Master.
+        let titled = names.len() == n && names.iter().all(|s| !s.trim().is_empty());
+        let name_of = |i: usize, current: Option<&str>| -> String {
+            if n == 1 {
+                "Audio".into()
+            } else if titled {
+                names[i].trim().to_string()
+            } else {
+                current.map(str::to_string).unwrap_or_else(|| format!("Track {}", i + 1))
+            }
+        };
         while self.lanes.len() < n {
             let i = self.lanes.len();
-            let name = if n > 1 { LANE_NAMES.get(i).map(|s| s.to_string()).unwrap_or_else(|| format!("Track {}", i + 1)) } else { "Audio".to_string() };
-            self.lanes.push(Lane { name, muted: false, gain_db: 0.0 });
+            self.lanes.push(Lane { name: name_of(i, None), ..Lane::default() });
         }
         self.lanes.truncate(n);
-        if n == 1 {
-            self.lanes[0].name = "Audio".into();
+        for (i, l) in self.lanes.iter_mut().enumerate() {
+            l.name = name_of(i, Some(&l.name));
         }
+    }
+
+    /// The lanes the Editor shows and mixes (see [`shown_lanes_of`]).
+    pub fn shown_lanes(&self) -> Vec<usize> {
+        shown_lanes_of(&self.lanes)
+    }
+
+    /// Take out every clip and music piece whose file is gone (moved to the
+    /// trash or deleted outside Cinder). Returns how many were removed.
+    pub fn remove_missing(&mut self, exists: impl Fn(&std::path::Path) -> bool) -> usize {
+        let before = self.clips.len() + self.music.len();
+        self.clips.retain(|c| exists(&c.source));
+        self.music.retain(|m| exists(&m.source));
+        before - self.clips.len() - self.music.len()
     }
 
     /// Cut the clip under `t` in two. Returns the id of the right half.
@@ -364,25 +578,44 @@ impl Timeline {
         Some(id)
     }
 
-    /// Which lanes make up a single mixed track. Cinder captures carry a
-    /// Master track (everything mixed) beside the separate Game, Mic and
-    /// Comms tracks, so adding them all up would play everything twice.
-    /// The separate tracks are used when there are any left unmuted, so
-    /// their mute and volume still apply; otherwise Master on its own.
+    /// Which lanes make up a single mixed track: the separate tracks that
+    /// are not muted. Cinder captures also carry a Master track
+    /// (everything mixed), which is left out: adding it would play
+    /// everything twice, and its sound would ignore the tracks' controls.
     pub fn mix_lanes(&self) -> Vec<usize> {
-        let live = |i: usize| !self.lanes[i].muted;
-        let has_master = self.lanes.len() > 1 && self.lanes[0].name == LANE_NAMES[0];
-        if !has_master {
-            return (0..self.lanes.len()).filter(|&i| live(i)).collect();
-        }
-        let parts: Vec<usize> = (1..self.lanes.len()).filter(|&i| live(i)).collect();
-        if !parts.is_empty() {
-            parts
-        } else if live(0) {
-            vec![0]
-        } else {
-            Vec::new()
-        }
+        mix_lanes_of(&self.lanes, false)
+    }
+
+    /// Whether the music lane is heard in the preview (solo on any track
+    /// silences it unless it is soloed too).
+    pub fn music_audible(&self, monitor: bool) -> bool {
+        let any_solo = monitor && (self.lanes.iter().any(|l| l.solo) || self.music_lane.solo);
+        if any_solo { self.music_lane.solo } else { !self.music_lane.muted }
+    }
+
+    /// Timeline time of source time `source` in clip `id`, clamped to it.
+    pub fn time_of(&self, id: u64, source: f64) -> Option<f64> {
+        let i = self.index_of(id)?;
+        let c = &self.clips[i];
+        Some(self.start_of(i) + ((source - c.in_s) / c.speed).clamp(0.0, c.duration()))
+    }
+
+    /// Whether an export can copy the footage as it is, without encoding:
+    /// cuts only, nothing remixed, every clip shaped alike.
+    pub fn can_stream_copy(&self) -> bool {
+        let x = &self.export;
+        let Some(first) = self.clips.first() else { return false };
+        let ext = |c: &Clip| c.source.extension().map(|e| e.to_ascii_lowercase());
+        x.resolution == Resolution::Source
+            && x.fps.is_none()
+            && !x.motion_blur.enabled
+            && x.audio == AudioMode::Tracks
+            && !x.keys
+            && (self.music.is_empty() || self.music_lane.muted)
+            && self.lanes.iter().all(|l| l.muted || l.is_neutral())
+            && self.clips.iter().all(|c| {
+                (c.speed - 1.0).abs() < 1e-9 && c.width == first.width && c.height == first.height && c.audio_tracks == first.audio_tracks && ext(c) == ext(first)
+            })
     }
 
     /// Ripple-trim the clip under `t` so it starts at `t` (the part before
@@ -550,7 +783,8 @@ mod tests {
 
     fn tl() -> Timeline {
         let mut t = Timeline::default();
-        t.add_clip("/v/a.mkv".into(), 10.0, 1920, 1080, 60.0, 4);
+        let id4 = t.add_clip("/v/a.mkv".into(), 10.0, 1920, 1080, 60.0, 4);
+        t.set_audio_names(id4, ["Master", "Game", "Mic", "External"].map(String::from).to_vec());
         t.add_clip("/v/b.mkv".into(), 6.0, 1280, 720, 30.0, 1);
         t
     }
@@ -558,7 +792,7 @@ mod tests {
     #[test]
     fn lanes_follow_the_richest_clip() {
         let t = tl();
-        assert_eq!(t.lanes.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Master", "Game", "Mic", "Comms"]);
+        assert_eq!(t.lanes.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Master", "Game", "Mic", "External"]);
         let mut one = Timeline::default();
         one.add_clip("/v/b.mkv".into(), 6.0, 1280, 720, 30.0, 1);
         assert_eq!(one.lanes[0].name, "Audio");
@@ -666,18 +900,38 @@ mod tests {
     #[test]
     fn mixes_do_not_count_master_twice() {
         let mut tl = Timeline::default();
-        tl.add_clip(PathBuf::from("a.mkv"), 10.0, 1920, 1080, 60.0, 4);
-        assert_eq!(tl.lanes.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Master", "Game", "Mic", "Comms"]);
+        let id4 = tl.add_clip(PathBuf::from("a.mkv"), 10.0, 1920, 1080, 60.0, 4);
+        tl.set_audio_names(id4, ["Master", "Game", "Mic", "External"].map(String::from).to_vec());
+        assert_eq!(tl.lanes.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Master", "Game", "Mic", "External"]);
         assert_eq!(tl.mix_lanes(), vec![1, 2, 3]);
         tl.lanes[2].muted = true; // drop the mic from the mix
         assert_eq!(tl.mix_lanes(), vec![1, 3]);
         for k in 1..4 {
             tl.lanes[k].muted = true;
         }
-        assert_eq!(tl.mix_lanes(), vec![0]);
+        assert!(tl.mix_lanes().is_empty(), "every track muted is silence, never Master instead");
         let mut one = Timeline::default();
         one.add_clip(PathBuf::from("b.mp4"), 5.0, 1280, 720, 30.0, 1);
         assert_eq!(one.mix_lanes(), vec![0]);
+    }
+
+    #[test]
+    fn lanes_take_the_files_track_names_and_hide_silent_apps() {
+        let mut tl = Timeline::default();
+        let id = tl.add_clip(PathBuf::from("a.mkv"), 10.0, 1920, 1080, 60.0, 5);
+        tl.set_audio_names(id, ["Master", "Game", "Mic", "Discord", "Spotify"].map(String::from).to_vec());
+        assert_eq!(tl.lanes.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Master", "Game", "Mic", "Discord", "Spotify"]);
+        assert_eq!(tl.shown_lanes(), vec![1, 2, 3, 4], "Master is a copy, never a lane of its own");
+        tl.lanes[3].silent = true;
+        assert_eq!(tl.shown_lanes(), vec![1, 2, 4]);
+        assert_eq!(tl.mix_lanes(), vec![1, 2, 4]);
+        assert!(hides_when_silent("Discord") && !hides_when_silent("Mic") && !hides_when_silent("Track 3"));
+        // A recording made without Master: names follow the file, not position.
+        let mut b = Timeline::default();
+        let id = b.add_clip(PathBuf::from("b.mkv"), 5.0, 1920, 1080, 60.0, 2);
+        b.set_audio_names(id, ["Game", "Mic"].map(String::from).to_vec());
+        assert_eq!(b.lanes.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Game", "Mic"]);
+        assert_eq!(b.mix_lanes(), vec![0, 1]);
     }
 
 }

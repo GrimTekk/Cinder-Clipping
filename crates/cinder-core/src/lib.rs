@@ -9,9 +9,11 @@ pub mod cleanup;
 pub mod color;
 pub mod config;
 pub mod ipc;
+pub mod overlay;
 pub mod preset;
 pub mod template;
 pub mod theme;
 pub mod timeline;
+pub mod update;
 
 pub use config::Config;

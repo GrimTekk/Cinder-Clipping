@@ -8,7 +8,7 @@ use cinder_core::theme::{Appearance, ThemeDef};
 use iced::border::Radius;
 use iced::font::{Family, Weight};
 use iced::gradient::Linear;
-use iced::widget::{button, container, overlay::menu, pick_list, scrollable, slider, svg, text, text_input};
+use iced::widget::{button, container, scrollable, slider, svg, text, text_input};
 use iced::{Background, Border, Color, Font, Gradient, Radians, Shadow, Theme, Vector};
 
 pub fn c(x: Rgba) -> Color {
@@ -67,6 +67,8 @@ pub struct Skin {
     pub monospace: bool,
     /// Multiplier for animation durations; 0 when motion is reduced.
     pub motion: f32,
+    /// Shadows, glows and see-through layers; off with Reduced effects.
+    pub effects: bool,
     border_strength: f32,
 }
 
@@ -91,7 +93,8 @@ impl Skin {
             density: a.density.scale(),
             font_size: a.font_size.clamp(11.0, 20.0),
             monospace: def.monospace,
-            motion: if a.reduce_motion { 0.0 } else { a.animation_speed.clamp(0.25, 3.0) },
+            motion: if a.reduce_motion || a.reduced_effects { 0.0 } else { a.animation_speed.clamp(0.25, 3.0) },
+            effects: !a.reduced_effects,
             border_strength: a.border_strength.clamp(0.0, 2.0),
         }
     }
@@ -181,7 +184,17 @@ impl Skin {
 
     fn shadow(&self, y: f32, blur: f32, a: f32) -> Shadow {
         let a = if self.dark { a } else { a * 0.45 };
-        Shadow { color: Color { a, ..Color::BLACK }, offset: Vector::new(0.0, y), blur_radius: blur }
+        self.fx(Shadow { color: Color { a, ..Color::BLACK }, offset: Vector::new(0.0, y), blur_radius: blur })
+    }
+
+    /// A shadow or glow, or none with Reduced effects.
+    pub fn fx(&self, s: Shadow) -> Shadow {
+        if self.effects { s } else { Shadow::default() }
+    }
+
+    /// How see-through a scrim or backdrop is: solid with Reduced effects.
+    pub fn alpha(&self, a: f32) -> f32 {
+        if self.effects { a } else { a.max(0.92) }
     }
 
     pub fn accent_gradient(&self, angle_deg: f32, lighten: f32) -> Background {
@@ -234,10 +247,15 @@ impl Skin {
         }
     }
 
+    /// The fill of floating panels.
+    pub fn popover_bg(&self) -> Color {
+        mix(self.raised, self.text, 0.02)
+    }
+
     /// Floating panels: menus, popovers.
     pub fn popover(self) -> impl Fn(&Theme) -> container::Style {
         move |_| container::Style {
-            background: Some(mix(self.raised, self.text, 0.02).into()),
+            background: Some(self.popover_bg().into()),
             border: Border { color: Color { a: self.hairline().a * 1.6, ..self.hairline() }, width: 1.0, radius: self.radius.into() },
             shadow: self.shadow(12.0, 32.0, 0.45),
             text_color: Some(self.text),
@@ -250,7 +268,7 @@ impl Skin {
         move |_| container::Style {
             background: Some(self.vertical(mix(self.surface, color, 0.10), mix(self.surface, color, 0.03))),
             border: Border { color: Color { a: 0.30, ..color }, width: 1.0, radius: self.r_lg().into() },
-            shadow: Shadow { color: Color { a: 0.18, ..color }, offset: Vector::new(0.0, 6.0), blur_radius: 24.0 },
+            shadow: self.fx(Shadow { color: Color { a: 0.18, ..color }, offset: Vector::new(0.0, 6.0), blur_radius: 24.0 }),
             ..Default::default()
         }
     }
@@ -277,7 +295,7 @@ impl Skin {
     /// Dark translucent chip that sits on top of thumbnails.
     pub fn scrim_badge(self) -> impl Fn(&Theme) -> container::Style {
         move |_| container::Style {
-            background: Some(Color { a: 0.62, ..Color::BLACK }.into()),
+            background: Some(Color { a: self.alpha(0.62), ..Color::BLACK }.into()),
             border: Border { radius: self.r_sm().into(), ..Default::default() },
             text_color: Some(Color::WHITE),
             ..Default::default()
@@ -298,7 +316,7 @@ impl Skin {
             background: Some(Color { a: alpha, ..mix(self.raised, self.text, 0.02) }.into()),
             text_color: Some(Color { a: alpha, ..self.text }),
             border: Border { color: Color { a: self.hairline().a * 1.6 * alpha, ..self.hairline() }, width: 1.0, radius: self.r_lg().into() },
-            shadow: Shadow { color: Color { a: 0.4 * alpha, ..Color::BLACK }, offset: Vector::new(0.0, 10.0), blur_radius: 30.0 },
+            shadow: self.fx(Shadow { color: Color { a: 0.4 * alpha, ..Color::BLACK }, offset: Vector::new(0.0, 10.0), blur_radius: 30.0 }),
             ..Default::default()
         }
     }
@@ -324,7 +342,7 @@ impl Skin {
     // ---- animated buttons (Pressable) ------------------------------------------------
 
     fn ibase(&self, bg: Option<Background>, fg: Color, border: Border, shadow: Shadow) -> button::Style {
-        button::Style { background: bg, text_color: fg, border, shadow, snap: true }
+        button::Style { background: bg, text_color: fg, border, shadow: self.fx(shadow), snap: true }
     }
 
     /// The one main action on a screen: accent gradient with a soft glow.
@@ -435,6 +453,50 @@ impl Skin {
         }
     }
 
+    /// The main action as a big pill (Home's Save button).
+    pub fn primary_pill_i(self) -> impl Fn(Interaction) -> button::Style {
+        let primary = self.primary_i();
+        move |i| {
+            let mut s = primary(i);
+            s.border.radius = 999.0.into();
+            s
+        }
+    }
+
+    /// A round icon button on a raised surface.
+    pub fn round_i(self) -> impl Fn(Interaction) -> button::Style {
+        move |i| {
+            let base = mix(self.raised, self.text, 0.02);
+            let bg = mix(mix(base, self.text, 0.07 * i.hover), self.text, 0.05 * i.press);
+            let fg = if i.disabled { Color { a: 0.45, ..self.muted } } else { self.text };
+            let border = Border { color: Color { a: self.hairline().a * (1.3 + 0.7 * i.hover), ..self.hairline() }, width: 1.0, radius: 999.0.into() };
+            self.ibase(Some(bg.into()), fg, border, self.shadow(1.0 + 2.0 * i.hover, 2.0 + 6.0 * i.hover, 0.18))
+        }
+    }
+
+    /// A clickable picture: brightens a touch on hover.
+    pub fn media_i(self) -> impl Fn(Interaction) -> button::Style {
+        move |i| {
+            let border = Border { color: Color { a: 0.25 * i.hover, ..Color::WHITE }, width: 1.0, radius: self.radius.into() };
+            self.ibase(None, self.text, border, Shadow::default())
+        }
+    }
+
+    /// A status tile: tinted with its colour while on.
+    pub fn status_tile_i(self, tint: Color) -> impl Fn(Interaction) -> button::Style {
+        move |i| {
+            let base = mix(self.surface, self.text, 0.025 * i.hover);
+            let bg = mix(base, mix(self.surface, tint, if self.dark { 0.20 } else { 0.14 }), i.selected);
+            let border = Border {
+                color: mix(Color { a: self.hairline().a * (1.0 + i.hover), ..self.hairline() }, Color { a: 0.45, ..tint }, i.selected),
+                width: 1.0,
+                radius: self.r_lg().into(),
+            };
+            let s = self.shadow(1.0 + 4.0 * i.hover, 4.0 + 10.0 * i.hover, 0.14 + 0.1 * i.hover);
+            self.ibase(Some(bg.into()), self.text, border, s)
+        }
+    }
+
     /// List rows.
     pub fn row_i(self) -> impl Fn(Interaction) -> button::Style {
         move |i| {
@@ -481,38 +543,6 @@ impl Skin {
                 value: self.text,
                 selection: Color { a: 0.35, ..self.accent },
             }
-        }
-    }
-
-    pub fn pick(self) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
-        move |_, status| {
-            let (hover, open) = match status {
-                pick_list::Status::Active => (0.0, false),
-                pick_list::Status::Hovered => (1.0, false),
-                pick_list::Status::Opened { .. } => (1.0, true),
-            };
-            pick_list::Style {
-                text_color: self.text,
-                placeholder_color: self.muted,
-                handle_color: self.muted,
-                background: mix(mix(self.raised, self.text, 0.015), self.text, 0.05 * hover).into(),
-                border: Border {
-                    color: if open { Color { a: 0.7, ..self.accent } } else { Color { a: self.hairline().a * (1.5 + hover), ..self.hairline() } },
-                    width: 1.0,
-                    radius: self.radius.into(),
-                },
-            }
-        }
-    }
-
-    pub fn menu(self) -> impl Fn(&Theme) -> menu::Style {
-        move |_| menu::Style {
-            background: mix(self.raised, self.text, 0.02).into(),
-            border: Border { color: Color { a: self.hairline().a * 1.8, ..self.hairline() }, width: 1.0, radius: self.radius.into() },
-            text_color: self.text,
-            selected_text_color: self.text,
-            selected_background: Color { a: 0.18, ..self.accent }.into(),
-            shadow: self.shadow(12.0, 28.0, 0.45),
         }
     }
 

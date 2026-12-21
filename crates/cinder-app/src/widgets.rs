@@ -27,6 +27,9 @@ type StyleFn<'a> = Box<dyn Fn(Interaction) -> button::Style + 'a>;
 pub struct Pressable<'a, Message, Renderer = iced::Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     on_press: Option<Message>,
+    /// Sent the moment the button goes down (before the click), e.g. to
+    /// start dragging.
+    on_down: Option<Message>,
     width: Length,
     height: Length,
     padding: Padding,
@@ -46,6 +49,7 @@ pub fn pressable<'a, Message, Renderer>(content: impl Into<Element<'a, Message, 
     Pressable {
         content: content.into(),
         on_press: None,
+        on_down: None,
         width: Length::Shrink,
         height: Length::Shrink,
         padding: Padding::new(8.0),
@@ -58,6 +62,10 @@ pub fn pressable<'a, Message, Renderer>(content: impl Into<Element<'a, Message, 
 impl<'a, Message, Renderer> Pressable<'a, Message, Renderer> {
     pub fn on_press(mut self, m: Message) -> Self {
         self.on_press = Some(m);
+        self
+    }
+    pub fn on_down(mut self, m: Message) -> Self {
+        self.on_down = Some(m);
         self
     }
     pub fn on_press_maybe(mut self, m: Option<Message>) -> Self {
@@ -163,6 +171,9 @@ impl<'a, Message: Clone + 'a, Renderer: iced::advanced::Renderer + 'a> Widget<Me
             match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if over => {
                     st.pressed = true;
+                    if let Some(m) = &self.on_down {
+                        shell.publish(m.clone());
+                    }
                     shell.capture_event();
                 }
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if st.pressed => {
@@ -589,11 +600,13 @@ pub struct ContextArea<'a, Message, Renderer = iced::Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     on_right: Option<PointFn<'a, Message>>,
     on_left: Option<PointFn<'a, Message>>,
+    /// Left-click reports the content's bounds (dropdowns open under them).
+    on_left_rect: Option<Box<dyn Fn(Rectangle) -> Message + 'a>>,
 }
 
 /// See [`ContextArea`].
 pub fn context_area<'a, Message, Renderer>(content: impl Into<Element<'a, Message, Theme, Renderer>>) -> ContextArea<'a, Message, Renderer> {
-    ContextArea { content: content.into(), on_right: None, on_left: None }
+    ContextArea { content: content.into(), on_right: None, on_left: None, on_left_rect: None }
 }
 
 impl<'a, Message, Renderer> ContextArea<'a, Message, Renderer> {
@@ -606,6 +619,12 @@ impl<'a, Message, Renderer> ContextArea<'a, Message, Renderer> {
     /// Left-click opens the menu (for ⋮ buttons).
     pub fn on_left(mut self, f: impl Fn(iced::Point) -> Message + 'a) -> Self {
         self.on_left = Some(Box::new(f));
+        self
+    }
+
+    /// Left-click, with the content's bounds in window coordinates.
+    pub fn on_left_rect(mut self, f: impl Fn(Rectangle) -> Message + 'a) -> Self {
+        self.on_left_rect = Some(Box::new(f));
         self
     }
 }
@@ -655,10 +674,17 @@ impl<'a, Message: 'a, Renderer: iced::advanced::Renderer + 'a> Widget<Message, T
                 shell.capture_event();
                 return;
             }
+            if *button == mouse::Button::Left
+                && let Some(f) = &self.on_left_rect
+            {
+                shell.publish(f(layout.bounds()));
+                shell.capture_event();
+                return;
+            }
         }
         // A left-click trigger also swallows its release, so the card
         // underneath never sees a click.
-        if let (Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), true) = (event, self.on_left.is_some() && cursor.is_over(layout.bounds())) {
+        if let (Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), true) = (event, (self.on_left.is_some() || self.on_left_rect.is_some()) && cursor.is_over(layout.bounds())) {
             shell.capture_event();
             return;
         }

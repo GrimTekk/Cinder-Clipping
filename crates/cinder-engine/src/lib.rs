@@ -11,6 +11,7 @@
 pub mod area;
 pub mod audio;
 pub mod dbus;
+pub mod displays;
 pub mod engine;
 pub mod games;
 pub mod live_preview;
@@ -23,7 +24,7 @@ pub mod source;
 pub mod windows;
 
 pub use engine::Backend;
-pub use protocol::{CaptureState, Command, EngineStatus, Event, Level, PreviewSize, RecordingState, ScreenshotKind, TrackLevels};
+pub use protocol::{CaptureState, Command, EngineStatus, Event, Level, PlayingApp, PreviewSize, RecordingState, ScreenshotKind, TrackLevels};
 
 use tokio::sync::mpsc;
 
@@ -51,4 +52,18 @@ pub fn spawn(config: cinder_core::Config, backend: Backend) -> (EngineHandle, mp
     let (evt_tx, evt_rx) = mpsc::unbounded_channel();
     let tx = engine::start(config, backend, evt_tx);
     (EngineHandle { tx }, evt_rx)
+}
+pub use games::audio_aliases;
+
+/// Run the calling thread at a lower priority than the game, so capture
+/// work never takes the CPU from it when both want it (it still gets all
+/// the idle time it needs). Linux applies nice values per thread.
+pub fn yield_to_games() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        if libc::setpriority(libc::PRIO_PROCESS, tid, 6) != 0 {
+            tracing::debug!("could not lower {:?}'s priority", std::thread::current().name());
+        }
+    }
 }

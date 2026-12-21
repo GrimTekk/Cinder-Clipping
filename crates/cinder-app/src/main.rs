@@ -1,15 +1,20 @@
 //! Cinder Capture: instant replays, recordings, screenshots and quick edits.
 
 mod app;
+mod autostart;
 mod doctor;
 mod editor;
 mod hotkeys;
 mod icons;
 mod ipc;
+mod keylog;
 mod library;
+mod notify;
 mod style;
 mod tray;
+mod update;
 mod video;
+mod viewer;
 mod views;
 mod widgets;
 

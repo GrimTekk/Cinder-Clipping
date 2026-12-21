@@ -1,0 +1,298 @@
+//! Copies that fit a size limit, for chat apps (Discord's free 10/20 MB,
+//! Nitro's 50 or 500 MB): one H.264 + AAC MP4, every track mixed into one
+//! (chat apps play only the first), picture size and frame rate chosen so
+//! the bits left per pixel still look clean, encoded in two passes so the
+//! file lands just under the limit.
+
+use super::thumbs::MediaInfo;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// How a copy will look: what to tell the user before they make it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fit {
+    pub height: u32,
+    pub fps: u32,
+    pub video_kbps: u32,
+    pub audio_kbps: u32,
+    pub quality: Quality,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quality {
+    Great,
+    Good,
+    Low,
+    /// Too long for the limit to look like anything: trim it first.
+    Poor,
+}
+
+impl Quality {
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::Great => "Great",
+            Quality::Good => "Good",
+            Quality::Low => "Low",
+            Quality::Poor => "Poor",
+        }
+    }
+}
+
+/// Room kept for the MP4's own bookkeeping.
+const OVERHEAD: f64 = 0.96;
+/// Bits per pixel per frame H.264 needs for clean game footage, and the
+/// least that is still watchable.
+const CLEAN_BPP: f64 = 0.075;
+const LOW_BPP: f64 = 0.04;
+
+/// The size and frame rate a `duration`-second copy of a `src_h` p,
+/// `src_fps` fps clip gets under `max_bytes`.
+pub fn plan(duration: f64, src_h: u32, src_fps: f64, max_bytes: u64) -> Fit {
+    let duration = duration.max(0.5);
+    let total_kbps = (max_bytes as f64 * 8.0 * OVERHEAD / duration / 1000.0).max(64.0);
+    let audio_kbps = if total_kbps < 900.0 { 64 } else { 128 };
+    let video_kbps = (total_kbps - audio_kbps as f64).max(48.0);
+    let src_fps = if src_fps > 1.0 { src_fps } else { 60.0 };
+    let ladder = [(1080, 60), (1080, 30), (720, 60), (720, 30), (480, 30), (360, 30)];
+    let options: Vec<(u32, u32)> = ladder.into_iter().filter(|&(h, f)| h <= src_h.max(360) && f as f64 <= src_fps + 1.0).collect();
+    let bpp = |h: u32, f: u32| video_kbps * 1000.0 / ((h as f64 * 16.0 / 9.0) * h as f64 * f as f64);
+    let pick = options.iter().copied().find(|&(h, f)| bpp(h, f) >= CLEAN_BPP).or_else(|| options.iter().copied().find(|&(h, f)| bpp(h, f) >= LOW_BPP));
+    let (height, fps, quality) = match pick {
+        Some((h, f)) => {
+            let b = bpp(h, f);
+            let first = options.first() == Some(&(h, f));
+            (h, f, if b >= CLEAN_BPP && first { Quality::Great } else if b >= CLEAN_BPP { Quality::Good } else { Quality::Low })
+        }
+        None => {
+            let (h, f) = options.last().copied().unwrap_or((360, 30));
+            (h, f, Quality::Poor)
+        }
+    };
+    Fit { height, fps, video_kbps: video_kbps as u32, audio_kbps, quality }
+}
+
+/// Whether the file can be shared as it is: small enough, H.264, MP4, one
+/// sound track.
+pub fn fits_already(path: &Path, info: &MediaInfo, max_bytes: u64) -> bool {
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+    bytes <= max_bytes && info.video_codec == "h264" && info.audio_tracks <= 1 && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+}
+
+/// Which audio to keep: the Master track when there is one (it is every
+/// track mixed), the only track, or every track mixed down.
+fn audio_args(info: &MediaInfo) -> Vec<String> {
+    match (info.audio_tracks, info.audio_titles.iter().position(|t| t.eq_ignore_ascii_case("master"))) {
+        (0, _) => vec!["-an".into()],
+        (_, Some(i)) => vec!["-map".into(), format!("0:a:{i}")],
+        (1, None) => vec!["-map".into(), "0:a:0".into()],
+        (n, None) => {
+            let ins: String = (0..n).map(|i| format!("[0:a:{i}]")).collect();
+            vec!["-filter_complex".into(), format!("{ins}amix=inputs={n}:normalize=0:duration=longest[aout]"), "-map".into(), "[aout]".into()]
+        }
+    }
+}
+
+/// Make the copy. `progress` gets 0..1. On the graphics card when it can
+/// (decode, scale and encode all there: several times faster than the CPU),
+/// otherwise two passes on the CPU. Retries a little smaller if a result is
+/// over the limit.
+pub fn make(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, cancel: &AtomicBool, mut progress: impl FnMut(f32)) -> Result<u64, String> {
+    let fit = plan(info.duration, info.height, info.fps, max_bytes);
+    if std::env::var_os("CINDER_SHARE_CPU").is_none() && std::path::Path::new(&super::video_enc::vaapi_device()).exists() {
+        match make_gpu(input, output, info, max_bytes, fit, cancel, &mut progress) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) if e == "Cancelled" => return Err(e),
+            Err(e) => tracing::info!("share copy on the GPU failed ({e}); using the CPU"),
+        }
+    }
+    make_cpu(input, output, info, max_bytes, fit, cancel, &mut progress)
+}
+
+/// Hardware encoders overshoot a little: aim under the budget.
+const GPU_AIM: f64 = 0.93;
+
+#[allow(clippy::too_many_arguments)]
+fn make_gpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, mut fit: Fit, cancel: &AtomicBool, progress: &mut impl FnMut(f32)) -> Result<u64, String> {
+    fit.video_kbps = (fit.video_kbps as f64 * GPU_AIM) as u32;
+    let dev = super::video_enc::vaapi_device();
+    for attempt in 0..3 {
+        let v = fit.video_kbps;
+        let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-y", "-hwaccel", "vaapi", "-hwaccel_device", &dev, "-hwaccel_output_format", "vaapi", "-i"].map(String::from).to_vec();
+        a.push(input.display().to_string());
+        a.extend(["-map", "0:v:0"].map(String::from));
+        a.extend(audio_args(info));
+        a.extend(
+            [
+                "-vf",
+                &format!("fps={},scale_vaapi=w=-2:h={}:format=nv12", fit.fps, fit.height),
+                "-c:v",
+                "h264_vaapi",
+                "-rc_mode",
+                "VBR",
+                "-b:v",
+                &format!("{v}k"),
+                "-maxrate",
+                &format!("{}k", v * 3 / 2),
+                "-bufsize",
+                &format!("{}k", v * 2),
+                "-c:a",
+                "aac",
+                "-b:a",
+                &format!("{}k", fit.audio_kbps),
+                "-ac",
+                "2",
+                "-movflags",
+                "+faststart",
+                "-progress",
+                "pipe:1",
+                "-nostats",
+            ]
+            .map(String::from),
+        );
+        a.push(output.display().to_string());
+        run(&a, info.duration, cancel, &mut *progress)?;
+        let bytes = std::fs::metadata(output).map(|m| m.len()).map_err(|e| e.to_string())?;
+        if bytes <= max_bytes {
+            progress(1.0);
+            return Ok(bytes);
+        }
+        tracing::info!("GPU share copy came out at {bytes} bytes (limit {max_bytes}), trying smaller (attempt {})", attempt + 1);
+        fit.video_kbps = ((v as f64) * (max_bytes as f64 / bytes as f64) * 0.92) as u32;
+    }
+    let _ = std::fs::remove_file(output);
+    Err("over the limit".into())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_cpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, mut fit: Fit, cancel: &AtomicBool, progress: &mut impl FnMut(f32)) -> Result<u64, String> {
+    let log_base: PathBuf = std::env::temp_dir().join(format!("cinder-share-{}", std::process::id()));
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for ext in ["-0.log", "-0.log.mbtree", "-0.log.temp", "-0.log.mbtree.temp"] {
+                let _ = std::fs::remove_file(format!("{}{ext}", self.0.display()));
+            }
+        }
+    }
+    let _cleanup = Cleanup(log_base.clone());
+    for attempt in 0..3 {
+        let base = |pass: u32| -> Vec<String> {
+            let v = fit.video_kbps;
+            let mut a: Vec<String> = vec!["-hide_banner".into(), "-nostdin".into(), "-y".into(), "-i".into(), input.display().to_string(), "-map".into(), "0:v:0".into()];
+            if pass == 2 {
+                a.extend(audio_args(info));
+            }
+            a.extend(
+                [
+                    "-vf",
+                    &format!("scale=-2:{}:flags=lanczos,fps={},format=yuv420p", fit.height, fit.fps),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "faster",
+                    "-b:v",
+                    &format!("{v}k"),
+                    "-maxrate",
+                    &format!("{}k", v * 3 / 2),
+                    "-bufsize",
+                    &format!("{}k", v * 2),
+                    "-pass",
+                    &pass.to_string(),
+                    "-passlogfile",
+                    &log_base.display().to_string(),
+                    "-progress",
+                    "pipe:1",
+                    "-nostats",
+                ]
+                .map(String::from),
+            );
+            if pass == 1 {
+                a.extend(["-an", "-f", "null", "-"].map(String::from));
+            } else {
+                a.extend(["-c:a", "aac", "-b:a", &format!("{}k", fit.audio_kbps), "-ac", "2", "-movflags", "+faststart"].map(String::from));
+                a.push(output.display().to_string());
+            }
+            a
+        };
+        for pass in [1u32, 2] {
+            let offset = if pass == 1 { 0.0 } else { 0.5 };
+            run(&base(pass), info.duration, cancel, |p| progress(offset + p * 0.5))?;
+        }
+        let bytes = std::fs::metadata(output).map(|m| m.len()).map_err(|e| e.to_string())?;
+        if bytes <= max_bytes {
+            progress(1.0);
+            return Ok(bytes);
+        }
+        tracing::info!("share copy came out at {bytes} bytes (limit {max_bytes}), trying smaller (attempt {})", attempt + 1);
+        fit.video_kbps = ((fit.video_kbps as f64) * (max_bytes as f64 / bytes as f64) * 0.95) as u32;
+    }
+    let _ = std::fs::remove_file(output);
+    Err("Could not get the clip under the size limit. Trim it shorter first.".into())
+}
+
+fn run(args: &[String], duration: f64, cancel: &AtomicBool, mut progress: impl FnMut(f32)) -> Result<(), String> {
+    let mut child = Command::new(super::render::ffmpeg_program())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not start ffmpeg: {e}. Install the ffmpeg package."))?;
+    let mut stderr = child.stderr.take().expect("piped");
+    let errors = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    for line in BufReader::new(child.stdout.take().expect("piped")).lines() {
+        let Ok(line) = line else { break };
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Cancelled".into());
+        }
+        if let Some(v) = line.strip_prefix("out_time_us=")
+            && let Ok(us) = v.trim().parse::<i64>()
+            && duration > 0.0
+        {
+            progress(((us as f64 / 1e6) / duration).clamp(0.0, 1.0) as f32);
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let log = errors.join().unwrap_or_default();
+    if !status.success() {
+        return Err(log.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("ffmpeg stopped").to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MB: u64 = 1024 * 1024;
+
+    #[test]
+    fn shorter_clips_keep_more_of_the_picture() {
+        let a = plan(10.0, 1440, 60.0, 20 * MB);
+        assert_eq!((a.height, a.fps), (1080, 60), "{a:?}");
+        let b = plan(30.0, 1440, 60.0, 10 * MB);
+        assert!(b.height <= 720, "{b:?}");
+        let c = plan(300.0, 1440, 60.0, 10 * MB);
+        assert_eq!(c.quality, Quality::Poor);
+        // Never bigger or faster than the source.
+        let d = plan(5.0, 720, 30.0, 500 * MB);
+        assert_eq!((d.height, d.fps), (720, 30));
+    }
+
+    #[test]
+    fn audio_prefers_the_master_track() {
+        let info = |titles: &[&str]| MediaInfo { audio_tracks: titles.len() as u32, audio_titles: titles.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        assert_eq!(audio_args(&info(&["Game", "Master", "Mic"])), vec!["-map", "0:a:1"]);
+        assert_eq!(audio_args(&info(&["Game"])), vec!["-map", "0:a:0"]);
+        assert!(audio_args(&info(&["Game", "Mic"]))[1].contains("amix=inputs=2"));
+        assert_eq!(audio_args(&info(&[])), vec!["-an"]);
+    }
+}

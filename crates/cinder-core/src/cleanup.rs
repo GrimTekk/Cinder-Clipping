@@ -68,9 +68,31 @@ pub enum Reason {
     OverCap,
 }
 
-/// Returns `(item id, reason)` for each item to delete. Starred items and
-/// buffer temp files are never included.
-pub fn plan(items: &[StoredItem], rules: &CleanupRules, now: SystemTime) -> Vec<(u64, Reason)> {
+/// What a cleanup will do.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Plan {
+    /// `(item id, reason)` for each item to delete. Starred items and buffer
+    /// temp files are never included.
+    pub delete: Vec<(u64, Reason)>,
+    /// Set when the storage cap can't be met without deleting starred items
+    /// (which never happens): how far over the cap storage stays.
+    pub shortfall: Option<Shortfall>,
+}
+
+/// Storage stays over the cap because what's left is protected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shortfall {
+    /// Bytes over the cap once everything that may go has gone.
+    pub over_by: u64,
+    /// Starred items, and their size, that are being kept.
+    pub starred: usize,
+    pub starred_bytes: u64,
+}
+
+/// Decide what to delete. Starred items are never deleted, whatever the
+/// rules say; when the cap can only be met by deleting them, the plan says so
+/// in `shortfall` instead.
+pub fn plan(items: &[StoredItem], rules: &CleanupRules, now: SystemTime) -> Plan {
     let day = Duration::from_secs(86_400);
     let older_than = |item: &StoredItem, days: Option<u32>| match days {
         Some(d) => now.duration_since(item.created).unwrap_or_default() > day * d,
@@ -78,6 +100,7 @@ pub fn plan(items: &[StoredItem], rules: &CleanupRules, now: SystemTime) -> Vec<
     };
 
     let mut doomed: Vec<(u64, Reason)> = Vec::new();
+    let mut shortfall = None;
     let mut remaining: Vec<&StoredItem> = Vec::new();
 
     for item in items.iter().filter(|i| i.kind != MediaKind::BufferTemp) {
@@ -110,9 +133,14 @@ pub fn plan(items: &[StoredItem], rules: &CleanupRules, now: SystemTime) -> Vec<
                 total -= item.bytes;
                 doomed.push((item.id, Reason::OverCap));
             }
+            if total > cap {
+                let starred: Vec<&&StoredItem> = remaining.iter().filter(|i| i.starred).collect();
+                shortfall = Some(Shortfall { over_by: total - cap, starred: starred.len(), starred_bytes: starred.iter().map(|i| i.bytes).sum() });
+            }
         }
     }
-    doomed
+    debug_assert!(doomed.iter().all(|(id, _)| items.iter().any(|i| i.id == *id && !i.starred)));
+    Plan { delete: doomed, shortfall }
 }
 
 #[cfg(test)]
@@ -135,7 +163,7 @@ mod tests {
             item(4, MediaKind::Clip, 1, 400, false, now),
         ];
         let rules = CleanupRules { delete_sessions_older_than_days: Some(30), ..Default::default() };
-        assert_eq!(plan(&items, &rules, now), vec![(1, Reason::TooOld)]);
+        assert_eq!(plan(&items, &rules, now).delete, vec![(1, Reason::TooOld)]);
     }
 
     #[test]
@@ -150,7 +178,26 @@ mod tests {
         ];
         // Total (excluding temp) = 15 GB, cap 8 GB: drop session 3 (older) then session 2.
         let rules = CleanupRules { max_total_gb: Some(8.0), ..Default::default() };
-        assert_eq!(plan(&items, &rules, now), vec![(3, Reason::OverCap), (2, Reason::OverCap)]);
+        let p = plan(&items, &rules, now);
+        assert_eq!(p.delete, vec![(3, Reason::OverCap), (2, Reason::OverCap)]);
+        assert_eq!(p.shortfall, None);
+    }
+
+    #[test]
+    fn starred_items_are_kept_and_the_shortfall_reported() {
+        let now = SystemTime::now();
+        let items = [
+            item(1, MediaKind::Clip, 4, 50, true, now),
+            item(2, MediaKind::Clip, 4, 40, true, now),
+            item(3, MediaKind::Session, 3, 30, false, now),
+            item(4, MediaKind::Screenshot, 1, 30, false, now),
+        ];
+        // 12 GB against a 5 GB cap: everything unstarred goes and it is still
+        // 3 GB over, held by two starred clips.
+        let rules = CleanupRules { max_total_gb: Some(5.0), delete_clips_older_than_days: Some(1), ..Default::default() };
+        let p = plan(&items, &rules, now);
+        assert_eq!(p.delete, vec![(3, Reason::OverCap), (4, Reason::OverCap)]);
+        assert_eq!(p.shortfall, Some(Shortfall { over_by: 3 * GB, starred: 2, starred_bytes: 8 * GB }));
     }
 
     #[test]
@@ -158,6 +205,6 @@ mod tests {
         let now = SystemTime::now();
         let items = [item(1, MediaKind::Clip, 1, 1, false, now)];
         let rules = CleanupRules { max_total_gb: Some(10.0), ..Default::default() };
-        assert!(plan(&items, &rules, now).is_empty());
+        assert_eq!(plan(&items, &rules, now), Plan::default());
     }
 }

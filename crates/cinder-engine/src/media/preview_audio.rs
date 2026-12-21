@@ -3,9 +3,14 @@
 //! While the preview plays, a mixer thread decodes the timeline's audio,
 //! mixes it the way a single-track export would (see
 //! [`Timeline::mix_lanes`]: the separate tracks, never Master on top of
-//! them), applies lane mutes and volumes and the music lane, keeps the
+//! them), applies lane mutes, solos, volumes, balance and sync offsets and
+//! the music lane, keeps the
 //! pitch at other speeds with FFmpeg's `atempo`, and feeds a PipeWire
 //! playback stream.
+//!
+//! Mutes, solos, volumes and balance are read from a [`LiveMix`] every
+//! block (~21 ms), so moving a fader is heard at once while playing; every
+//! lane is decoded even when silent, so unmuting is instant too.
 //!
 //! Audio and video share one start time, so they stay in step; the output
 //! buffer is a quarter of a second, which also bounds memory and lets a stop
@@ -14,7 +19,7 @@
 use super::ffmpeg::{self, format::Sample, software::resampling, ChannelLayout};
 use super::player::Segment;
 use super::video_enc::EncodeError;
-use cinder_core::timeline::{atempo_chain, Timeline};
+use cinder_core::timeline::{atempo_chain, mix_lanes_of, Timeline};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,25 +36,88 @@ const RING_FRAMES: usize = RATE as usize / 4;
 /// PipeWire takes to play it.
 pub const OUTPUT_LATENCY: Duration = Duration::from_millis(30);
 
-/// What the preview should sound like: a snapshot of the timeline's audio
-/// settings, taken when playback starts.
-#[derive(Debug, Clone, PartialEq)]
+/// What the preview should sound like: which lanes and music to decode,
+/// taken when playback starts, and the live mixer settings.
+#[derive(Debug, Clone)]
 pub struct AudioPlan {
-    /// Audio stream indexes (counting audio streams only) to mix, with
-    /// their gain as a linear factor.
-    pub lanes: Vec<(usize, f32)>,
+    /// Audio stream indexes (counting audio streams only) to decode: every
+    /// lane, so muting and soloing never need a restart.
+    pub lanes: Vec<usize>,
+    /// Each lane's sync offset in seconds (positive plays it later).
+    pub offsets: Vec<f64>,
     pub music: Vec<MusicClip>,
     pub volume: f32,
+    /// Gains, read every block.
+    pub live: Arc<LiveMix>,
+}
+
+/// Linear gains the mixer applies, changeable while it plays.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MixParams {
+    /// Per lane: (left, right). Zero for lanes left out of the mix.
+    pub lanes: Vec<(f32, f32)>,
+    /// Per music clip id: its gain (zero when the music lane is silent).
+    pub music: Vec<(u64, f32)>,
+}
+
+impl MixParams {
+    /// The preview's mix of `tl`: the single-track mix rule with solo
+    /// honoured, lane volume and balance, and the music lane.
+    pub fn of(tl: &Timeline) -> Self {
+        let mix = mix_lanes_of(&tl.lanes, true);
+        let lanes = tl
+            .lanes
+            .iter()
+            .enumerate()
+            .map(|(k, l)| {
+                if mix.contains(&k) {
+                    let g = db(l.gain_db);
+                    let (a, b) = l.balance_gains();
+                    (g * a, g * b)
+                } else {
+                    (0.0, 0.0)
+                }
+            })
+            .collect();
+        let audible = tl.music_audible(true);
+        let music = tl.music.iter().map(|m| (m.id, if audible { db(m.gain_db + tl.music_lane.gain_db) } else { 0.0 })).collect();
+        Self { lanes, music }
+    }
+
+    fn lane(&self, k: usize) -> (f32, f32) {
+        self.lanes.get(k).copied().unwrap_or((0.0, 0.0))
+    }
+
+    fn music(&self, id: u64) -> f32 {
+        self.music.iter().find(|(i, _)| *i == id).map(|(_, g)| *g).unwrap_or(0.0)
+    }
+}
+
+/// Mixer settings shared between the Editor and a playing preview.
+#[derive(Debug, Default)]
+pub struct LiveMix(Mutex<MixParams>);
+
+impl LiveMix {
+    pub fn new(p: MixParams) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(p)))
+    }
+    /// Change the mix; the preview hears it within one block.
+    pub fn set(&self, p: MixParams) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = p;
+    }
+    pub fn get(&self) -> MixParams {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MusicClip {
+    pub id: u64,
     pub path: PathBuf,
     pub in_s: f64,
     pub out_s: f64,
     /// Timeline start.
     pub at: f64,
-    pub gain: f32,
 }
 
 fn db(g: f32) -> f32 {
@@ -57,17 +125,18 @@ fn db(g: f32) -> f32 {
 }
 
 impl AudioPlan {
+    /// A plan with its own live mix.
     pub fn of(tl: &Timeline, volume: f32) -> Self {
-        let lanes = tl.mix_lanes().into_iter().map(|k| (k, db(tl.lanes[k].gain_db))).collect();
-        let music = if tl.music_lane.muted {
-            Vec::new()
-        } else {
-            tl.music
-                .iter()
-                .map(|m| MusicClip { path: m.source.clone(), in_s: m.in_s, out_s: m.out_s, at: m.at, gain: db(m.gain_db + tl.music_lane.gain_db) })
-                .collect()
-        };
-        Self { lanes, music, volume }
+        Self::with_live(tl, volume, LiveMix::new(MixParams::of(tl)))
+    }
+
+    /// A plan that follows `live`, which is set to `tl`'s mix now.
+    pub fn with_live(tl: &Timeline, volume: f32, live: Arc<LiveMix>) -> Self {
+        live.set(MixParams::of(tl));
+        let lanes = (0..tl.lanes.len()).collect();
+        let offsets = tl.lanes.iter().map(|l| l.offset_ms as f64 / 1000.0).collect();
+        let music = tl.music.iter().map(|m| MusicClip { id: m.id, path: m.source.clone(), in_s: m.in_s, out_s: m.out_s, at: m.at }).collect();
+        Self { lanes, offsets, music, volume, live }
     }
 }
 
@@ -100,6 +169,10 @@ pub struct AudioOut {
 impl AudioOut {
     /// Open the stream; `None` without PipeWire (the preview is then silent).
     pub fn open() -> Option<Self> {
+        Self::open_as(Output::Preview)
+    }
+
+    fn open_as(kind: Output) -> Option<Self> {
         let ring = Arc::new(Ring { buf: Mutex::new(VecDeque::with_capacity(RING_FRAMES * CHANNELS)), space: Condvar::new() });
         let stop = Arc::new(AtomicBool::new(false));
         let (r, s) = (ring.clone(), stop.clone());
@@ -107,7 +180,7 @@ impl AudioOut {
         std::thread::Builder::new()
             .name("cinder-preview-out".into())
             .spawn(move || {
-                if let Err(e) = playback(r, s, ok_tx.clone()) {
+                if let Err(e) = playback(r, s, ok_tx.clone(), kind) {
                     tracing::warn!("preview sound unavailable: {e}");
                     let _ = ok_tx.send(false);
                 }
@@ -144,28 +217,42 @@ impl Drop for AudioOut {
     }
 }
 
-fn playback(ring: Arc<Ring>, stop: Arc<AtomicBool>, ready: std::sync::mpsc::Sender<bool>) -> Result<(), pipewire::Error> {
+/// What a playback stream is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Output {
+    /// The Editor's preview, at the listening volume.
+    Preview,
+    /// A short sound cue (clip saved), at full level.
+    Cue,
+}
+
+fn playback(ring: Arc<Ring>, stop: Arc<AtomicBool>, ready: std::sync::mpsc::Sender<bool>, kind: Output) -> Result<(), pipewire::Error> {
     use pipewire as pw;
     use pw::spa;
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
     let core = context.connect_rc(None)?;
+    let (name, role, description) = match kind {
+        Output::Preview => ("cinder-editor-preview", "Movie", "Cinder editor preview"),
+        Output::Cue => ("cinder-sound-cue", "Notification", "Cinder sounds"),
+    };
     let stream = pw::stream::StreamRc::new(
         core.clone(),
-        "cinder-preview",
+        name,
         pw::properties::properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CATEGORY => "Playback",
-            *pw::keys::MEDIA_ROLE => "Movie",
+            *pw::keys::MEDIA_ROLE => role,
             *pw::keys::APP_NAME => cinder_core::brand::APP_DISPLAY_NAME,
-            *pw::keys::NODE_NAME => "cinder-editor-preview",
-            *pw::keys::NODE_DESCRIPTION => "Cinder editor preview",
+            *pw::keys::NODE_NAME => name,
+            *pw::keys::NODE_DESCRIPTION => description,
             *pw::keys::NODE_LATENCY => "1024/48000",
         },
     )?;
     let r = ring.clone();
-    let mut gain = listen_gain();
+    let level = move || if kind == Output::Preview { listen_gain() } else { 1.0 };
+    let mut gain = level();
     let _listener = stream
         .add_local_listener_with_user_data(())
         .process(move |stream, _| {
@@ -179,7 +266,7 @@ fn playback(ring: Arc<Ring>, stop: Arc<AtomicBool>, ready: std::sync::mpsc::Send
                 let frames = if requested > 0 { requested.min(cap) } else { cap.min(BLOCK) };
                 let mut q = r.buf.lock().expect("ring poisoned");
                 // Glide to the listening volume over the block: no clicks.
-                let target = listen_gain();
+                let target = level();
                 let step = (target - gain) / frames.max(1) as f32;
                 for (i, out) in bytes[..frames * CHANNELS * 4].chunks_exact_mut(4).enumerate() {
                     if i % CHANNELS == 0 {
@@ -221,6 +308,115 @@ fn playback(ring: Arc<Ring>, stop: Arc<AtomicBool>, ready: std::sync::mpsc::Send
     Ok(())
 }
 
+// ---- sound cues -------------------------------------------------------------------
+
+/// A short sound Cinder plays to confirm something happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cue {
+    /// A clip was saved.
+    Saved,
+}
+
+/// A picked sound file plays for at most this long, so a whole song can't
+/// run over the game.
+pub const CUE_MAX: Duration = Duration::from_secs(4);
+
+/// The built-in sounds, synthesised: two rising notes for a save.
+/// 48 kHz stereo f32.
+pub fn synth_cue(cue: Cue) -> Vec<f32> {
+    let notes: &[(f32, f32, f32)] = match cue {
+        // (start s, frequency, length s)
+        Cue::Saved => &[(0.0, 880.0, 0.32), (0.09, 1318.5, 0.42)],
+    };
+    let total = notes.iter().map(|(at, _, len)| at + len).fold(0.0, f32::max);
+    let frames = (total * RATE as f32) as usize;
+    let mut out = vec![0.0f32; frames * CHANNELS];
+    for &(at, freq, len) in notes {
+        let start = (at * RATE as f32) as usize;
+        let n = (len * RATE as f32) as usize;
+        for i in 0..n {
+            let t = i as f32 / RATE as f32;
+            // Quick attack, bell-like decay, a touch of the octave above.
+            let env = (t / 0.004).min(1.0) * (-t * 9.0).exp() * (1.0 - i as f32 / n as f32).min(1.0);
+            let v = 0.22 * env * ((std::f32::consts::TAU * freq * t).sin() + 0.25 * (std::f32::consts::TAU * freq * 2.0 * t).sin());
+            if let Some(slot) = out.get_mut((start + i) * CHANNELS..(start + i) * CHANNELS + CHANNELS) {
+                for s in slot {
+                    *s += v;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decode the first [`CUE_MAX`] of an audio file as 48 kHz stereo f32,
+/// fading out over the last 150 ms when it is cut short.
+pub fn decode_cue(path: &Path) -> Result<Vec<f32>, String> {
+    let mut r = Reader::open(path, 0, 0.0, CUE_MAX.as_secs_f64()).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    loop {
+        let block = r.read(BLOCK).map_err(|e| e.to_string())?;
+        if block.is_empty() {
+            break;
+        }
+        out.extend(block);
+    }
+    if out.is_empty() {
+        return Err("the file has no sound".into());
+    }
+    let frames = out.len() / CHANNELS;
+    if frames as f64 >= CUE_MAX.as_secs_f64() * RATE as f64 - 1.0 {
+        let fade = (RATE as usize * 15 / 100).min(frames);
+        for f in 0..fade {
+            let g = 1.0 - f as f32 / fade as f32;
+            let i = (frames - fade + f) * CHANNELS;
+            for s in &mut out[i..i + CHANNELS] {
+                *s *= g;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Check that a file can be used as a cue; returns its playing length.
+pub fn check_cue(path: &Path) -> Result<Duration, String> {
+    decode_cue(path).map(|s| Duration::from_secs_f64((s.len() / CHANNELS) as f64 / RATE as f64))
+}
+
+/// Play a cue in the background: `file` if given and playable, else the
+/// built-in sound, at `volume` (0 to 1). Never blocks; silent without
+/// PipeWire.
+pub fn play_cue(cue: Cue, file: Option<PathBuf>, volume: f32) {
+    let volume = volume.clamp(0.0, 1.0);
+    if volume <= 0.0 {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("cinder-cue".into()).spawn(move || {
+        let mut samples = match file.as_deref().map(decode_cue) {
+            Some(Ok(s)) => s,
+            Some(Err(e)) => {
+                tracing::warn!("save sound unusable ({e}); playing the built-in one");
+                synth_cue(cue)
+            }
+            None => synth_cue(cue),
+        };
+        for s in &mut samples {
+            *s = (*s * volume).clamp(-1.0, 1.0);
+        }
+        let Some(out) = AudioOut::open_as(Output::Cue) else { return };
+        let never = AtomicBool::new(false);
+        for chunk in samples.chunks(BLOCK * CHANNELS) {
+            out.push(chunk, &never);
+        }
+        // Let the last of it play before the stream closes.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !out.ring.buf.lock().expect("ring poisoned").is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    });
+}
+
 // ---- reading one audio stream ------------------------------------------------------
 
 /// Decodes one audio stream of a file from `start` to `end` (source seconds)
@@ -254,6 +450,13 @@ impl Reader {
         let ts = (start.max(0.0) * 1e6) as i64;
         let _ = input.seek(ts, ..ts + 1);
         Ok(Self { input, stream: index, tb, decoder, resampler: None, buf: VecDeque::new(), skip: None, start, left: ((end - start).max(0.0) * RATE as f64) as u64, eof: false })
+    }
+
+    /// Start with this many frames of silence (a lane moved later than
+    /// the start of its file).
+    fn lead(&mut self, frames: usize) {
+        self.buf.extend(std::iter::repeat_n(0.0, frames * CHANNELS));
+        self.left += frames as u64;
     }
 
     /// Up to `frames` frames (fewer only at the end).
@@ -371,9 +574,11 @@ impl Tempo {
 
 // ---- the timeline mixer ----------------------------------------------------------
 
-/// One clip's audio: the planned lanes, mixed, at the clip's speed.
+/// One clip's audio: every lane, mixed with the live gains, at the clip's
+/// speed.
 struct ClipVoice {
-    readers: Vec<(Reader, f32)>,
+    /// (lane, its reader).
+    readers: Vec<(usize, Reader)>,
     tempo: Option<Tempo>,
     out: VecDeque<f32>,
     /// Timeline frames this clip still owes.
@@ -384,7 +589,20 @@ impl ClipVoice {
     fn open(seg: &Segment, plan: &AudioPlan, from: f64) -> Self {
         let offset = (from - seg.start).max(0.0);
         let src_from = seg.in_s + offset * seg.speed;
-        let readers = plan.lanes.iter().filter_map(|&(k, g)| Reader::open(&seg.path, k, src_from, seg.out_s).ok().map(|r| (r, g))).collect();
+        let readers = plan
+            .lanes
+            .iter()
+            .filter_map(|&k| {
+                // A later lane reads from further back in its source.
+                let shift = plan.offsets.get(k).copied().unwrap_or(0.0) * seg.speed;
+                let start = src_from - shift;
+                let lead = ((-start).max(0.0) * RATE as f64) as usize;
+                Reader::open(&seg.path, k, start.max(0.0), (seg.out_s - shift).max(0.0)).ok().map(|mut r| {
+                    r.lead(lead);
+                    (k, r)
+                })
+            })
+            .collect();
         let tempo = if (seg.speed - 1.0).abs() > 1e-6 {
             Tempo::new(seg.speed).inspect_err(|e| tracing::warn!("preview speed audio: {e}")).ok()
         } else {
@@ -395,7 +613,7 @@ impl ClipVoice {
     }
 
     /// Exactly `frames` frames of this clip (silence where it has none).
-    fn read(&mut self, frames: usize) -> Vec<f32> {
+    fn read(&mut self, frames: usize, params: &MixParams) -> Vec<f32> {
         let want = frames * CHANNELS;
         let mut guard = 0;
         while self.out.len() < want && guard < 64 {
@@ -404,11 +622,17 @@ impl ClipVoice {
             let src = BLOCK.max(frames);
             let mut mix = vec![0f32; src * CHANNELS];
             let mut got = 0;
-            for (r, g) in &mut self.readers {
+            for (k, r) in &mut self.readers {
+                // Read even silent lanes, so they stay in step for unmuting.
                 if let Ok(s) = r.read(src) {
                     got = got.max(s.len());
-                    for (m, v) in mix.iter_mut().zip(s) {
-                        *m += v * *g;
+                    let (gl, gr) = params.lane(*k);
+                    if gl == 0.0 && gr == 0.0 {
+                        continue;
+                    }
+                    for (pair, v) in mix.chunks_exact_mut(2).zip(s.chunks_exact(2)) {
+                        pair[0] += v[0] * gl;
+                        pair[1] += v[1] * gr;
                     }
                 }
             }
@@ -468,6 +692,7 @@ impl TimelineMixer {
         }
         let frames = BLOCK.min((((self.end - self.t) * RATE as f64).ceil() as usize).max(1));
         let mut block = vec![0f32; frames * CHANNELS];
+        let params = self.plan.live.get();
 
         // The clip under the playhead, moving on to the next as each ends.
         let mut filled = 0;
@@ -479,7 +704,7 @@ impl TimelineMixer {
                 continue;
             }
             let n = (frames - filled).min(v.left as usize);
-            for (b, s) in block[filled * CHANNELS..].iter_mut().zip(v.read(n)) {
+            for (b, s) in block[filled * CHANNELS..].iter_mut().zip(v.read(n, &params)) {
                 *b += s;
             }
             filled += n;
@@ -500,10 +725,11 @@ impl TimelineMixer {
             if m.reader.is_none() {
                 m.reader = Reader::open(&c.path, 0, c.in_s + (t0 - a).max(0.0), c.out_s).ok();
             }
+            let gain = params.music(c.id);
             if let Some(r) = m.reader.as_mut()
                 && let Ok(s) = r.read(frames.saturating_sub(skip)) {
                     for (bv, v) in block[skip * CHANNELS..].iter_mut().zip(s) {
-                        *bv += v * c.gain;
+                        *bv += v * gain;
                     }
                 }
         }
@@ -550,16 +776,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn built_in_cues_are_short_and_never_clip() {
+        for cue in [Cue::Saved] {
+            let s = synth_cue(cue);
+            let secs = (s.len() / CHANNELS) as f32 / RATE as f32;
+            assert!(secs > 0.05 && secs < 1.0, "{cue:?} lasts {secs}s");
+            assert!(s.iter().all(|v| v.abs() < 1.0));
+            assert!(s.iter().any(|v| v.abs() > 0.05), "{cue:?} is audible");
+        }
+    }
+
+    #[test]
+    fn files_that_are_not_audio_are_refused() {
+        assert!(check_cue(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))).is_err());
+        assert!(check_cue(Path::new("/nonexistent.ogg")).is_err());
+    }
+
+    #[test]
     fn plan_follows_the_mix_rule_and_music_lane() {
         let mut tl = Timeline::default();
-        tl.add_clip(PathBuf::from("a.mkv"), 10.0, 1920, 1080, 60.0, 4);
+        let id4 = tl.add_clip(PathBuf::from("a.mkv"), 10.0, 1920, 1080, 60.0, 4);
+        tl.set_audio_names(id4, ["Master", "Game", "Mic", "External"].map(String::from).to_vec());
         tl.lanes[1].gain_db = -6.0;
         tl.add_music(PathBuf::from("m.ogg"), 5.0, 1.0);
         let p = AudioPlan::of(&tl, 1.0);
-        assert_eq!(p.lanes.iter().map(|(k, _)| *k).collect::<Vec<_>>(), vec![1, 2, 3]);
-        assert!((p.lanes[0].1 - 0.501).abs() < 0.01);
-        assert_eq!(p.music.len(), 1);
+        // Every lane is decoded; Master is silent under its parts.
+        assert_eq!(p.lanes, vec![0, 1, 2, 3]);
+        let m = p.live.get();
+        assert_eq!(m.lanes[0], (0.0, 0.0));
+        assert!((m.lanes[1].0 - 0.501).abs() < 0.01);
+        assert!(m.music[0].1 > 0.1);
         tl.music_lane.muted = true;
-        assert!(AudioPlan::of(&tl, 1.0).music.is_empty());
+        assert_eq!(MixParams::of(&tl).music[0].1, 0.0);
+        // Solo: only that lane, no music; balance splits left and right.
+        tl.music_lane.muted = false;
+        tl.lanes[2].solo = true;
+        tl.lanes[2].pan = 1.0;
+        let m = MixParams::of(&tl);
+        assert_eq!(m.lanes[1], (0.0, 0.0));
+        assert_eq!(m.lanes[2], (0.0, 1.0));
+        assert_eq!(m.music[0].1, 0.0);
+        // Changing the live mix is seen by a plan that shares it.
+        let live = LiveMix::new(MixParams::default());
+        let p = AudioPlan::with_live(&tl, 1.0, live.clone());
+        tl.lanes[2].solo = false;
+        live.set(MixParams::of(&tl));
+        assert!(p.live.get().lanes[1].0 > 0.0);
     }
 }

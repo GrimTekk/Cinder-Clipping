@@ -8,6 +8,8 @@ use std::path::PathBuf;
 #[serde(rename_all = "kebab-case")]
 pub enum Action {
     SaveClip,
+    /// Save only the last this many seconds of the buffer (extra clip keys).
+    SaveClipFor(u32),
     ToggleRecording,
     StartRecording,
     StopRecording,
@@ -22,6 +24,8 @@ pub enum Action {
 }
 
 impl Action {
+    /// Every action without a parameter. `SaveClipFor` is spelled
+    /// `save-clip-<seconds>`, e.g. `save-clip-30`.
     pub const ALL: [Action; 12] = [
         Action::SaveClip,
         Action::ToggleRecording,
@@ -37,8 +41,9 @@ impl Action {
         Action::Quit,
     ];
 
-    pub fn name(self) -> &'static str {
-        match self {
+    pub fn name(self) -> String {
+        let s = match self {
+            Action::SaveClipFor(secs) => return format!("save-clip-{secs}"),
             Action::SaveClip => "save-clip",
             Action::ToggleRecording => "toggle-recording",
             Action::StartRecording => "start-recording",
@@ -51,11 +56,13 @@ impl Action {
             Action::ToggleReplay => "toggle-replay",
             Action::Show => "show",
             Action::Quit => "quit",
-        }
+        };
+        s.to_owned()
     }
 
-    pub fn description(self) -> &'static str {
-        match self {
+    pub fn description(self) -> String {
+        let s = match self {
+            Action::SaveClipFor(secs) => return format!("Save the last {} as a clip", crate::config::fmt_secs(secs)),
             Action::SaveClip => "Save the replay buffer as a clip",
             Action::ToggleRecording => "Start or stop a manual recording",
             Action::StartRecording => "Start a manual recording",
@@ -68,11 +75,17 @@ impl Action {
             Action::ToggleReplay => "Turn the replay buffer on or off",
             Action::Show => "Open the main window",
             Action::Quit => "Quit the app (stops capture)",
-        }
+        };
+        s.to_owned()
     }
 
     pub fn parse(s: &str) -> Option<Action> {
-        Self::ALL.into_iter().find(|a| a.name() == s.trim())
+        let s = s.trim();
+        if let Some(rest) = s.strip_prefix("save-clip-") {
+            let secs = rest.trim_end_matches('s').parse::<u32>().ok()?;
+            return (secs > 0).then_some(Action::SaveClipFor(secs));
+        }
+        Self::ALL.into_iter().find(|a| a.name() == s)
     }
 }
 
@@ -91,9 +104,14 @@ mod tests {
     #[test]
     fn names_round_trip() {
         for a in Action::ALL {
-            assert_eq!(Action::parse(a.name()), Some(a));
+            assert_eq!(Action::parse(&a.name()), Some(a));
         }
         assert_eq!(Action::parse(" save-clip\n"), Some(Action::SaveClip));
         assert_eq!(Action::parse("nope"), None);
+        assert_eq!(Action::parse("save-clip-30"), Some(Action::SaveClipFor(30)));
+        assert_eq!(Action::parse("save-clip-45s"), Some(Action::SaveClipFor(45)));
+        assert_eq!(Action::parse("save-clip-0"), None);
+        assert_eq!(Action::SaveClipFor(15).name(), "save-clip-15");
+        assert_eq!(Action::parse(&Action::SaveClipFor(90).name()), Some(Action::SaveClipFor(90)));
     }
 }

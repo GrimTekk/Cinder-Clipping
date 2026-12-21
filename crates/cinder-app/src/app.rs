@@ -23,6 +23,11 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Home,
+    /// The three kinds of capture, each a page of its own.
+    Clips,
+    Sessions,
+    Screenshots,
+    /// A folder or Favourites, opened from the sidebar's Folders.
     Library,
     Editor,
     Audio,
@@ -31,14 +36,60 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [Tab::Home, Tab::Library, Tab::Editor, Tab::Audio, Tab::Settings, Tab::About];
-    /// The main navigation; About sits on its own at the foot of the sidebar.
-    pub const MAIN: [Tab; 5] = [Tab::Home, Tab::Library, Tab::Editor, Tab::Audio, Tab::Settings];
+    pub const ALL: [Tab; 9] = [Tab::Home, Tab::Clips, Tab::Sessions, Tab::Screenshots, Tab::Library, Tab::Editor, Tab::Audio, Tab::Settings, Tab::About];
+    /// The main navigation; the folders follow it, Settings and About sit at
+    /// the foot of the sidebar.
+    pub const MAIN: [Tab; 6] = [Tab::Home, Tab::Clips, Tab::Sessions, Tab::Screenshots, Tab::Editor, Tab::Audio];
+
+    /// A page that lists captures.
+    pub fn is_library(self) -> bool {
+        matches!(self, Tab::Clips | Tab::Sessions | Tab::Screenshots | Tab::Library)
+    }
+
+    /// The page for a kind of capture.
+    pub fn for_kind(kind: MediaKind) -> Tab {
+        match kind {
+            MediaKind::Session => Tab::Sessions,
+            MediaKind::Screenshot => Tab::Screenshots,
+            _ => Tab::Clips,
+        }
+    }
+
+    /// Which captures a kind page shows.
+    pub fn filter(self) -> Option<LibraryFilter> {
+        match self {
+            Tab::Clips => Some(LibraryFilter::Clips),
+            Tab::Sessions => Some(LibraryFilter::Sessions),
+            Tab::Screenshots => Some(LibraryFilter::Screenshots),
+            _ => None,
+        }
+    }
+    /// At the foot of the sidebar.
+    pub const FOOT: [Tab; 2] = [Tab::Settings, Tab::About];
+
+    /// Each page's own colour, for its icon.
+    pub fn hue(self) -> iced::Color {
+        use crate::views::hue;
+        match self {
+            Tab::Home => hue::ORANGE,
+            Tab::Clips => hue::BLUE,
+            Tab::Sessions => hue::RED,
+            Tab::Screenshots => hue::YELLOW,
+            Tab::Library => hue::BLUE,
+            Tab::Editor => hue::PINK,
+            Tab::Audio => hue::GREEN,
+            Tab::Settings => hue::TEAL,
+            Tab::About => hue::PURPLE,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Home => "Home",
-            Tab::Library => "Library",
+            Tab::Clips => "All Clips",
+            Tab::Sessions => "Sessions",
+            Tab::Screenshots => "Screenshots",
+            Tab::Library => "Folders",
             Tab::Editor => "Editor",
             Tab::Audio => "Audio",
             Tab::Settings => "Settings",
@@ -49,7 +100,10 @@ impl Tab {
     pub fn icon(self) -> Icon {
         match self {
             Tab::Home => Icon::House,
-            Tab::Library => Icon::LayoutGrid,
+            Tab::Clips => Icon::Film,
+            Tab::Sessions => Icon::Video,
+            Tab::Screenshots => Icon::Image,
+            Tab::Library => Icon::Folder,
             Tab::Editor => Icon::Scissors,
             Tab::Audio => Icon::AudioLines,
             Tab::Settings => Icon::Settings,
@@ -69,16 +123,18 @@ pub enum SettingsPage {
     Hotkeys,
     Storage,
     Games,
+    Overlay,
     Appearance,
 }
 
 impl SettingsPage {
-    pub const ALL: [SettingsPage; 6] = [
+    pub const ALL: [SettingsPage; 7] = [
         SettingsPage::General,
         SettingsPage::Capture,
         SettingsPage::Hotkeys,
         SettingsPage::Storage,
         SettingsPage::Games,
+        SettingsPage::Overlay,
         SettingsPage::Appearance,
     ];
 
@@ -89,7 +145,21 @@ impl SettingsPage {
             SettingsPage::Hotkeys => Icon::Keyboard,
             SettingsPage::Storage => Icon::HardDrive,
             SettingsPage::Games => Icon::Gamepad2,
+            SettingsPage::Overlay => Icon::Mouse,
             SettingsPage::Appearance => Icon::Palette,
+        }
+    }
+
+    pub fn hue(self) -> iced::Color {
+        use crate::views::hue;
+        match self {
+            SettingsPage::General => hue::TEAL,
+            SettingsPage::Capture => hue::RED,
+            SettingsPage::Hotkeys => hue::YELLOW,
+            SettingsPage::Storage => hue::BLUE,
+            SettingsPage::Games => hue::GREEN,
+            SettingsPage::Overlay => hue::ORANGE,
+            SettingsPage::Appearance => hue::PINK,
         }
     }
 
@@ -100,6 +170,7 @@ impl SettingsPage {
             SettingsPage::Hotkeys => "Global shortcuts",
             SettingsPage::Storage => "Folders, names and cleanup",
             SettingsPage::Games => "Detection and per-game rules",
+            SettingsPage::Overlay => "Show your keys and clicks in clips",
             SettingsPage::Appearance => "Themes and fine-tuning",
         }
     }
@@ -111,6 +182,7 @@ impl SettingsPage {
             SettingsPage::Hotkeys => "Hotkeys",
             SettingsPage::Storage => "Storage",
             SettingsPage::Games => "Games",
+            SettingsPage::Overlay => "Overlay",
             SettingsPage::Appearance => "Appearance",
         }
     }
@@ -120,7 +192,6 @@ impl SettingsPage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Drawer {
     Encoder,
-    AudioAdvanced,
     StorageRules,
     Hotkeys,
 }
@@ -176,19 +247,6 @@ pub enum MetaField {
 }
 
 impl LibraryFilter {
-    pub const ALL: [LibraryFilter; 5] =
-        [LibraryFilter::All, LibraryFilter::Clips, LibraryFilter::Sessions, LibraryFilter::Screenshots, LibraryFilter::Starred];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            LibraryFilter::All => "All",
-            LibraryFilter::Clips => "Clips",
-            LibraryFilter::Sessions => "Sessions",
-            LibraryFilter::Screenshots => "Screenshots",
-            LibraryFilter::Starred => "Starred",
-        }
-    }
-
     pub fn matches(self, item: &LibraryItem) -> bool {
         match self {
             LibraryFilter::All => true,
@@ -258,8 +316,8 @@ pub struct Meter {
 }
 
 impl Meter {
-    /// Rise fast (but not instantly) and fall slowly, like a desk meter.
-    const ATTACK_S: f32 = 0.045;
+    /// Rise almost at once and fall slowly, like a desk meter.
+    const ATTACK_S: f32 = 0.018;
     const RELEASE_S: f32 = 0.30;
     const PEAK_HOLD_S: f32 = 1.0;
     const PEAK_FALL_PER_S: f32 = 0.35;
@@ -267,7 +325,9 @@ impl Meter {
     fn feed(&mut self, l: cinder_engine::Level) {
         use crate::views::meter::bar_fraction;
         // RMS is how loud it sounds; +3 dB so a full-scale tone reads 0 dB.
-        self.target = bar_fraction(l.rms * std::f32::consts::SQRT_2);
+        // The peak lifts it too, so a word or a click shows the moment it
+        // starts rather than once the average catches up.
+        self.target = bar_fraction((l.rms * std::f32::consts::SQRT_2).max(l.peak * 0.7));
         let p = bar_fraction(l.peak);
         if p >= self.peak {
             self.peak = p;
@@ -338,22 +398,57 @@ pub enum Message {
     BulkStar(bool),
     BulkFolder(Option<String>),
     BulkTrash,
+    /// The close question: quit (true) or keep running in the tray.
+    CloseChoice(window::Id, bool),
+    CloseRemember(bool),
+    /// The delete question was answered yes.
+    TrashConfirmed(Vec<PathBuf>),
+    DeleteFolderConfirmed(String),
     BulkToEditor,
     /// Put back what was last moved to the trash.
     UndoTrash,
     DismissUndo,
     /// Modifier keys, so a click knows about Ctrl and Shift.
     Modifiers(iced::keyboard::Modifiers),
+    /// Open the shortcut popup for one shortcut.
+    KeyCaptureOpen(KeyTarget),
+    /// Keep the combination pressed in the popup.
+    KeyCaptureSave,
+    /// Leave the shortcut unset.
+    KeyCaptureClear,
+    KeyCaptureCancel,
+    /// Rename an app track: start (with its app), type, keep, or give up.
+    FolderRenameStart(String),
+    FolderRenameInput(String),
+    FolderRenameDone,
+    TrackRenameStart(String),
+    TrackRenameInput(String),
+    TrackRenameDone,
+    TrackRenameCancel,
     MetaEdited(MetaField, String),
     SaveMeta,
     RenameDraft(String),
     CommitRename,
     MoveToFolder(PathBuf, Option<String>),
+    /// A capture was pressed: it may become a drag.
+    LibDragDown(PathBuf),
+    /// The cursor moved while a capture may be dragged.
+    LibCursor(iced::Point),
+    /// The mouse button came up (drop, or a plain click).
+    LibRelease,
+    /// The drag is over a drop target (a folder, or `None` = no folder).
+    LibOver(Option<DropTarget>),
     NewFolderDraft(Option<String>),
+    /// Open the folder popup on an existing folder.
+    EditFolder(String),
+    FolderColor(usize),
+    FolderEmoji(String),
     CreateFolder,
     DeleteFolder(String),
     TrashItem(PathBuf),
     ThumbReady(PathBuf, Option<iced::widget::image::Handle>),
+    /// Home's large still of the newest clip.
+    PosterReady(PathBuf, Option<iced::widget::image::Handle>),
     Probed(PathBuf, Option<cinder_engine::media::thumbs::MediaInfo>),
     ToggleStar(PathBuf),
     Reveal(PathBuf),
@@ -372,6 +467,9 @@ pub enum Message {
     /// Show a context menu for something at a window position.
     OpenMenu(crate::views::menu::MenuTarget, iced::Point),
     CloseMenu,
+    /// Open a dropdown's list, and pick from it.
+    OpenChoices(crate::views::dropdown::Choices),
+    ChoicePick(Box<Message>),
     /// A context menu item: close the menu, then do this.
     MenuPick(Box<Message>),
     /// Select a Library item and put the cursor in its file name field.
@@ -384,13 +482,37 @@ pub enum Message {
     ReselectScreen,
     /// Jump to Settings > Games.
     OpenGamesSettings,
+    /// Settings › Hotkeys.
+    OpenHotkeySettings,
 
     /// Games: pick an executable to add as a game.
     PickGameExecutable,
     GameExecutablePicked(Result<Option<PathBuf>, String>),
-    /// Games: choose from running programs.
-    OpenAppPicker,
+    /// Choose an app, for a game rule or the blocklist.
+    OpenAppPicker(PickerTarget),
+    /// An app was chosen for a list: (what for, name, matcher).
+    PickedApp(PickerTarget, String, String),
+    /// Take an app off a list (the chip's ×).
+    Unlist(PickerTarget, String),
+    /// The overlay layout: select a widget, move or resize one (not saved
+    /// until the drag ends), add or remove one.
+    OverlaySelect(Option<usize>),
+    OverlayWidget(usize, cinder_core::overlay::Widget),
+    OverlaySaved,
+    OverlayAdd(cinder_core::overlay::WidgetKind),
+    OverlayRemove(usize),
+    /// Leave a game's sound out of the Game track, or bring it back.
+    MuteGame(String, bool),
+    /// Show running or installed apps in the picker.
+    PickerSource(PickerSource),
     RunningApps(Vec<cinder_engine::games::RunningApp>),
+    InstalledApps(Vec<cinder_engine::games::RunningApp>),
+    /// Add (name, matcher) to the "Never record these apps" list.
+    BlockApp(String, String),
+    /// The typed fallback for the blocklist: `None` hides it.
+    /// List the audio inputs for the microphone picker.
+    RefreshInputs,
+    InputsListed(Result<Vec<cinder_engine::audio::pipewire_capture::InputDevice>, String>),
     AppPickerSearch(String),
     CloseAppPicker,
     /// Add (name, matcher) as a game rule.
@@ -405,6 +527,33 @@ pub enum Message {
     IpcReady(Result<PathBuf, String>),
     /// Put the About page's build details on the clipboard.
     CopyBuildInfo,
+    /// First-run setup: show this step.
+    WizardStep(usize),
+    /// The clip popup.
+    View(crate::viewer::ViewMsg),
+    /// Put the settings one setup step covers back to their defaults.
+    WizardResetStep(usize),
+    /// First-run setup finished or skipped.
+    WizardClose,
+    /// Settings > General: go through the setup again (asks first, since
+    /// it puts every setting back to its default).
+    RunSetup,
+    /// Reset every setting to its default and start the setup.
+    ResetAndRunSetup,
+    /// Close the confirmation dialog without doing anything.
+    CancelConfirm,
+    /// Look for a newer release; `true` when asked for (not the daily check).
+    CheckUpdates(bool),
+    UpdateChecked(bool, Result<Option<cinder_core::update::Release>, String>),
+    /// Don't announce this release again.
+    SkipUpdate,
+    OpenUrl(String),
+    /// Choose a sound file for saved clips.
+    PickSaveSound,
+    SaveSoundPicked(Result<Option<PathBuf>, String>),
+    SaveSoundImported(Result<PathBuf, String>),
+    /// Play the save sound as it is set up now.
+    TestSaveSound,
     /// Rejected input; changes nothing.
     Noop,
 }
@@ -427,8 +576,12 @@ pub struct Cinder {
 
     pub engine: Option<EngineHandle>,
     pub status: EngineStatus,
-    /// Master, game, mic, comms, and (index 4) the raw mic input.
-    pub meters: [Meter; 5],
+    /// One per audio track, in the order of `status.audio_tracks`.
+    pub meters: Vec<Meter>,
+    /// The microphone as it comes in, before the gate and mute.
+    pub mic_meter: Meter,
+    /// Apps playing sound right now, and where each is recorded.
+    pub playing: Vec<cinder_engine::PlayingApp>,
 
     pub toasts: Vec<Toast>,
     next_toast: u64,
@@ -436,6 +589,9 @@ pub struct Cinder {
     pub window_width: f32,
     pub window_height: f32,
     pub page_anim: Animation<bool>,
+    /// Short reveal animations for things that appear in place: dialogs,
+    /// menus, wizard steps and switched panels.
+    pub anims: std::collections::BTreeMap<Anim, Animation<bool>>,
     /// HiDPI scale of the window.
     pub scale: f32,
     /// The live preview frame (GPU-ready; drawn by `crate::video`).
@@ -453,7 +609,32 @@ pub struct Cinder {
     hotkeys_warned: bool,
     last_hotkey: HashMap<Action, Instant>,
     pub menu: Option<crate::views::menu::ContextMenu>,
+    /// An open dropdown.
+    pub choices: Option<crate::views::dropdown::Choices>,
     pub app_picker: Option<AppPicker>,
+    /// Notes keys for the overlay while it is on.
+    keylog: Option<crate::keylog::Logger>,
+    /// Why keys can't be read, when they can't (shown on the Overlay page).
+    pub key_access: Option<String>,
+    pub overlay_selected: Option<usize>,
+    /// A capture being dragged onto a folder.
+    pub lib_drag: Option<LibDrag>,
+    /// When the last drag ended: the click that ends a drag is not a select.
+    drag_ended: Option<Instant>,
+    /// Typing a blocklist entry by hand (the fallback to the picker).
+    /// A question waiting for a yes or no.
+    pub confirm: Option<Confirm>,
+    /// "Remember my choice" in the close question.
+    pub close_remember: bool,
+    /// The shortcut popup, while one is being changed.
+    pub key_capture: Option<KeyCapture>,
+    /// An app track being renamed: (its app, the name typed so far).
+    pub renaming_track: Option<(String, String)>,
+    /// A Library folder being renamed: (its name, the name typed so far).
+    pub renaming_folder: Option<(String, String)>,
+    /// Audio inputs the microphone can use (listed when the Audio page
+    /// opens); `None` until the first listing arrives.
+    pub inputs: Option<Result<Vec<cinder_engine::audio::pipewire_capture::InputDevice>, String>>,
 
     pub library: Vec<LibraryItem>,
     pub folders: Vec<String>,
@@ -472,13 +653,32 @@ pub struct Cinder {
     pub mods: iced::keyboard::Modifiers,
     pub meta_draft: library::Meta,
     pub rename_draft: String,
-    pub new_folder: Option<String>,
+    /// The new-folder (or edit-folder) popup's draft.
+    pub new_folder: Option<FolderDraft>,
+    pub folder_looks: HashMap<String, library::FolderLook>,
     pub thumbs: HashMap<PathBuf, iced::widget::image::Handle>,
     thumbs_pending: HashSet<PathBuf>,
     probes_pending: HashSet<PathBuf>,
     pub editor: crate::editor::EditorState,
     pub converting: std::collections::BTreeSet<PathBuf>,
     pub ipc_socket: Option<Result<PathBuf, String>>,
+    /// The first-run setup's current step, while it is open.
+    pub wizard: Option<usize>,
+    /// The clip popup, while open.
+    pub viewer: Option<crate::viewer::Viewer>,
+    /// The newest clip's large still for Home, and which clip it is of.
+    pub poster: Option<(PathBuf, iced::widget::image::Handle)>,
+    poster_pending: Option<PathBuf>,
+    /// While the loading screen shows: when the app started.
+    pub booting: Option<Instant>,
+    /// The engine has reported in at least once.
+    status_seen: bool,
+    /// Which way setup last moved: 1 forward, -1 back (steps slide that way).
+    pub wizard_dir: f32,
+    pub update: crate::update::UpdateState,
+    /// Automatic cleanup can't get under the storage limit because the rest
+    /// is starred.
+    pub storage_warning: Option<cinder_core::cleanup::Shortfall>,
 }
 
 impl Cinder {
@@ -509,12 +709,15 @@ impl Cinder {
             last_frame: now,
             engine: None,
             status: EngineStatus::default(),
-            meters: Default::default(),
+            meters: Vec::new(),
+            mic_meter: Meter::default(),
+            playing: Vec::new(),
             toasts: Vec::new(),
             next_toast: 0,
             window_width: 1240.0,
             window_height: 820.0,
             page_anim: Animation::new(true),
+            anims: std::collections::BTreeMap::new(),
             scale: 1.0,
             preview: None,
             preview_sent: None,
@@ -525,10 +728,22 @@ impl Cinder {
             hotkeys_warned: false,
             last_hotkey: HashMap::new(),
             menu: None,
+            choices: None,
             app_picker: None,
+            lib_drag: None,
+            keylog: None,
+            key_access: None,
+            key_capture: None,
+            renaming_track: None,
+            renaming_folder: None,
+            overlay_selected: None,
+            drag_ended: None,
+            confirm: None,
+            close_remember: false,
+            inputs: None,
             library: Vec::new(),
             folders: Vec::new(),
-            library_filter: LibraryFilter::All,
+            library_filter: LibraryFilter::Clips,
             library_folder: None,
             library_layout: LibraryLayout::Grid,
             library_search: String::new(),
@@ -541,12 +756,22 @@ impl Cinder {
             meta_draft: Default::default(),
             rename_draft: String::new(),
             new_folder: None,
+            folder_looks: HashMap::new(),
             thumbs: HashMap::new(),
             thumbs_pending: HashSet::new(),
             probes_pending: HashSet::new(),
             editor: Default::default(),
             converting: Default::default(),
             ipc_socket: None,
+            wizard: None,
+            viewer: None,
+            poster: None,
+            poster_pending: None,
+            booting: Some(Instant::now()),
+            status_seen: false,
+            wizard_dir: 1.0,
+            update: Default::default(),
+            storage_warning: None,
         };
         app.hotkeys_live = app.config.hotkeys.clone();
         crate::editor::apply_listen(&app.config);
@@ -555,8 +780,16 @@ impl Cinder {
         }
 
         let mut tasks = vec![app.refresh_library()];
-        if !app.config.general.start_minimized {
+        if !app.config.general.setup_done {
+            // First run: the setup needs a window, even when set to start hidden.
+            app.wizard = Some(0);
+            tasks.push(app.update(Message::RefreshInputs));
+        }
+        if !app.config.general.start_minimized || app.wizard.is_some() {
             tasks.push(app.open_window());
+        }
+        if app.config.updates.due(chrono::Utc::now().timestamp()) {
+            tasks.push(Task::done(Message::CheckUpdates(false)));
         }
         (app, Task::batch(tasks))
     }
@@ -593,7 +826,8 @@ impl Cinder {
         }
         self.next_toast += 1;
         let now = Instant::now();
-        let visible = Animation::new(false).duration(self.skin.ms(220)).easing(Easing::EaseOutCubic).go(true, now);
+        // Ease in and out the same way, so leaving is as smooth as arriving.
+        let visible = Animation::new(false).duration(self.skin.ms(260)).easing(Easing::EaseInOutCubic).go(true, now);
         self.toasts.push(Toast { id: self.next_toast, kind, title: title.into(), body: body.into(), path, born: now, visible });
         // Keep at most four on screen.
         if self.toasts.len() > 4 {
@@ -611,9 +845,9 @@ impl Cinder {
         let config = self.config.clone();
         library_task(move |db| {
             let items = library::sync(db, &config).map_err(|e| e.to_string())?;
-            let removed = library::run_cleanup(&config, &items);
-            let items = if removed.is_empty() { items } else { library::sync(db, &config).map_err(|e| e.to_string())? };
-            Ok(LibrarySnapshot { items, folders: library::folders(db).map_err(|e| e.to_string())?, removed })
+            let report = library::run_cleanup(&config, &items);
+            let items = if report.removed.is_empty() { items } else { library::sync(db, &config).map_err(|e| e.to_string())? };
+            Ok(LibrarySnapshot { items, folders: library::folders(db).map_err(|e| e.to_string())?, looks: library::folder_looks(db).map_err(|e| e.to_string())?, removed: report.removed, cleanup: Some(report.shortfall) })
         })
     }
 
@@ -624,7 +858,9 @@ impl Cinder {
             Ok(LibrarySnapshot {
                 items: library::items(db).map_err(|e| e.to_string())?,
                 folders: library::folders(db).map_err(|e| e.to_string())?,
+                looks: library::folder_looks(db).map_err(|e| e.to_string())?,
                 removed: Vec::new(),
+                cleanup: None,
             })
         })
     }
@@ -632,6 +868,22 @@ impl Cinder {
     /// Start thumbnails and probes for items that don't have them yet.
     fn fill_library_details(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
+        // Home shows the newest clip large: one sharp still, just for it.
+        if let Some(newest) = self.library.iter().find(|i| i.is_video())
+            && self.poster.as_ref().is_none_or(|(p, _)| *p != newest.path)
+            && self.poster_pending.as_ref() != Some(&newest.path)
+        {
+            self.poster_pending = Some(newest.path.clone());
+            let it = newest.clone();
+            let path = newest.path.clone();
+            tasks.push(Task::perform(
+                async move {
+                    let _permit = WORK_SLOTS.acquire().await;
+                    tokio::task::spawn_blocking(move || library::still(&it, library::POSTER_H)).await.ok().flatten()
+                },
+                move |t| Message::PosterReady(path.clone(), t.map(|(w, h, rgba)| iced::widget::image::Handle::from_rgba(w, h, rgba))),
+            ));
+        }
         for item in &self.library {
             if !self.thumbs.contains_key(&item.path) && self.thumbs_pending.insert(item.path.clone()) {
                 let it = item.clone();
@@ -688,6 +940,21 @@ impl Cinder {
         items
     }
 
+    /// Clips in the Editor whose file is gone are taken off the timeline
+    /// (one step, so Ctrl Z brings them back if the file returns).
+    fn drop_missing_from_editor(&mut self) {
+        let tl = &self.editor.timeline;
+        if tl.clips.iter().map(|c| &c.source).chain(tl.music.iter().map(|m| &m.source)).all(|p| p.exists()) {
+            return;
+        }
+        self.editor.checkpoint();
+        let n = self.editor.timeline.remove_missing(|p| p.exists());
+        if n > 0 {
+            let body = if n == 1 { "Its file was moved or deleted.".to_string() } else { format!("{n} files were moved or deleted.") };
+            self.toast(ToastKind::Info, "Removed from the Editor", &body, None);
+        }
+    }
+
     /// Bulk actions apply to the marked captures, or the open one.
     fn targets(&self) -> Vec<PathBuf> {
         if self.marked.is_empty() { self.selected.iter().cloned().collect() } else { self.marked.iter().cloned().collect() }
@@ -721,6 +988,16 @@ impl Cinder {
     pub fn selected_item(&self) -> Option<&LibraryItem> {
         let sel = self.selected.as_ref()?;
         self.library.iter().find(|i| &i.path == sel)
+    }
+
+    /// Select a capture (its details fill the drafts) from another module.
+    pub fn select_item(&mut self, path: Option<PathBuf>) {
+        self.select(path);
+    }
+
+    /// [`Self::library_op`] for other modules.
+    pub fn library_op_pub(&self, op: impl FnOnce(&mut rusqlite::Connection) -> Result<(), String> + Send + 'static) -> Task<Message> {
+        self.library_op(op)
     }
 
     fn select(&mut self, path: Option<PathBuf>) {
@@ -758,6 +1035,10 @@ impl Cinder {
     }
 
     pub(crate) fn save_config(&mut self) {
+        self.sync_keylog();
+        if let Err(e) = crate::autostart::apply(self.config.general.start_on_login) {
+            tracing::warn!("autostart: {e}");
+        }
         if let Err(e) = self.config.save(&self.config_path) {
             self.toast(ToastKind::Error, "Could not save settings", &e.to_string(), None);
         }
@@ -770,15 +1051,32 @@ impl Cinder {
             && (self.tab_anim.is_animating(now)
                 || self.page_anim.is_animating(now)
                 || self.drawers.values().any(|d| d.is_animating(now))
+                || self.anims.values().any(|d| d.is_animating(now))
                 || !self.toasts.is_empty()
-                || self.meters.iter().any(|m| !m.idle())
+                || self.lib_drag.as_ref().is_some_and(|d| d.active)
+                || self.meters.iter().chain([&self.mic_meter]).any(|m| !m.idle())
                 || (self.tab == Tab::Editor && self.editor.is_playing())
+                || self.booting.is_some()
+                || self.viewer.as_ref().is_some_and(|v| v.busy())
                 || self.status.recording == RecordingState::Recording)
     }
 
     /// Whether the desktop can show its own shortcut settings for Cinder.
     pub fn hotkeys_can_configure(&self) -> bool {
         self.hotkey_control.can_configure() && matches!(self.hotkeys.portal, crate::hotkeys::BackendState::Active(_) | crate::hotkeys::BackendState::Partial(_))
+    }
+
+    /// Start `a`'s reveal over `ms` milliseconds (scaled by the motion
+    /// setting; instant with reduced motion or effects).
+    pub fn kick(&mut self, a: Anim, ms: u64) {
+        self.now = Instant::now();
+        let anim = Animation::new(false).duration(self.skin.ms(ms)).easing(Easing::EaseOutCubic).go(true, self.now);
+        self.anims.insert(a, anim);
+    }
+
+    /// 0.0 (just appeared) to 1.0 (settled).
+    pub fn anim_progress(&self, a: Anim) -> f32 {
+        self.anims.get(&a).map(|x| x.interpolate(0.0, 1.0, self.now)).unwrap_or(1.0)
     }
 
     pub fn drawer_open(&self, d: Drawer) -> bool {
@@ -803,19 +1101,38 @@ impl Cinder {
                 self.scale = s.clamp(0.5, 4.0);
                 self.sync_preview();
             }
-            Message::WindowCloseRequested(id) => {
-                if self.config.general.close_to_tray {
-                    return window::close(id);
+            Message::WindowCloseRequested(id) => match self.config.general.on_close {
+                cinder_core::config::CloseAction::Tray => return window::close(id),
+                cinder_core::config::CloseAction::Quit => {
+                    self.send(Command::Shutdown);
+                    return iced::exit();
                 }
-                self.send(Command::Shutdown);
-                return iced::exit();
+                cinder_core::config::CloseAction::Ask => {
+                    self.confirm = Some(Confirm::Close(id));
+                    self.kick(Anim::Modal, 200);
+                }
+            },
+            Message::CloseRemember(on) => self.close_remember = on,
+            Message::CloseChoice(id, quit) => {
+                self.confirm = None;
+                if self.close_remember {
+                    let action = if quit { cinder_core::config::CloseAction::Quit } else { cinder_core::config::CloseAction::Tray };
+                    self.config.general.on_close = action;
+                    self.save_config();
+                }
+                if quit {
+                    self.send(Command::Shutdown);
+                    return iced::exit();
+                }
+                return window::close(id);
             }
             Message::WindowClosed(id) => {
                 if self.window == Some(id) {
                     // Drop everything that only matters while visible.
                     self.window = None;
                     self.toasts.clear();
-                    self.meters = Default::default();
+                    self.meters.clear();
+                    self.mic_meter = Meter::default();
                     self.menu = None;
                     self.app_picker = None;
                     self.send(Command::SetMetering(false));
@@ -828,10 +1145,22 @@ impl Cinder {
                 let dt = (now - self.last_frame).as_secs_f32().min(0.1);
                 self.last_frame = now;
                 self.now = now;
-                for m in &mut self.meters {
+                for m in self.meters.iter_mut().chain([&mut self.mic_meter]) {
                     m.decay(dt);
                 }
                 self.editor.tick(now);
+                if let Some(v) = self.viewer.as_mut() {
+                    v.tick(now);
+                }
+                // The loading screen stays long enough to be seen, until the
+                // engine is up (or a few seconds pass, whatever happens).
+                if let Some(t0) = self.booting {
+                    let up = now.saturating_duration_since(t0);
+                    if (self.status_seen && up >= Duration::from_millis(1100)) || up >= Duration::from_secs(5) {
+                        self.booting = None;
+                        self.kick(Anim::Boot, 520);
+                    }
+                }
                 for t in &mut self.toasts {
                     if t.visible.value() && now.duration_since(t.born) > Toast::LIFETIME {
                         t.visible.go_mut(false, now);
@@ -843,9 +1172,14 @@ impl Cinder {
             Message::SelectTab(tab) => {
                 self.now = Instant::now();
                 self.menu = None;
+                // A kind page shows that kind, out of any folder.
+                if let Some(f) = tab.filter() {
+                    self.library_filter = f;
+                    self.library_folder = None;
+                }
                 if tab != self.tab {
                     self.page_anim = Animation::new(false).duration(self.skin.ms(240)).easing(Easing::EaseOutCubic).go(true, self.now);
-                    if self.tab == Tab::Library {
+                    if self.tab.is_library() {
                         self.marked.clear();
                     }
                     if self.tab == Tab::Editor {
@@ -857,14 +1191,27 @@ impl Cinder {
                 self.tab = tab;
                 self.tab_anim = self.tab_anim.clone().duration(self.skin.ms(200)).go(tab.index() as f32, self.now);
                 self.sync_preview();
-                if tab == Tab::Library {
+                if tab.is_library() {
                     return self.refresh_library();
                 }
                 if tab == Tab::Editor {
+                    self.drop_missing_from_editor();
                     return crate::editor::load_assets(&mut self.editor);
                 }
+                if tab == Tab::Audio {
+                    return self.update(Message::RefreshInputs);
+                }
             }
-            Message::SelectSettings(page) => self.settings_page = page,
+            Message::RefreshInputs => {
+                return Task::perform(blocking(cinder_engine::audio::pipewire_capture::list_inputs), Message::InputsListed);
+            }
+            Message::InputsListed(list) => self.inputs = Some(list),
+            Message::SelectSettings(page) => {
+                if page != self.settings_page {
+                    self.kick(Anim::SettingsPage, 200);
+                }
+                self.settings_page = page;
+            }
             Message::ToggleDrawer(d) => {
                 self.now = Instant::now();
                 let ms = self.skin.ms(220);
@@ -941,19 +1288,36 @@ impl Cinder {
                 Ok(snap) => {
                     self.library = snap.items;
                     self.folders = snap.folders;
+                    self.folder_looks = snap.looks;
                     if let Some(f) = &self.library_folder
                         && !self.folders.contains(f) {
                             self.library_folder = None;
+                            if self.tab == Tab::Library && self.library_filter != LibraryFilter::Starred {
+                                self.tab = Tab::Clips;
+                                self.library_filter = LibraryFilter::Clips;
+                            }
                         }
                     if self.selected.as_ref().is_some_and(|p| !self.library.iter().any(|i| &i.path == p)) {
                         self.selected = None;
                     }
                     let lib = &self.library;
                     self.marked.retain(|p| lib.iter().any(|i| &i.path == p));
+                    self.drop_missing_from_editor();
                     self.thumbs.retain(|p, _| snap_contains(&self.library, p));
                     if !snap.removed.is_empty() {
-                        let body = format!("{} file(s) removed by your storage rules.", snap.removed.len());
+                        let body = format!("{} file(s) removed by your storage rules. Starred captures are never removed.", snap.removed.len());
                         self.toast(ToastKind::Info, "Storage cleaned up", &body, None);
+                    }
+                    if let Some(shortfall) = snap.cleanup {
+                        // Say so once when it starts, not on every refresh.
+                        if let (Some(sf), None) = (shortfall, self.storage_warning) {
+                            let body = storage_warning_text(&sf);
+                            self.toast(ToastKind::Error, "Over your storage limit", &body, None);
+                            if self.window.is_none() {
+                                crate::notify::send("Over your storage limit".into(), body, None);
+                            }
+                        }
+                        self.storage_warning = shortfall;
                     }
                     return self.fill_library_details();
                 }
@@ -961,14 +1325,38 @@ impl Cinder {
             },
             Message::RefreshLibrary => return self.refresh_library(),
             Message::SetLibraryFilter(f) => {
+                // The kinds have pages of their own; Favourites shows on the
+                // folder page.
+                let tab = match f {
+                    LibraryFilter::Clips => Tab::Clips,
+                    LibraryFilter::Sessions => Tab::Sessions,
+                    LibraryFilter::Screenshots => Tab::Screenshots,
+                    _ => Tab::Library,
+                };
+                if f != self.library_filter || self.library_folder.is_some() {
+                    self.kick(Anim::LibraryView, 240);
+                }
+                let task = if tab != self.tab { self.update(Message::SelectTab(tab)) } else { Task::none() };
                 self.library_filter = f;
                 self.library_folder = None;
+                return task;
             }
             Message::SetLibraryFolder(f) => {
+                if f != self.library_folder {
+                    self.kick(Anim::LibraryView, 240);
+                }
+                let tab = if f.is_some() { Tab::Library } else { Tab::Clips };
+                let task = if tab != self.tab { self.update(Message::SelectTab(tab)) } else { Task::none() };
+                self.library_filter = if f.is_some() { LibraryFilter::All } else { LibraryFilter::Clips };
                 self.library_folder = f;
-                self.library_filter = LibraryFilter::All;
+                return task;
             }
-            Message::SetLibraryLayout(l) => self.library_layout = l,
+            Message::SetLibraryLayout(l) => {
+                if l != self.library_layout {
+                    self.kick(Anim::LibraryView, 220);
+                }
+                self.library_layout = l;
+            }
             Message::LibrarySearch(q) => self.library_search = q,
             Message::SelectItem(Some(p)) if self.mods.control() || self.mods.shift() => {
                 // Ctrl click toggles one; Shift click takes the run from the
@@ -995,11 +1383,21 @@ impl Cinder {
                     self.selected = None;
                 }
             }
+            Message::SelectItem(_) if self.drag_ended.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) => {}
             Message::SelectItem(p) => {
                 self.marked.clear();
                 self.mark_anchor = p.clone();
-                let same = p.is_some() && p == self.selected;
-                self.select(if same { None } else { p });
+                // A capture opens in the popup; None closes it.
+                match p {
+                    Some(p) => {
+                        self.select(Some(p.clone()));
+                        return crate::viewer::open(self, p);
+                    }
+                    None => {
+                        self.select(None);
+                        return crate::viewer::update(self, crate::viewer::ViewMsg::Close);
+                    }
+                }
             }
             Message::SetLibrarySort(s) => self.library_sort = s,
             Message::MarkAll => {
@@ -1008,7 +1406,95 @@ impl Cinder {
                 self.selected = None;
             }
             Message::ClearMarks => self.marked.clear(),
-            Message::Modifiers(m) => self.mods = m,
+            Message::Modifiers(m) => {
+                self.mods = m;
+                if let Some(k) = self.key_capture.as_mut() {
+                    // Pressing a modifier again starts a new combination.
+                    if k.combo.is_some() && !m.is_empty() && m != k.held {
+                        k.combo = None;
+                        k.note = None;
+                    }
+                    k.held = m;
+                }
+            }
+            Message::KeyCaptureOpen(target) => {
+                self.key_capture = Some(KeyCapture { target, held: self.mods, combo: None, note: None });
+                self.kick(Anim::Modal, 200);
+            }
+            Message::KeyCaptureCancel => self.key_capture = None,
+            Message::FolderRenameStart(name) => {
+                self.renaming_folder = Some((name.clone(), name));
+                return iced::widget::operation::focus(iced::widget::Id::new("folder-rename"));
+            }
+            Message::FolderRenameInput(v) => {
+                if let Some((_, d)) = self.renaming_folder.as_mut() {
+                    *d = v.chars().take(60).collect();
+                }
+            }
+            Message::FolderRenameDone => {
+                if let Some((old, new)) = self.renaming_folder.take() {
+                    let new = new.trim().to_string();
+                    if !new.is_empty() && new != old {
+                        if self.library_folder.as_deref() == Some(old.as_str()) {
+                            self.library_folder = Some(new.clone());
+                        }
+                        return self.library_op(move |db| library::rename_folder(db, &old, &new).map_err(|e| e.to_string()));
+                    }
+                }
+            }
+            Message::TrackRenameStart(entry) => {
+                let now = self.config.audio.track_name(&entry).map(str::to_string).unwrap_or_else(|| cinder_engine::games::app_display_name(&entry));
+                self.renaming_track = Some((entry, now));
+                return iced::widget::operation::focus(iced::widget::Id::new("track-rename"));
+            }
+            Message::TrackRenameInput(v) => {
+                if let Some((_, d)) = self.renaming_track.as_mut() {
+                    *d = v.chars().take(40).collect();
+                }
+            }
+            Message::TrackRenameCancel => self.renaming_track = None,
+            Message::TrackRenameDone => {
+                if let Some((entry, name)) = self.renaming_track.take() {
+                    let key = entry.trim().to_ascii_lowercase();
+                    let original = cinder_engine::games::app_display_name(&entry);
+                    let name = name.trim().to_string();
+                    return self.update(edit(move |c| {
+                        // Blank, or back to the real name: no rename.
+                        if name.is_empty() || name == original {
+                            c.audio.track_names.remove(&key);
+                        } else {
+                            c.audio.track_names.insert(key.clone(), name.clone());
+                        }
+                    }));
+                }
+            }
+            Message::KeyCaptureClear => {
+                if let Some(k) = self.key_capture.take() {
+                    return self.update(edit(move |c| k.target.set(c, String::new())));
+                }
+            }
+            Message::KeyCaptureSave => {
+                if let Some(k) = self.key_capture.take()
+                    && let Some(combo) = k.combo
+                {
+                    return self.update(edit(move |c| {
+                        // One shortcut per combination: it moves here.
+                        let parsed = crate::hotkeys::keys::Combo::parse(&combo);
+                        let others = [Action::SaveClip, Action::ToggleRecording, Action::TogglePause, Action::Screenshot, Action::ScreenshotRegion, Action::ToggleMic]
+                            .map(KeyTarget::Action)
+                            .into_iter()
+                            .chain((0..c.hotkeys.extra_clips.len()).map(KeyTarget::Extra))
+                            .filter(|t| *t != k.target)
+                            .collect::<Vec<_>>();
+                        for t in others {
+                            if parsed.is_some() && crate::hotkeys::keys::Combo::parse(&t.get(c)) == parsed {
+                                t.set(c, String::new());
+                            }
+                        }
+                        k.target.set(c, combo.clone());
+                    }));
+                }
+            }
             Message::BulkStar(starred) => {
                 let paths = self.targets();
                 for item in self.library.iter_mut().filter(|i| paths.contains(&i.path)) {
@@ -1022,7 +1508,28 @@ impl Cinder {
             }
             Message::BulkTrash => {
                 let paths = self.targets();
+                if !paths.is_empty() {
+                    self.confirm = Some(Confirm::Trash(paths));
+                    self.kick(Anim::Modal, 200);
+                }
+            }
+            Message::TrashConfirmed(paths) => {
+                self.confirm = None;
+                // The popup was showing one of them: it closes.
+                if self.viewer.as_ref().is_some_and(|v| paths.contains(&v.path)) {
+                    let _ = crate::viewer::update(self, crate::viewer::ViewMsg::Close);
+                }
                 return self.trash(paths);
+            }
+            Message::DeleteFolderConfirmed(name) => {
+                self.confirm = None;
+                if self.library_folder.as_deref() == Some(&name) {
+                    self.library_folder = None;
+                    if self.tab == Tab::Library {
+                        let _ = self.update(Message::SelectTab(Tab::Clips));
+                    }
+                }
+                return self.library_op(move |db| library::delete_folder(db, &name).map_err(|e| e.to_string()));
             }
             Message::BulkToEditor => {
                 let videos: Vec<PathBuf> = self.library.iter().filter(|i| i.is_video() && (self.marked.contains(&i.path) || (self.marked.is_empty() && self.selected.as_ref() == Some(&i.path)))).map(|i| i.path.clone()).collect();
@@ -1072,26 +1579,138 @@ impl Cinder {
                     return self.library_op(move |db| library::rename_file(db, &path, &stem).map(|_| ()));
                 }
             }
+            Message::LibDragDown(path) => {
+                self.lib_drag = Some(LibDrag { path, start: None, pos: iced::Point::ORIGIN, active: false, over: None, shown: Animation::new(false).duration(self.skin.ms(160)).easing(Easing::EaseOutCubic) });
+            }
+            Message::LibCursor(p) => {
+                let now = self.now;
+                if let Some(d) = &mut self.lib_drag {
+                    let start = *d.start.get_or_insert(p);
+                    d.pos = p;
+                    // A few pixels of movement turn a press into a drag.
+                    if !d.active && (p.x - start.x).hypot(p.y - start.y) > 6.0 {
+                        d.active = true;
+                        d.shown.go_mut(true, now);
+                    }
+                }
+            }
+            Message::LibOver(t) => {
+                if let Some(d) = &mut self.lib_drag {
+                    d.over = t;
+                }
+            }
+            Message::LibRelease => {
+                if let Some(d) = self.lib_drag.take()
+                    && d.active
+                {
+                    self.drag_ended = Some(Instant::now());
+                    if let Some(target) = d.over {
+                        // Dragging one of several selected moves them all.
+                        let paths: Vec<PathBuf> = if self.marked.len() > 1 && self.marked.contains(&d.path) { self.marked.iter().cloned().collect() } else { vec![d.path] };
+                        let folder = match target {
+                            DropTarget::Folder(f) => Some(f),
+                            DropTarget::Unfiled => None,
+                            // Onto Favourites: starred, wherever they are filed.
+                            DropTarget::Favourites => {
+                                let n = paths.len();
+                                for item in self.library.iter_mut().filter(|i| paths.contains(&i.path)) {
+                                    item.starred = true;
+                                }
+                                self.toast(ToastKind::Info, "Added to Favourites", &if n == 1 { "Starred".to_string() } else { format!("{n} captures starred") }, None);
+                                return self.library_op(move |db| {
+                                    for p in &paths {
+                                        library::set_starred(db, p, true).map_err(|e| e.to_string())?;
+                                    }
+                                    Ok(())
+                                });
+                            }
+                        };
+                        let n = paths.len();
+                        let what = if n == 1 { "Moved".to_string() } else { format!("Moved {n} captures") };
+                        let into = folder.clone().map(|f| format!("Into {f}")).unwrap_or_else(|| "Out of its folder".into());
+                        self.toast(ToastKind::Info, &what, &into, None);
+                        return self.library_op(move |db| {
+                            for p in &paths {
+                                library::set_folder(db, p, folder.as_deref()).map_err(|e| e.to_string())?;
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+            }
             Message::MoveToFolder(path, folder) => {
                 return self.library_op(move |db| library::set_folder(db, &path, folder.as_deref()).map_err(|e| e.to_string()));
             }
-            Message::NewFolderDraft(v) => self.new_folder = v,
+            Message::NewFolderDraft(v) => match (v, self.new_folder.as_mut()) {
+                (Some(name), Some(d)) => d.name = name.chars().take(60).collect(),
+                (Some(name), None) => {
+                    // A new folder gets the next swatch, so they differ.
+                    let color = self.folders.len() % FOLDER_SWATCHES;
+                    self.new_folder = Some(FolderDraft { editing: None, name, color, emoji: String::new() });
+                    self.kick(Anim::Modal, 200);
+                    return iced::widget::operation::focus(iced::widget::Id::new("folder-name"));
+                }
+                (None, _) => self.new_folder = None,
+            },
+            Message::EditFolder(name) => {
+                let look = self.folder_looks.get(&name).cloned().unwrap_or_default();
+                let color = look.color.unwrap_or(self.folders.iter().position(|f| *f == name).unwrap_or(0) % FOLDER_SWATCHES);
+                self.new_folder = Some(FolderDraft { editing: Some(name.clone()), name, color, emoji: look.emoji });
+                self.kick(Anim::Modal, 200);
+            }
+            Message::FolderColor(c) => {
+                if let Some(d) = self.new_folder.as_mut() {
+                    d.color = c % FOLDER_SWATCHES;
+                }
+            }
+            Message::FolderEmoji(e) => {
+                if let Some(d) = self.new_folder.as_mut() {
+                    // One emoji (it may be several code points).
+                    d.emoji = e.trim().chars().take(8).collect();
+                }
+            }
             Message::CreateFolder => {
-                if let Some(name) = self.new_folder.take().filter(|n| !n.trim().is_empty()) {
-                    self.library_folder = Some(name.trim().to_string());
-                    return self.library_op(move |db| library::add_folder(db, &name).map_err(|e| e.to_string()));
+                if let Some(d) = self.new_folder.take().filter(|d| !d.name.trim().is_empty()) {
+                    let name = d.name.trim().to_string();
+                    let look = library::FolderLook { color: Some(d.color), emoji: d.emoji.clone() };
+                    let old = d.editing.clone();
+                    if self.library_folder.as_ref() == old.as_ref() || old.is_none() {
+                        self.library_folder = Some(name.clone());
+                    }
+                    // A new folder opens, ready for captures dragged onto it.
+                    let open = if old.is_none() && self.tab != Tab::Library { self.update(Message::SelectTab(Tab::Library)) } else { Task::none() };
+                    if old.is_none() {
+                        self.library_filter = LibraryFilter::All;
+                    }
+                    return Task::batch([
+                        open,
+                        self.library_op(move |db| {
+                            match &old {
+                                Some(o) => library::rename_folder(db, o, &name).map_err(|e| e.to_string())?,
+                                None => library::add_folder(db, &name).map_err(|e| e.to_string())?,
+                            }
+                            library::set_folder_look(db, &name, &look).map_err(|e| e.to_string())
+                        }),
+                    ]);
                 }
             }
             Message::DeleteFolder(name) => {
-                if self.library_folder.as_deref() == Some(&name) {
-                    self.library_folder = None;
-                }
-                return self.library_op(move |db| library::delete_folder(db, &name).map_err(|e| e.to_string()));
+                self.confirm = Some(Confirm::DeleteFolder(name));
+                self.kick(Anim::Modal, 200);
             }
             Message::TrashItem(path) => {
                 // From a menu on one of several selected: all of them.
                 let paths = if self.marked.len() > 1 && self.marked.contains(&path) { self.marked.iter().cloned().collect() } else { vec![path] };
-                return self.trash(paths);
+                self.confirm = Some(Confirm::Trash(paths));
+                self.kick(Anim::Modal, 200);
+            }
+            Message::PosterReady(path, handle) => {
+                if self.poster_pending.as_ref() == Some(&path) {
+                    self.poster_pending = None;
+                }
+                if let Some(h) = handle {
+                    self.poster = Some((path, h));
+                }
             }
             Message::ThumbReady(path, handle) => {
                 self.thumbs_pending.remove(&path);
@@ -1125,9 +1744,96 @@ impl Cinder {
             Message::KeyPressed(key, mods) => {
                 use crate::editor::EdMsg;
                 use iced::keyboard::{key::Named, Key};
-                if matches!(key.as_ref(), Key::Named(Named::Escape)) && (self.menu.is_some() || self.app_picker.is_some()) {
+                if let Some(cap) = self.key_capture.as_mut() {
+                    cap.held = mods;
+                    match key.as_ref() {
+                        Key::Named(Named::Escape) if mods.is_empty() => self.key_capture = None,
+                        Key::Named(Named::Enter) if mods.is_empty() && cap.combo.is_some() => return self.update(Message::KeyCaptureSave),
+                        // Modifiers on their own wait for the key that goes with them.
+                        Key::Named(Named::Control | Named::Shift | Named::Alt | Named::Super | Named::Meta | Named::Hyper | Named::AltGraph) => {}
+                        _ => match crate::hotkeys::keys::iced_key_name(&key) {
+                            Some(name) => {
+                                let mut parts: Vec<&str> = Vec::new();
+                                if mods.control() {
+                                    parts.push("Ctrl");
+                                }
+                                if mods.alt() {
+                                    parts.push("Alt");
+                                }
+                                if mods.shift() {
+                                    parts.push("Shift");
+                                }
+                                if mods.logo() {
+                                    parts.push("Super");
+                                }
+                                parts.push(name);
+                                let combo = parts.join("+");
+                                let parsed = crate::hotkeys::keys::Combo::parse(&combo);
+                                let target = cap.target;
+                                let clash = crate::hotkeys::bindings(&self.config.hotkeys).into_iter().find(|(a, k)| {
+                                    let mine = match target {
+                                        KeyTarget::Action(t) => *a == t,
+                                        KeyTarget::Extra(i) => self.config.hotkeys.extra_clips.get(i).is_some_and(|e| *a == Action::SaveClipFor(e.seconds.max(1))),
+                                    };
+                                    !mine && parsed.is_some() && crate::hotkeys::keys::Combo::parse(k) == parsed
+                                });
+                                cap.note = clash.map(|(a, _)| match a {
+                                    Action::SaveClipFor(s) => format!("Already saves the last {s} s; saving moves it here."),
+                                    a => format!("Already used for {}; saving moves it here.", action_label(a)),
+                                });
+                                cap.combo = Some(combo);
+                            }
+                            None => cap.note = Some("That key can't be used for a shortcut. Try a letter, number or F-key.".into()),
+                        },
+                    }
+                    return Task::none();
+                }
+                // The clip popup: Esc closes (its trim or share pane first),
+                // Space plays, the arrows step through the list.
+                if self.viewer.is_some() && self.confirm.is_none() && self.menu.is_none() && self.choices.is_none() {
+                    use crate::viewer::ViewMsg as V;
+                    let v = self.viewer.as_ref().expect("checked");
+                    let pane = v.trim.is_some() || v.share.is_some();
+                    let m = match key.as_ref() {
+                        Key::Named(Named::Escape) if v.fullscreen => Some(V::Fullscreen(false)),
+                        Key::Character("f") if !v.details && v.is_video() => Some(V::Fullscreen(!v.fullscreen)),
+                        Key::Named(Named::Escape) if v.trim.is_some() => Some(V::TrimClose),
+                        Key::Named(Named::Escape) if v.share.is_some() => Some(V::ShareClose),
+                        Key::Named(Named::Escape) => Some(V::Close),
+                        Key::Named(Named::Space) if !v.details => Some(V::TogglePlay),
+                        Key::Named(Named::ArrowLeft) if !pane && !v.details => Some(V::Step(-1)),
+                        Key::Named(Named::ArrowRight) if !pane && !v.details => Some(V::Step(1)),
+                        _ => None,
+                    };
+                    if let Some(m) = m {
+                        return crate::viewer::update(self, m);
+                    }
+                    if !v.details {
+                        return Task::none();
+                    }
+                }
+                if matches!(key.as_ref(), Key::Named(Named::Escape)) && self.new_folder.is_some() {
+                    self.new_folder = None;
+                    return Task::none();
+                }
+                if matches!(key.as_ref(), Key::Named(Named::Escape)) && (self.renaming_track.is_some() || self.renaming_folder.is_some() || self.editor.renaming.is_some()) {
+                    self.renaming_track = None;
+                    self.renaming_folder = None;
+                    self.editor.renaming = None;
+                    return Task::none();
+                }
+                if matches!(key.as_ref(), Key::Named(Named::Escape)) && self.confirm.is_some() {
+                    self.confirm = None;
+                    return Task::none();
+                }
+                if matches!(key.as_ref(), Key::Named(Named::Escape)) && (self.menu.is_some() || self.app_picker.is_some() || self.choices.is_some()) {
                     self.menu = None;
+                    self.choices = None;
                     self.app_picker = None;
+                    return Task::none();
+                }
+                // A dialog is open: keys belong to it, not to the page behind.
+                if self.confirm.is_some() || self.app_picker.is_some() || self.wizard.is_some() {
                     return Task::none();
                 }
                 // Shortcuts work in the window too, even when the desktop
@@ -1135,14 +1841,14 @@ impl Cinder {
                 if let Some(action) = crate::hotkeys::match_in_window(&self.config.hotkeys, &key, mods) {
                     return self.fire_hotkey(action);
                 }
-                // Anywhere: Ctrl 1-5 for the pages.
+                // Anywhere: Ctrl 1-6 for the main pages.
                 if mods.control()
                     && !mods.shift()
                     && let Key::Character(c) = key.as_ref()
                     && let Some(tab) = c.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| Tab::MAIN.get(i)) {
                         return self.update(Message::SelectTab(*tab));
                     }
-                if self.tab == Tab::Library {
+                if self.tab.is_library() {
                     let msg = match (key.as_ref(), mods.control()) {
                         (Key::Character("a"), true) => Message::MarkAll,
                         (Key::Character("f"), true) => return iced::widget::operation::focus(crate::views::SEARCH_INPUT),
@@ -1163,7 +1869,12 @@ impl Cinder {
                     return Task::none();
                 }
                 let msg = match (key.as_ref(), mods.control(), mods.shift()) {
-                    (Key::Named(Named::Space), _, _) => EdMsg::TogglePlay,
+                    (Key::Named(Named::Space), _, _) | (Key::Character("k"), false, false) => EdMsg::TogglePlay,
+                    (Key::Character("j"), false, false) => EdMsg::SeekBy(-1.0),
+                    (Key::Character("l"), false, false) => EdMsg::SeekBy(1.0),
+                    (Key::Character(","), false, _) => EdMsg::Step(-1.0),
+                    (Key::Character("."), false, _) => EdMsg::Step(1.0),
+                    (Key::Character("0"), false, _) => EdMsg::Zoom(1.0),
                     (Key::Character("s"), false, _) => EdMsg::Split,
                     (Key::Character("q"), false, false) => EdMsg::TrimStartToPlayhead,
                     (Key::Character("w"), false, false) => EdMsg::TrimEndToPlayhead,
@@ -1187,11 +1898,12 @@ impl Cinder {
                 return crate::editor::update(self, msg);
             }
             Message::OpenInLibrary(path) => {
-                self.library_filter = LibraryFilter::All;
-                self.library_folder = None;
+                // Its kind's page, so it is in the list.
+                let tab = self.library.iter().find(|i| i.path == path).map(|i| Tab::for_kind(i.kind)).unwrap_or(Tab::Clips);
                 self.library_search.clear();
-                self.select(Some(path));
-                return self.update(Message::SelectTab(Tab::Library));
+                let task = self.update(Message::SelectTab(tab));
+                self.select(Some(path.clone()));
+                return Task::batch([task, crate::viewer::open(self, path)]);
             }
             Message::Convert(path, target) => {
                 if !self.converting.insert(path.clone()) {
@@ -1245,8 +1957,20 @@ impl Cinder {
 
             Message::OpenMenu(target, at) => {
                 self.menu = Some(crate::views::menu::ContextMenu { target, at });
+                self.kick(Anim::Menu, 140);
             }
-            Message::CloseMenu => self.menu = None,
+            Message::CloseMenu => {
+                self.menu = None;
+                self.choices = None;
+            }
+            Message::OpenChoices(c) => {
+                self.choices = Some(c);
+                self.kick(Anim::Menu, 140);
+            }
+            Message::ChoicePick(m) => {
+                self.choices = None;
+                return self.update(*m);
+            }
             Message::Batch(msgs) => {
                 let tasks: Vec<Task<Message>> = msgs.into_iter().map(|m| self.update(m)).collect();
                 return Task::batch(tasks);
@@ -1256,10 +1980,11 @@ impl Cinder {
                 return self.update(*msg);
             }
             Message::StartRename(path) => {
-                self.select(Some(path));
-                if self.tab != Tab::Library {
-                    let _ = self.update(Message::SelectTab(Tab::Library));
+                if !self.tab.is_library() {
+                    let tab = self.library.iter().find(|i| i.path == path).map(|i| Tab::for_kind(i.kind)).unwrap_or(Tab::Clips);
+                    let _ = self.update(Message::SelectTab(tab));
                 }
+                self.select(Some(path));
                 return iced::widget::operation::focus(crate::views::RENAME_INPUT);
             }
             Message::CopyPath(path) => {
@@ -1269,6 +1994,10 @@ impl Cinder {
             Message::ReselectScreen => self.send(Command::ReselectSource),
             Message::OpenGamesSettings => {
                 self.settings_page = SettingsPage::Games;
+                return self.update(Message::SelectTab(Tab::Settings));
+            }
+            Message::OpenHotkeySettings => {
+                self.settings_page = SettingsPage::Hotkeys;
                 return self.update(Message::SelectTab(Tab::Settings));
             }
 
@@ -1281,14 +2010,44 @@ impl Cinder {
             }
             Message::GameExecutablePicked(Ok(None)) => {}
             Message::GameExecutablePicked(Err(e)) => self.toast(ToastKind::Error, "Could not open the file picker", &e, None),
-            Message::OpenAppPicker => {
-                self.app_picker = Some(AppPicker { apps: None, search: String::new() });
-                return Task::perform(blocking(|| Ok(cinder_engine::games::running_apps())), |r| Message::RunningApps(r.unwrap_or_default()));
+            Message::OpenAppPicker(target) => {
+                // Games are usually running when you add them; apps to keep
+                // private usually aren't.
+                let source = target.default_source();
+                self.app_picker = Some(AppPicker { target, source, ..AppPicker::default() });
+                self.kick(Anim::Modal, 200);
+                return Task::batch([
+                    Task::perform(blocking(|| Ok(cinder_engine::games::running_apps())), |r| Message::RunningApps(r.unwrap_or_default())),
+                    Task::perform(blocking(|| Ok(cinder_engine::games::installed_apps())), |r| Message::InstalledApps(r.unwrap_or_default())),
+                ]);
+            }
+            Message::PickerSource(source) => {
+                if let Some(p) = &mut self.app_picker {
+                    p.source = source;
+                }
+                self.kick(Anim::PickerList, 160);
             }
             Message::RunningApps(apps) => {
                 if let Some(p) = &mut self.app_picker {
                     p.apps = Some(apps);
                 }
+            }
+            Message::InstalledApps(apps) => {
+                if let Some(p) = &mut self.app_picker {
+                    p.installed = Some(apps);
+                }
+            }
+            Message::BlockApp(name, matcher) => {
+                let m = matcher.trim().to_owned();
+                if m.is_empty() {
+                    return Task::none();
+                }
+                if self.config.capture.blocked_apps.iter().any(|b| b.eq_ignore_ascii_case(&m)) {
+                    self.toast(ToastKind::Info, "Already never recorded", &name, None);
+                    return Task::none();
+                }
+                self.toast(ToastKind::Info, "Never recorded from now on", &name, None);
+                return self.update(edit(move |c| c.capture.blocked_apps.push(m.clone())));
             }
             Message::AppPickerSearch(q) => {
                 if let Some(p) = &mut self.app_picker {
@@ -1296,6 +2055,50 @@ impl Cinder {
                 }
             }
             Message::CloseAppPicker => self.app_picker = None,
+            Message::OverlaySelect(i) => self.overlay_selected = i,
+            Message::OverlayWidget(i, w) => {
+                if let Some(x) = self.config.overlay.widgets.get_mut(i) {
+                    *x = w;
+                }
+            }
+            Message::OverlaySaved => self.save_config(),
+            Message::OverlayAdd(kind) => {
+                if self.config.overlay.widgets.iter().any(|w| w.kind == kind) {
+                    return Task::none();
+                }
+                let n = self.config.overlay.widgets.len();
+                let mut w = cinder_core::overlay::Widget { kind, x: 0.4, y: 0.4, w: if kind == cinder_core::overlay::WidgetKind::Mouse { 0.05 } else { 0.18 }, opacity: 0.9 };
+                w.clamp(16.0 / 9.0);
+                self.overlay_selected = Some(n);
+                return self.update(edit(move |c| c.overlay.widgets.push(w.clone())));
+            }
+            Message::OverlayRemove(i) => {
+                self.overlay_selected = None;
+                return self.update(edit(move |c| {
+                    if i < c.overlay.widgets.len() {
+                        c.overlay.widgets.remove(i);
+                    }
+                }));
+            }
+            Message::MuteGame(name, mute) => {
+                return self.update(edit(move |c| {
+                    c.audio.muted_games.retain(|g| !g.eq_ignore_ascii_case(&name));
+                    if mute {
+                        c.audio.muted_games.push(name.clone());
+                    }
+                }));
+            }
+            Message::Unlist(target, m) => {
+                return self.update(edit(move |c| {
+                    let out = |l: &mut Vec<String>| l.retain(|x| !x.trim().eq_ignore_ascii_case(m.trim()));
+                    match target {
+                    PickerTarget::Blocklist => out(&mut c.capture.blocked_apps),
+                    PickerTarget::AppTrack | PickerTarget::TrackOrGame => out(&mut c.audio.app_tracks),
+                    PickerTarget::Game | PickerTarget::RuleMatch(_) => {}
+                    }
+                }));
+            }
+            Message::PickedApp(target, name, matcher) => return self.picked_app(target, name, matcher),
             Message::AddGameRule(name, matcher) => {
                 self.app_picker = None;
                 let m = matcher.trim().to_ascii_lowercase();
@@ -1311,6 +2114,114 @@ impl Cinder {
                 return self.update(edit(move |c| c.games.rules.push(rule.clone())));
             }
 
+            Message::View(m) => return crate::viewer::update(self, m),
+            Message::WizardStep(i) => {
+                if self.wizard.is_none() {
+                    self.kick(Anim::Wizard, 360);
+                }
+                self.wizard_dir = if self.wizard.is_some_and(|w| i < w) { -1.0 } else { 1.0 };
+                self.kick(Anim::WizardStep, 320);
+                self.wizard = Some(i.min(crate::views::wizard::STEPS - 1));
+                if crate::views::wizard::step_needs_inputs(i) && self.inputs.is_none() {
+                    return self.update(Message::RefreshInputs);
+                }
+            }
+            Message::WizardResetStep(step) => {
+                let d = Config::default();
+                let what = crate::views::wizard::STEP_NAMES.get(step).copied().unwrap_or("This step");
+                self.toast(ToastKind::Info, "Back to the defaults", what, None);
+                self.kick(Anim::WizardStep, 220);
+                return self.update(edit(move |c| crate::views::wizard::reset_step(c, &d, step)));
+            }
+            Message::WizardClose => {
+                self.wizard = None;
+                if !self.config.general.setup_done {
+                    return self.update(edit(|c| c.general.setup_done = true));
+                }
+            }
+            Message::RunSetup => {
+                self.confirm = Some(Confirm::ResetAndRunSetup);
+                self.kick(Anim::Modal, 200);
+            }
+            Message::CancelConfirm => self.confirm = None,
+            Message::ResetAndRunSetup => {
+                self.confirm = None;
+                // Back to the defaults, keeping only what isn't a choice:
+                // the screen the desktop already shared and update bookkeeping.
+                let reset = edit(|c| {
+                    let token = c.capture.portal_restore_token.take();
+                    let updates = c.updates.clone();
+                    *c = Config::default();
+                    c.capture.portal_restore_token = token;
+                    c.updates.last_checked = updates.last_checked;
+                    c.updates.skipped_version = updates.skipped_version;
+                    c.general.setup_done = false;
+                });
+                self.toast(ToastKind::Info, "Settings reset", "Everything is back to its defaults. Setup starts now.", None);
+                return Task::batch([self.update(reset), self.update(Message::WizardStep(0))]);
+            }
+            Message::CheckUpdates(manual) => {
+                if self.update == crate::update::UpdateState::Checking {
+                    return Task::none();
+                }
+                self.update = crate::update::UpdateState::Checking;
+                return Task::perform(blocking(crate::update::check), move |r| Message::UpdateChecked(manual, r));
+            }
+            Message::UpdateChecked(manual, res) => {
+                use crate::update::UpdateState;
+                self.config.updates.last_checked = chrono::Utc::now().timestamp();
+                self.save_config();
+                self.update = match res {
+                    Ok(Some(release)) => {
+                        let skipped = release.version == self.config.updates.skipped_version;
+                        if manual || !skipped {
+                            let body = format!("Cinder {} is out (you have {}). See About for what's new.", release.version, crate::update::VERSION);
+                            self.toast(ToastKind::Info, "Update available", &body, None);
+                            if self.window.is_none() && !manual {
+                                crate::notify::send("Cinder update available".into(), body, None);
+                            }
+                        }
+                        UpdateState::Available(release)
+                    }
+                    Ok(None) => {
+                        if manual {
+                            self.toast(ToastKind::Info, "You're up to date", &format!("Cinder {} is the newest release.", crate::update::VERSION), None);
+                        }
+                        UpdateState::UpToDate
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.toast(ToastKind::Error, "Couldn't check for updates", &e, None);
+                        }
+                        UpdateState::Failed(e)
+                    }
+                };
+            }
+            Message::SkipUpdate => {
+                if let crate::update::UpdateState::Available(r) = &self.update {
+                    let v = r.version.clone();
+                    self.update = crate::update::UpdateState::Idle;
+                    return self.update(edit(move |c| c.updates.skipped_version = v.clone()));
+                }
+            }
+            Message::OpenUrl(url) => crate::update::open_url(&url),
+            Message::PickSaveSound => return Task::perform(pick_sound(), Message::SaveSoundPicked),
+            Message::SaveSoundPicked(Ok(Some(path))) => {
+                return Task::perform(blocking(move || import_sound(&path)), Message::SaveSoundImported);
+            }
+            Message::SaveSoundPicked(Ok(None)) => {}
+            Message::SaveSoundPicked(Err(e)) => self.toast(ToastKind::Error, "Could not open the file picker", &e, None),
+            Message::SaveSoundImported(Ok(path)) => {
+                self.toast(ToastKind::Info, "Save sound set", &library::file_name(&path), None);
+                let task = self.update(edit(move |c| {
+                    c.feedback.sound_file = Some(path.clone());
+                    c.feedback.sound = true;
+                }));
+                self.play_cue(cinder_engine::media::preview_audio::Cue::Saved);
+                return task;
+            }
+            Message::SaveSoundImported(Err(e)) => self.toast(ToastKind::Error, "Can't use that sound", &e, None),
+            Message::TestSaveSound => self.play_cue(cinder_engine::media::preview_audio::Cue::Saved),
             Message::Noop => {}
             Message::CopyBuildInfo => {
                 let info = format!(
@@ -1338,6 +2249,10 @@ impl Cinder {
     /// A shortcut fired. Two backends (or a backend and the window) can see
     /// the same keypress, so repeats within a moment are dropped.
     fn fire_hotkey(&mut self, action: Action) -> Task<Message> {
+        // Keys pressed in the shortcut popup are being chosen, not used.
+        if self.key_capture.is_some() {
+            return Task::none();
+        }
         let now = Instant::now();
         if self.last_hotkey.get(&action).is_some_and(|t| now.duration_since(*t) < Duration::from_millis(350)) {
             return Task::none();
@@ -1350,7 +2265,10 @@ impl Cinder {
     /// Tell the engine whether (and how big) to send preview frames: only
     /// while the Home preview is actually on screen.
     fn sync_preview(&mut self) {
-        let want = (self.window.is_some() && self.tab == Tab::Home).then(|| {
+        // No page shows the live preview at the moment (Home lists clips
+        // instead), so the engine never spends time scaling frames for it.
+        const SHOWN: bool = false;
+        let want = (SHOWN && self.window.is_some() && self.tab == Tab::Home).then(|| {
             // The preview is about two thirds of the window wide on large
             // windows and full width when stacked; size it in real pixels.
             let share = if self.window_width < 1240.0 { 1.0 } else { 0.68 };
@@ -1370,6 +2288,7 @@ impl Cinder {
     fn run(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::SaveClip => self.send(Command::SaveClip),
+            Action::SaveClipFor(secs) => self.send(Command::SaveClipFor(secs)),
             Action::ToggleRecording => self.send(Command::ToggleRecording),
             Action::StartRecording => self.send(Command::StartRecording),
             Action::StopRecording => self.send(Command::StopRecording),
@@ -1395,33 +2314,133 @@ impl Cinder {
     }
 
     /// Remember which game a new capture came from.
-    fn tag_game(&self, path: PathBuf) -> Task<Message> {
-        match self.status.game.clone() {
-            Some(game) => self.library_op(move |db| {
-                // The file may not be indexed yet: index first, then tag.
-                let config = Config::load(&Config::default_path()).unwrap_or_default();
-                library::sync(db, &config).map_err(|e| e.to_string())?;
-                library::set_game_if_empty(db, &path, &game).map_err(|e| e.to_string())
-            }),
-            None => Task::none(),
+    fn index_capture(&self, path: PathBuf, game: Option<String>) -> Task<Message> {
+        let Some(game) = game else {
+            return Task::none();
+        };
+        let config = self.config.clone();
+        self.library_op(move |db| {
+            // The file may not be indexed yet: index first, then tag.
+            library::sync(db, &config).map_err(|e| e.to_string())?;
+            library::set_game_if_empty(db, &path, &game).map_err(|e| e.to_string())?;
+            // Each game gets a folder of its own, made the first time.
+            library::add_folder(db, &game).map_err(|e| e.to_string())?;
+            library::set_folder(db, &path, Some(&game)).map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Whether a save gets a desktop notification.
+    fn notify_saves(&self) -> bool {
+        match self.config.feedback.notify {
+            cinder_core::config::NotifyWhen::Always => true,
+            cinder_core::config::NotifyWhen::WhenHidden => self.window.is_none(),
+            cinder_core::config::NotifyWhen::Never => false,
         }
+    }
+
+    /// An app was picked in the app picker (or a route was chosen for one).
+    fn picked_app(&mut self, target: PickerTarget, name: String, matcher: String) -> Task<Message> {
+        let m = matcher.trim().to_ascii_lowercase();
+        if m.is_empty() {
+            return Task::none();
+        }
+        let later = if self.status.recording == cinder_engine::RecordingState::Idle { "" } else { " from the next recording" };
+        match target {
+            PickerTarget::Game => self.update(Message::AddGameRule(name, matcher)),
+            PickerTarget::Blocklist => self.update(Message::Batch(vec![Message::BlockApp(name, matcher), Message::CloseAppPicker])),
+            PickerTarget::RuleMatch(i) => {
+                self.app_picker = None;
+                self.update(edit(move |c| {
+                    if let Some(r) = c.games.rules.get_mut(i) {
+                        r.matcher = m.clone();
+                    }
+                }))
+            }
+            // Setup's audio step: the row's Track button (its Game button
+            // sends `Game`).
+            PickerTarget::TrackOrGame => self.picked_app(PickerTarget::AppTrack, name, matcher),
+            PickerTarget::AppTrack => {
+                self.app_picker = None;
+                if self.config.audio.app_track_list().len() >= cinder_core::config::Audio::MAX_APP_TRACKS && !target.contains(&self.config, &m) {
+                    self.toast(ToastKind::Error, "Too many app tracks", &format!("Up to {} apps can have a track of their own.", cinder_core::config::Audio::MAX_APP_TRACKS), None);
+                    return Task::none();
+                }
+                self.toast(ToastKind::Info, &format!("{name} gets its own track"), &format!("Its sound moves off the Game track{later}."), None);
+                self.update(edit(move |c| {
+                    if !c.audio.app_tracks.iter().any(|x| x.trim().eq_ignore_ascii_case(&m)) {
+                        c.audio.app_tracks.push(m.clone());
+                    }
+                    c.audio.app_tracks_enabled = true;
+                }))
+            }
+        }
+    }
+
+    /// Write the keys of a file just saved, when the overlay is on.
+    fn save_keys(&self, path: &std::path::Path, started: std::time::SystemTime, duration: Duration) {
+        if self.keylog.is_some() {
+            crate::keylog::save_for(path, started, duration);
+        }
+    }
+
+    /// Start or stop noting keys to match the overlay setting, and keep it
+    /// paused whenever capture is.
+    fn sync_keylog(&mut self) {
+        let want = self.config.overlay.enabled;
+        if want && self.keylog.is_none() {
+            self.keylog = Some(crate::keylog::start());
+            // The same permission as reading shortcuts from the keyboard.
+            self.key_access = match crate::hotkeys::evdev::probe_permission() {
+                crate::hotkeys::BackendState::NeedsPermission(hint) => Some(hint),
+                crate::hotkeys::BackendState::Unavailable(why) => Some(format!("Keys can't be read: {why}.")),
+                _ => None,
+            };
+        } else if !want {
+            self.keylog = None;
+        }
+        crate::keylog::set_keep(self.config.capture.replay_seconds.max(60));
+        crate::keylog::set_paused(self.status.capture_paused.is_some());
+    }
+
+    fn play_cue(&self, cue: cinder_engine::media::preview_audio::Cue) {
+        let f = &self.config.feedback;
+        cinder_engine::media::preview_audio::play_cue(cue, f.sound_file.clone(), f.sound_volume);
     }
 
     fn on_engine(&mut self, event: Event) -> Task<Message> {
         match event {
             Event::Status(s) => {
                 self.status = s;
+                self.status_seen = true;
+                self.sync_keylog();
                 self.publish_tray();
             }
             Event::Levels(levels) => {
-                for (m, l) in self.meters.iter_mut().zip(levels.tracks.into_iter().chain([levels.mic_input])) {
+                self.meters.resize_with(levels.tracks.len(), Meter::default);
+                for (m, l) in self.meters.iter_mut().zip(levels.tracks) {
                     m.feed(l);
                 }
+                self.mic_meter.feed(levels.mic_input);
             }
-            Event::ClipSaved { path, duration, bytes } => {
-                let body = format!("{:.0}s, {}", duration.as_secs_f32(), library::human_bytes(bytes));
+            Event::Playing(apps) => self.playing = apps,
+            Event::ClipSaved { path, duration, bytes, game, buffer_cleared, started } => {
+                self.save_keys(&path, started, duration);
+                let mut body = format!("{:.0}s, {}", duration.as_secs_f32(), library::human_bytes(bytes));
+                if let Some(g) = game.as_ref().filter(|_| self.config.storage.per_game_folders) {
+                    body.push_str(&format!(" · in {g}"));
+                }
+                if buffer_cleared {
+                    body.push_str(" · buffer cleared");
+                }
                 self.toast(ToastKind::Clip, "Clip saved", &body, Some(path.clone()));
-                return Task::batch([self.tag_game(path), self.refresh_library()]);
+                if self.config.feedback.sound {
+                    self.play_cue(cinder_engine::media::preview_audio::Cue::Saved);
+                }
+                if self.notify_saves() {
+                    crate::notify::send("Clip saved".into(), format!("{}\n{body}", library::file_name(&path)), Some(path.clone()));
+                }
+                return Task::batch([self.index_capture(path, game), self.refresh_library()]);
             }
             Event::Preview(frame) => {
                 if self.preview_sent.is_some() {
@@ -1429,11 +2448,15 @@ impl Cinder {
                 }
             }
             Event::Deferred(msg) => self.toast(ToastKind::Info, "Saved for later", &msg, None),
-            Event::RecordingSaved { path, duration, auto_session, .. } => {
+            Event::RecordingSaved { path, duration, auto_session, game, started, .. } => {
+                self.save_keys(&path, started, duration);
                 let title = if auto_session { "Session saved" } else { "Recording saved" };
                 let body = format!("{} long", fmt_duration(duration));
                 self.toast(ToastKind::Recording, title, &body, Some(path.clone()));
-                return Task::batch([self.tag_game(path), self.refresh_library()]);
+                if self.notify_saves() {
+                    crate::notify::send(title.into(), format!("{}\n{body}", library::file_name(&path)), Some(path.clone()));
+                }
+                return Task::batch([self.index_capture(path, game), self.refresh_library()]);
             }
             Event::ScreenshotSaved { path, copied_to_clipboard } => {
                 let body = if copied_to_clipboard { "Copied to clipboard" } else { "Saved" };
@@ -1483,6 +2506,23 @@ impl Cinder {
         if self.tab == Tab::Editor && self.window.is_some() {
             subs.push(crate::editor::previewer_subscription(self));
         }
+        // While a capture may be dragged: follow the mouse.
+        if self.lib_drag.is_some() {
+            subs.push(iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => Some(Message::LibCursor(position)),
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::LibRelease),
+                _ => None,
+            }));
+        }
+        subs.push(crate::viewer::subscription(self));
+        // Resizing the Editor's side panel: follow the mouse.
+        if self.editor.panel_drag.is_some() {
+            subs.push(iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => Some(Message::Ed(crate::editor::EdMsg::PanelMove(position.x))),
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::Ed(crate::editor::EdMsg::PanelRelease)),
+                _ => None,
+            }));
+        }
         // Frames only while something moves: zero idle cost.
         if self.is_animating() {
             subs.push(window::frames().map(Message::Frame));
@@ -1506,11 +2546,232 @@ fn engine_worker() -> impl iced::futures::Stream<Item = Message> {
     })
 }
 
-/// The "choose a running program" list on Settings > Games.
+/// Which shortcut the key-capture popup is changing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyTarget {
+    Action(Action),
+    /// An extra clip key, by position.
+    Extra(usize),
+}
+
+impl KeyTarget {
+    /// The shortcut's name, as Settings shows it.
+    pub fn label(self, c: &Config) -> String {
+        match self {
+            KeyTarget::Action(a) => action_label(a).to_string(),
+            KeyTarget::Extra(i) => c.hotkeys.extra_clips.get(i).map(|k| format!("Save the last {} s", k.seconds)).unwrap_or_else(|| "Extra clip key".into()),
+        }
+    }
+
+    pub fn get(self, c: &Config) -> String {
+        let h = &c.hotkeys;
+        match self {
+            KeyTarget::Action(Action::SaveClip) => h.save_clip.clone(),
+            KeyTarget::Action(Action::ToggleRecording) => h.toggle_recording.clone(),
+            KeyTarget::Action(Action::TogglePause) => h.pause_recording.clone(),
+            KeyTarget::Action(Action::Screenshot) => h.screenshot.clone(),
+            KeyTarget::Action(Action::ScreenshotRegion) => h.screenshot_region.clone(),
+            KeyTarget::Action(Action::ToggleMic) => h.toggle_mic.clone(),
+            KeyTarget::Action(_) => String::new(),
+            KeyTarget::Extra(i) => h.extra_clips.get(i).map(|k| k.keys.clone()).unwrap_or_default(),
+        }
+    }
+
+    pub fn set(self, c: &mut Config, v: String) {
+        let h = &mut c.hotkeys;
+        match self {
+            KeyTarget::Action(Action::SaveClip) => h.save_clip = v,
+            KeyTarget::Action(Action::ToggleRecording) => h.toggle_recording = v,
+            KeyTarget::Action(Action::TogglePause) => h.pause_recording = v,
+            KeyTarget::Action(Action::Screenshot) => h.screenshot = v,
+            KeyTarget::Action(Action::ScreenshotRegion) => h.screenshot_region = v,
+            KeyTarget::Action(Action::ToggleMic) => h.toggle_mic = v,
+            KeyTarget::Action(_) => {}
+            KeyTarget::Extra(i) => {
+                if let Some(k) = h.extra_clips.get_mut(i) {
+                    k.keys = v;
+                }
+            }
+        }
+    }
+}
+
+/// The plain name of a shortcut's action.
+pub fn action_label(a: Action) -> &'static str {
+    match a {
+        Action::SaveClip => "Save clip",
+        Action::ToggleRecording => "Start / stop recording",
+        Action::TogglePause => "Pause / resume recording",
+        Action::Screenshot => "Screenshot",
+        Action::ScreenshotRegion => "Screenshot a region",
+        Action::ToggleMic => "Mute / unmute mic",
+        _ => "Shortcut",
+    }
+}
+
+/// The open "press the new keys" popup.
+#[derive(Debug, Clone)]
+pub struct KeyCapture {
+    pub target: KeyTarget,
+    /// Modifiers held right now (shown while waiting for the key).
+    pub held: iced::keyboard::Modifiers,
+    /// The finished combination, e.g. "Ctrl+Shift+F10".
+    pub combo: Option<String>,
+    /// Why the last key was not taken, or what the combination clashes with.
+    pub note: Option<String>,
+}
+
+/// A question the app asks before doing something hard to undo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Confirm {
+    /// Run setup again, resetting every setting first.
+    ResetAndRunSetup,
+    /// Move these captures to the trash.
+    Trash(Vec<PathBuf>),
+    /// Delete a folder (its captures stay).
+    DeleteFolder(String),
+    /// The window's close button: tray or quit?
+    Close(window::Id),
+}
+
+/// Things that animate in when they appear (see [`Cinder::kick`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Anim {
+    Modal,
+    PickerList,
+    Menu,
+    Wizard,
+    /// The loading screen giving way to the app.
+    Boot,
+    /// The clip popup opening, and its trim or share pane appearing.
+    Viewer,
+    ViewerPane,
+    /// The Library's list after a tab, folder or layout change.
+    LibraryView,
+    WizardStep,
+    EditorPanel,
+    SettingsPage,
+}
+
+/// Where a dragged capture can go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropTarget {
+    Folder(String),
+    /// Favourites: dropping stars the capture.
+    Favourites,
+    /// Out of any folder.
+    Unfiled,
+}
+
+/// A capture being dragged in the Library.
+#[derive(Debug, Clone)]
+pub struct LibDrag {
+    pub path: PathBuf,
+    /// Where the cursor was when it first moved.
+    pub start: Option<iced::Point>,
+    pub pos: iced::Point,
+    /// Moved far enough to be a drag (not a click).
+    pub active: bool,
+    pub over: Option<DropTarget>,
+    /// The floating thumbnail fading in.
+    pub shown: Animation<bool>,
+}
+
+/// What a picked app is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PickerTarget {
+    /// A game rule (Settings > Games).
+    #[default]
+    Game,
+    /// "Never record these apps" (Settings > Capture > Privacy).
+    Blocklist,
+    /// An app that gets its own audio track (Audio).
+    AppTrack,
+    /// What game rule `n` matches (Settings > Games).
+    RuleMatch(usize),
+    /// Setup's audio step: each app goes on a track of its own or is a game.
+    TrackOrGame,
+}
+
+impl PickerTarget {
+    /// Audio lists match what PipeWire reports, so they start on the apps
+    /// playing sound; games are usually running; apps to keep private
+    /// usually aren't.
+    pub fn default_source(self) -> PickerSource {
+        match self {
+            PickerTarget::AppTrack | PickerTarget::TrackOrGame => PickerSource::Playing,
+            PickerTarget::Game | PickerTarget::RuleMatch(_) => PickerSource::Running,
+            PickerTarget::Blocklist => PickerSource::Installed,
+        }
+    }
+
+    pub fn is_audio(self) -> bool {
+        self.default_source() == PickerSource::Playing
+    }
+
+    /// Dialog title and the button on each row.
+    pub fn title_and_verb(self) -> (&'static str, &'static str) {
+        match self {
+            PickerTarget::Game => ("Add a game", "Add"),
+            PickerTarget::Blocklist => ("Never record an app", "Block"),
+            PickerTarget::AppTrack => ("Give an app its own track", "Add"),
+            PickerTarget::RuleMatch(_) => ("Which app is this game?", "Use"),
+            PickerTarget::TrackOrGame => ("Add an app", "Track"),
+        }
+    }
+
+    pub fn note(self) -> &'static str {
+        match self {
+            PickerTarget::Game => "Picks the right name for Steam, Proton, Flatpak and native games, so you never have to type window classes or ids.",
+            PickerTarget::Blocklist => "While a blocked app is in front, capture pauses and its sound is never recorded.",
+            PickerTarget::AppTrack => "Its sound moves off the Game track onto a track of its own, so you can turn it down or cut it in the Editor.",
+            PickerTarget::RuleMatch(_) => "The game is recognised by this app from now on.",
+            PickerTarget::TrackOrGame => "Track: its sound gets a track of its own, to turn down or cut later. Game: it is treated as a game, and its sound joins the Game track.",
+        }
+    }
+
+    /// The badge shown on apps already on the list.
+    pub fn done_badge(self) -> &'static str {
+        match self {
+            PickerTarget::Game | PickerTarget::AppTrack | PickerTarget::TrackOrGame => "ADDED",
+            PickerTarget::Blocklist => "BLOCKED",
+            PickerTarget::RuleMatch(_) => "CURRENT",
+        }
+    }
+
+    /// Whether `matcher` is already on this target's list.
+    pub fn contains(self, c: &Config, matcher: &str) -> bool {
+        let has = |l: &[String]| l.iter().any(|x| x.trim().eq_ignore_ascii_case(matcher));
+        match self {
+            PickerTarget::Game => c.games.rules.iter().any(|r| r.matcher.eq_ignore_ascii_case(matcher)),
+            PickerTarget::Blocklist => has(&c.capture.blocked_apps),
+            PickerTarget::AppTrack => c.audio.app_tracks_enabled && has(&c.audio.app_tracks),
+            PickerTarget::RuleMatch(i) => c.games.rules.get(i).is_some_and(|r| r.matcher.eq_ignore_ascii_case(matcher)),
+            PickerTarget::TrackOrGame => PickerTarget::AppTrack.contains(c, matcher) || PickerTarget::Game.contains(c, matcher),
+        }
+    }
+}
+
+/// Which apps the picker lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PickerSource {
+    /// Apps making sound right now (audio lists only).
+    Playing,
+    #[default]
+    Running,
+    Installed,
+}
+
+/// The "choose an app" dialog: running programs, or everything installed
+/// (desktop entries, Flatpak and Snap included).
 #[derive(Debug, Clone, Default)]
 pub struct AppPicker {
-    /// None while the list is loading.
+    pub target: PickerTarget,
+    pub source: PickerSource,
+    /// Running apps; None while the list is loading.
     pub apps: Option<Vec<cinder_engine::games::RunningApp>>,
+    /// Installed apps; None while the list is loading.
+    pub installed: Option<Vec<cinder_engine::games::RunningApp>>,
     pub search: String,
 }
 
@@ -1529,12 +2790,29 @@ async fn pick_executable() -> Result<Option<PathBuf>, String> {
     .await
 }
 
+/// How many swatches a folder can have.
+pub const FOLDER_SWATCHES: usize = 8;
+
+/// The folder popup's fields.
+#[derive(Debug, Clone)]
+pub struct FolderDraft {
+    /// The folder being changed; `None` makes a new one.
+    pub editing: Option<String>,
+    pub name: String,
+    pub color: usize,
+    pub emoji: String,
+}
+
 /// The library as last read from the database.
 #[derive(Debug, Clone)]
 pub struct LibrarySnapshot {
     pub items: Vec<LibraryItem>,
     pub folders: Vec<String>,
+    pub looks: HashMap<String, library::FolderLook>,
     pub removed: Vec<String>,
+    /// Set when automatic cleanup ran: whether it fell short of the
+    /// storage limit because of starred captures.
+    pub cleanup: Option<Option<cinder_core::cleanup::Shortfall>>,
 }
 
 fn snap_contains(items: &[LibraryItem], p: &std::path::Path) -> bool {
@@ -1569,6 +2847,48 @@ pub fn pulse(now: Instant) -> f32 {
 /// Run file work off the UI thread.
 pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| Err(format!("worker stopped: {e}")))
+}
+
+/// What to tell the user when starred captures keep storage over the limit.
+pub fn storage_warning_text(sf: &cinder_core::cleanup::Shortfall) -> String {
+    format!(
+        "Still {} over the limit: the rest is {} starred capture{} ({}), and starred captures are never removed. Unstar some, raise the limit, or free space yourself.",
+        library::human_bytes(sf.over_by),
+        sf.starred,
+        if sf.starred == 1 { "" } else { "s" },
+        library::human_bytes(sf.starred_bytes)
+    )
+}
+
+/// Ask the desktop's file chooser for a sound file.
+async fn pick_sound() -> Result<Option<PathBuf>, String> {
+    cinder_engine::dbus::spawn(async {
+        use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
+        cinder_engine::dbus::ensure_registered().await;
+        let filter = ["ogg", "oga", "opus", "wav", "mp3", "flac", "m4a"].iter().fold(FileFilter::new("Sound files"), |f, e| f.glob(&format!("*.{e}")));
+        let request = SelectedFiles::open_file().title("Choose a save sound").modal(true).multiple(false).filter(filter).send().await.map_err(|e| e.to_string())?;
+        match request.response() {
+            Ok(files) => Ok(files.uris().first().and_then(|u| crate::editor::file_uri_to_path(u.as_str()))),
+            Err(ashpd::Error::Response(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await
+}
+
+/// Check a sound plays, then keep a copy in Cinder's settings folder so it
+/// keeps working if the original moves.
+fn import_sound(path: &std::path::Path) -> Result<PathBuf, String> {
+    cinder_engine::media::preview_audio::check_cue(path).map_err(|e| format!("{}: {e}", library::file_name(path)))?;
+    let dir = cinder_core::config::Feedback::sounds_dir();
+    if path.starts_with(&dir) {
+        return Ok(path.to_path_buf());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let name = path.file_name().map(|n| cinder_core::template::sanitize(&n.to_string_lossy())).filter(|n| !n.is_empty()).unwrap_or_else(|| "save-sound".into());
+    let dest = dir.join(name);
+    std::fs::copy(path, &dest).map_err(|e| e.to_string())?;
+    Ok(dest)
 }
 
 /// The buffer length to show. Once the buffer is full it slides by whole

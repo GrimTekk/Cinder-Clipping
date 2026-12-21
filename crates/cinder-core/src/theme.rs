@@ -147,6 +147,9 @@ pub struct Appearance {
     /// Multiplier for animation durations (0.5 = twice as fast).
     pub animation_speed: f32,
     pub reduce_motion: bool,
+    /// For slower machines and for comfort: no shadows, glows or see-through
+    /// layers, and animations cut to the bare minimum.
+    pub reduced_effects: bool,
     pub toast_corner: Corner,
 }
 
@@ -162,6 +165,7 @@ impl Default for Appearance {
             sidebar_right: false,
             animation_speed: 1.0,
             reduce_motion: false,
+            reduced_effects: false,
             toast_corner: Corner::BottomRight,
         }
     }

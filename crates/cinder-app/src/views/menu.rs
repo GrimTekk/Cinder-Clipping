@@ -24,6 +24,10 @@ pub enum MenuTarget {
     LibraryItem(PathBuf),
     EditorClip(u64),
     EditorMusic(u64),
+    /// A Library video offered in the Editor's "Add from Library".
+    EditorSource(PathBuf),
+    /// A Library folder.
+    Folder(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +37,9 @@ pub struct ContextMenu {
     pub at: Point,
 }
 
+// Built fresh for each open menu and dropped with it; a few entries, so the
+// size of the `Message` an item carries doesn't matter.
+#[allow(clippy::large_enum_variant)]
 enum Entry {
     Item { glyph: Icon, label: String, hint: &'static str, msg: Option<Message>, danger: bool },
     Header(String),
@@ -80,7 +87,13 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
         }
         MenuTarget::LibraryItem(path) => {
             let Some(it) = app.library.iter().find(|i| &i.path == path) else { return vec![Entry::Header("That file is gone".into())] };
-            let mut v = vec![Entry::Header(it.display_title().to_string()), item(Icon::Play, "Open", Message::OpenPath(path.clone()))];
+            let mut v = vec![Entry::Header(it.display_title())];
+            if it.is_video() {
+                v.push(item(Icon::Play, "Play", Message::View(crate::viewer::ViewMsg::OpenWith(path.clone(), crate::viewer::Pane::Play))));
+                v.push(item(Icon::ExternalLink, "Open in another player", Message::OpenPath(path.clone())));
+            } else {
+                v.push(item(Icon::Image, "View", Message::SelectItem(Some(path.clone()))));
+            }
             if it.is_video() {
                 v.push(item(Icon::Scissors, "Edit in Editor", Message::OpenInEditor(path.clone())));
             }
@@ -139,10 +152,30 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
                 speed(1.0),
                 speed(2.0),
                 Entry::Separator,
-                keyed(Icon::SkipBack, "Move earlier", "", (i > 0).then(|| sel(EdMsg::Shift(-1)))),
-                keyed(Icon::SkipForward, "Move later", "", (i + 1 < tl.clips.len()).then(|| sel(EdMsg::Shift(1)))),
-                Entry::Separator,
                 danger(Icon::Trash2, "Delete", "Del", sel(EdMsg::Delete)),
+            ]
+        }
+        MenuTarget::EditorSource(path) => {
+            let Some(it) = app.library.iter().find(|i| &i.path == path) else { return vec![Entry::Header("That file is gone".into())] };
+            vec![
+                Entry::Header(it.display_title()),
+                item(Icon::Plus, "Add to the timeline", ed(EdMsg::Add(path.clone()))),
+                item(Icon::Play, "Play", Message::View(crate::viewer::ViewMsg::OpenWith(path.clone(), crate::viewer::Pane::Play))),
+                item(Icon::LibraryBig, "Show in Library", Message::OpenInLibrary(path.clone())),
+                item(Icon::Star, if it.starred { "Remove from Favourites" } else { "Add to Favourites" }, Message::ToggleStar(path.clone())),
+                Entry::Separator,
+                item(Icon::FolderOpen, "Show in folder", Message::Reveal(path.clone())),
+            ]
+        }
+        MenuTarget::Folder(name) => {
+            let n = app.library.iter().filter(|i| i.folder.as_deref() == Some(name.as_str())).count();
+            vec![
+                Entry::Header(format!("{name} · {n}")),
+                item(Icon::FolderOpen, "Open", Message::SetLibraryFolder(Some(name.clone()))),
+                item(Icon::Pencil, "Rename…", Message::FolderRenameStart(name.clone())),
+                item(Icon::Palette, "Colour and emoji…", Message::EditFolder(name.clone())),
+                Entry::Separator,
+                danger(Icon::Trash2, "Delete folder", "Captures stay", Message::DeleteFolder(name.clone())),
             ]
         }
         MenuTarget::EditorMusic(id) => {
@@ -217,6 +250,7 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
     let x = if m.at.x + WIDTH + margin > app.window_width { (m.at.x - WIDTH).max(margin) } else { m.at.x };
     let y = if m.at.y + height + margin > app.window_height { (m.at.y - height).max(margin) } else { m.at.y };
     let card = container(rows).padding(6).width(WIDTH).style(skin.popover());
+    let card = super::reveal(card, app.anim_progress(crate::app::Anim::Menu), 4.0, skin.popover_bg(), skin.radius);
 
     // Anything outside the menu closes it, without reaching the page.
     let backdrop = mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill)).on_press(Message::CloseMenu).on_right_press(Message::CloseMenu);

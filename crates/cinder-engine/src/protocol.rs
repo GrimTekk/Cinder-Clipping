@@ -12,7 +12,10 @@ pub enum ScreenshotKind {
 
 #[derive(Debug, Clone)]
 pub enum Command {
+    /// Save the clip length set in Capture settings.
     SaveClip,
+    /// Save only the last this many seconds (extra clip keys).
+    SaveClipFor(u32),
     StartRecording,
     StopRecording,
     ToggleRecording,
@@ -83,6 +86,9 @@ pub struct EngineStatus {
     /// True when the current recording was started by game detection.
     pub auto_session: bool,
     pub mic_muted: bool,
+    /// Why nothing is being buffered or recorded right now (games-only
+    /// capture, or an app on the never-record list in front), if so.
+    pub capture_paused: Option<String>,
     pub game: Option<String>,
     pub capture: CaptureState,
     /// Counts screen-share sessions opened since start. It only goes up when
@@ -93,6 +99,39 @@ pub struct EngineStatus {
     pub fps: u32,
     /// All memory the app is using (resident set), for the UI.
     pub app_memory: u64,
+    /// The audio tracks being written, by title, in file order (the meters
+    /// follow this order).
+    pub audio_tracks: Vec<String>,
+    /// Audio settings were changed during a recording: the track layout and
+    /// which app goes where switch together when it stops.
+    pub audio_pending: bool,
+    /// The shared screen's short name, as the system calls it.
+    pub screen: Option<String>,
+    /// The shared screen's own size, as the desktop sends it (the file's
+    /// size is `resolution`).
+    pub screen_size: Option<(u32, u32)>,
+}
+
+/// An app playing sound right now, and where its sound goes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PlayingApp {
+    /// The PipeWire node of the stream (an app can have several).
+    pub node: u32,
+    /// What to show: the app's own name, else its program name.
+    pub name: String,
+    /// What to put on a list to match it (program name or app id).
+    pub matcher: String,
+    /// The track it is recorded on ("Game", or its own track's title);
+    /// `None` when it is not recorded.
+    pub track: Option<String>,
+    /// The running game it belongs to, if any.
+    pub game: Option<String>,
+    /// On the never-record list.
+    pub blocked: bool,
+    /// What identifies its stream, for telling games apart.
+    pub pid: Option<u32>,
+    pub binary: String,
+    pub app_id: String,
 }
 
 /// Resident memory of this process, from `/proc/self/statm`.
@@ -115,12 +154,13 @@ pub struct Level {
 }
 
 /// Levels for the meters.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TrackLevels {
-    /// What each track records: master, game, mic, comms. The mic track is
-    /// after gain, suppression, the gate and mute, so it reads silent when
-    /// gated or muted, exactly like the file.
-    pub tracks: [Level; 4],
+    /// What each track records, in the order of
+    /// [`EngineStatus::audio_tracks`]. The mic track is after gain,
+    /// suppression, the gate and mute, so it reads silent when gated or
+    /// muted, exactly like the file.
+    pub tracks: Vec<Level>,
     /// The microphone as it comes in (after gain, before suppression, the
     /// gate and mute), for setting the gate threshold.
     pub mic_input: Level,
@@ -130,8 +170,21 @@ pub struct TrackLevels {
 pub enum Event {
     Status(EngineStatus),
     Levels(TrackLevels),
-    ClipSaved { path: PathBuf, duration: Duration, bytes: u64 },
-    RecordingSaved { path: PathBuf, duration: Duration, bytes: u64, auto_session: bool },
+    /// The apps playing sound changed.
+    Playing(Vec<PlayingApp>),
+    ClipSaved {
+        path: PathBuf,
+        duration: Duration,
+        bytes: u64,
+        /// The game it was saved for (and whose folder it went in).
+        game: Option<String>,
+        /// The buffer was emptied after this save.
+        buffer_cleared: bool,
+        /// The wall-clock moment the clip's first frame shows (for lining up
+        /// the keystroke overlay).
+        started: std::time::SystemTime,
+    },
+    RecordingSaved { path: PathBuf, duration: Duration, bytes: u64, auto_session: bool, game: Option<String>, started: std::time::SystemTime },
     ScreenshotSaved { path: PathBuf, copied_to_clipboard: bool },
     GameDetected(Option<String>),
     /// The screen-share portal issued a token; save it so the picker is

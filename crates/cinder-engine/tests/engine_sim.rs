@@ -44,12 +44,12 @@ fn clip_recording_and_screenshot() {
     wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if s.buffered >= Duration::from_secs(2)));
 
     h.send(Command::SaveClip);
-    let Event::ClipSaved { path, duration, bytes } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaved { .. })) else { unreachable!() };
+    let Event::ClipSaved { path, duration, bytes, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaved { .. })) else { unreachable!() };
     assert_eq!(path.extension().unwrap(), "mkv");
     assert!(bytes > 10_000, "clip has real data ({bytes} bytes)");
     assert!(duration >= Duration::from_millis(1500));
-    // Video + Master + Game; mic and comms are off by default.
-    assert_eq!(streams(&path), vec!["Video", "Master", "Game"]);
+    // Video + Master + Game + External; the mic is off by default.
+    assert_eq!(streams(&path), vec!["Video", "Master", "Game", "Discord", "Vesktop", "Spotify"]);
 
     h.send(Command::StartRecording);
     wait_for(&mut rx, 5, |e| matches!(e, Event::Status(s) if s.recording == RecordingState::Recording));
@@ -84,12 +84,12 @@ fn clip_recording_and_screenshot() {
 fn mic_track_when_enabled() {
     let (mut cfg, root) = config("mic");
     cfg.audio.mic_enabled = true;
-    cfg.audio.comms_enabled = true;
+    cfg.audio.app_tracks_enabled = true;
     let (h, mut rx) = cinder_engine::spawn(cfg, Backend::Simulated);
     wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if s.buffered >= Duration::from_secs(2)));
     h.send(Command::SaveClip);
     let Event::ClipSaved { path, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaved { .. })) else { unreachable!() };
-    assert_eq!(streams(&path), vec!["Video", "Master", "Game", "Mic", "Comms"]);
+    assert_eq!(streams(&path), vec!["Video", "Master", "Game", "Mic", "Discord", "Vesktop", "Spotify"]);
     h.send(Command::Shutdown);
     std::fs::remove_dir_all(root).ok();
 }
@@ -109,6 +109,35 @@ fn buffer_spills_to_disk_and_clips_read_it_back() {
     assert!(duration >= Duration::from_millis(3500), "clip covers the spilled footage: {duration:?}");
     let ictx = ffmpeg::format::input(&path).unwrap();
     assert!(ictx.duration() as f64 / 1e6 >= 3.5);
+
+    h.send(Command::Shutdown);
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// Changing which apps get a track during a recording changes nothing in
+/// that file: the routing and the track layout switch together once it
+/// stops, so an app's sound never lands on a track labelled for another.
+#[test]
+fn app_track_changes_wait_for_the_recording() {
+    let (cfg, root) = config("apptracks");
+    let (h, mut rx) = cinder_engine::spawn(cfg.clone(), Backend::Simulated);
+    wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if s.capture == CaptureState::Live && s.buffered >= Duration::from_secs(1)));
+    h.send(Command::StartRecording);
+    wait_for(&mut rx, 5, |e| matches!(e, Event::Status(s) if s.recording == RecordingState::Recording));
+
+    let mut c = cfg.clone();
+    c.audio.app_tracks = vec!["spotify".into()];
+    h.send(Command::ApplyConfig(Box::new(c)));
+    wait_for(&mut rx, 5, |e| matches!(e, Event::Deferred(_)));
+    let Event::Status(s) = wait_for(&mut rx, 5, |e| matches!(e, Event::Status(s) if s.audio_pending)) else { unreachable!() };
+    assert_eq!(s.audio_tracks, ["Master", "Game", "Discord", "Vesktop", "Spotify"], "the running layout is unchanged");
+
+    std::thread::sleep(Duration::from_millis(1200));
+    h.send(Command::StopRecording);
+    let Event::RecordingSaved { path, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::RecordingSaved { .. })) else { unreachable!() };
+    assert_eq!(streams(&path), vec!["Video", "Master", "Game", "Discord", "Vesktop", "Spotify"]);
+    let Event::Status(s) = wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if !s.audio_pending && s.audio_tracks.len() == 3)) else { unreachable!() };
+    assert_eq!(s.audio_tracks, ["Master", "Game", "Spotify"]);
 
     h.send(Command::Shutdown);
     std::fs::remove_dir_all(root).ok();
@@ -135,7 +164,7 @@ fn settings_changes_keep_the_capture_session() {
     assert_eq!(s.capture_session, session, "turning the mic on must not reopen the share");
     h.send(Command::SaveClip);
     let Event::ClipSaved { path, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaved { .. })) else { unreachable!() };
-    assert_eq!(streams(&path), vec!["Video", "Master", "Game", "Mic"]);
+    assert_eq!(streams(&path), vec!["Video", "Master", "Game", "Mic", "Discord", "Vesktop", "Spotify"]);
 
     // Mic processing and gain are live: nothing restarts at all.
     c.audio.mic_noise_suppression = !c.audio.mic_noise_suppression;
@@ -210,6 +239,117 @@ fn replay_buffer_never_overshoots_its_limit() {
     h.send(Command::SaveClip);
     let Event::ClipSaved { duration, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaved { .. })) else { unreachable!() };
     assert!(duration <= Duration::from_secs(3), "clip is {duration:?}");
+    h.send(Command::Shutdown);
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// Games-only capture keeps nothing while no game is running, and picks up
+/// as soon as it is switched off (or a game shows up).
+#[test]
+fn games_only_waits_for_a_game() {
+    let (mut cfg, root) = config("games-only");
+    cfg.capture.games_only = true;
+    let (h, mut rx) = cinder_engine::spawn(cfg.clone(), Backend::Simulated);
+    let Event::Status(s) = wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if s.capture_paused.is_some())) else { unreachable!() };
+    assert!(s.capture_paused.unwrap().contains("waiting for a game"));
+    std::thread::sleep(Duration::from_millis(1500));
+    let Event::Status(s) = wait_for(&mut rx, 5, |e| matches!(e, Event::Status(_))) else { unreachable!() };
+    assert_eq!(s.buffered, Duration::ZERO, "nothing is buffered without a game");
+    assert_eq!(s.capture, CaptureState::Paused, "the share sends no frames while paused");
+
+    let mut c = cfg.clone();
+    c.capture.games_only = false;
+    h.send(Command::ApplyConfig(Box::new(c)));
+    let Event::Status(s) = wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if s.buffered >= Duration::from_secs(1))) else { unreachable!() };
+    assert!(s.capture_paused.is_none());
+    assert_eq!(s.capture_session, 1, "pausing never reopens the share");
+    h.send(Command::Shutdown);
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// The audio sync offset moves the audio tracks against the picture in
+/// saved files.
+#[test]
+fn sync_offset_moves_audio() {
+    let (mut cfg, root) = config("sync");
+    cfg.audio.sync_offset_ms = 300;
+    let (h, mut rx) = cinder_engine::spawn(cfg, Backend::Simulated);
+    wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if s.buffered >= Duration::from_secs(2)));
+    h.send(Command::SaveClip);
+    let Event::ClipSaved { path, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaved { .. })) else { unreachable!() };
+    let ictx = ffmpeg::format::input(&path).unwrap();
+    let starts: Vec<f64> = ictx.streams().map(|s| s.start_time() as f64 * f64::from(s.time_base())).collect();
+    assert!(starts[0].abs() < 0.05, "video starts the file: {starts:?}");
+    for a in &starts[1..] {
+        // Sound from just before the first frame now lands just after it.
+        assert!((0.2..0.35).contains(a), "audio starts about 300 ms later: {starts:?}");
+    }
+    h.send(Command::Shutdown);
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A pause (games-only, or a blocked app in front) leaves no gap: the buffer
+/// keeps what it had and continues from there, and the never-record delay
+/// still lets a clip include everything up to the moment it is saved.
+#[test]
+fn paused_time_leaves_no_gap() {
+    let (mut cfg, root) = config("gap");
+    cfg.capture.replay_seconds = 30;
+    cfg.capture.blocked_apps = vec!["some-private-app".into()];
+    let (h, mut rx) = cinder_engine::spawn(cfg.clone(), Backend::Simulated);
+    let Event::Status(before) = wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if s.buffered >= Duration::from_secs(2))) else { unreachable!() };
+
+    let mut c = cfg.clone();
+    c.capture.games_only = true;
+    h.send(Command::ApplyConfig(Box::new(c.clone())));
+    wait_for(&mut rx, 5, |e| matches!(e, Event::Status(s) if s.capture_paused.is_some()));
+    std::thread::sleep(Duration::from_secs(3));
+
+    c.capture.games_only = false;
+    h.send(Command::ApplyConfig(Box::new(c)));
+    wait_for(&mut rx, 5, |e| matches!(e, Event::Status(s) if s.capture_paused.is_none()));
+    let Event::Status(after) = wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if s.buffered >= before.buffered + Duration::from_secs(1))) else { unreachable!() };
+    assert!(after.buffered < before.buffered + Duration::from_secs(3), "the 3 s pause is not in the buffer: {:?} -> {:?}", before.buffered, after.buffered);
+
+    h.send(Command::SaveClip);
+    let Event::ClipSaved { path, duration, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaved { .. })) else { unreachable!() };
+    assert!(duration >= after.buffered, "the clip includes the packets still waiting out the delay");
+    let secs = ffmpeg::format::input(&path).unwrap().duration() as f64 / 1e6;
+    assert!(secs < duration.as_secs_f64() + 1.0, "file is {secs}s for {duration:?}");
+    h.send(Command::Shutdown);
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// Extra clip keys save their own length, and clearing after a save starts
+/// the buffer over.
+#[test]
+fn clip_lengths_and_clearing() {
+    let (mut cfg, root) = config("cliplen");
+    cfg.capture.clip_seconds = Some(5);
+    // Clearing is on by default; start without it to see both behaviours.
+    cfg.capture.clear_after_save = false;
+    let (h, mut rx) = cinder_engine::spawn(cfg.clone(), Backend::Simulated);
+    wait_for(&mut rx, 20, |e| matches!(e, Event::Status(s) if s.buffered >= Duration::from_secs(11)));
+
+    // The default clip length (5 s, plus up to one keyframe interval), not
+    // the whole buffer.
+    h.send(Command::SaveClip);
+    let Event::ClipSaved { duration, buffer_cleared, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaved { .. })) else { unreachable!() };
+    assert!(duration <= Duration::from_millis(7600), "clip is {duration:?}");
+    assert!(!buffer_cleared);
+
+    // An extra clip key reaching further back.
+    h.send(Command::SaveClipFor(15));
+    let Event::ClipSaved { duration, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaved { .. })) else { unreachable!() };
+    assert!(duration >= Duration::from_secs(10), "clip is {duration:?}");
+
+    // Clear after saving: the next status shows an (almost) empty buffer.
+    cfg.capture.clear_after_save = true;
+    h.send(Command::ApplyConfig(Box::new(cfg)));
+    h.send(Command::SaveClip);
+    let Event::ClipSaved { buffer_cleared, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaved { .. })) else { unreachable!() };
+    assert!(buffer_cleared);
+    wait_for(&mut rx, 5, |e| matches!(e, Event::Status(s) if s.buffered < Duration::from_millis(1500) && !s.buffer_full));
     h.send(Command::Shutdown);
     std::fs::remove_dir_all(root).ok();
 }

@@ -2,19 +2,20 @@
 //! Every page is built from the same rows, switches and pickers, and shows a
 //! live preview of what its options do where that helps.
 
-use super::{badge, button, card, card_titled, divider, drawer, icon, overline, page_header, rows, section, segmented, setting, small_button, status_dot, subtitle, switch, El, Kind, Size};
+use super::{badge, button, card, card_titled, divider, drawer, icon, overline, rows, section, segmented, setting, small_button, status_dot, subtitle, switch, El, Kind, Size};
 use crate::app::{edit, fmt_duration, Cinder, Drawer, Message, SettingsPage};
 use crate::icons::Icon;
 use crate::library::{human_bytes, Totals};
 use crate::style::{c, mix, Skin, Type};
 use crate::widgets::{pill_track, pressable};
-use cinder_core::config::{Capture, Config, Container, GameAction, GameRule, General, HotkeyBackend, ImageFormat};
+use cinder_core::config::{Capture, Config, Container, GameAction, GameRule, General, HotkeyBackend, ImageFormat, NotifyWhen};
+use crate::update::UpdateState;
 use cinder_core::ipc::Action;
-use cinder_core::preset::{Codec, ColorRange, ColorSpace, EncoderBackend, EncoderProfile, Preset, RateControl};
+use cinder_core::preset::{Codec, ColorRange, ColorSpace, EncoderBackend, EncoderProfile, HdrMode, Preset, RateControl};
 use cinder_core::template::{self, CaptureKind, TemplateContext};
 use cinder_core::theme::{Corner, Density, ThemeDef, ACCENT_SWATCHES};
 use iced::font::Weight;
-use iced::widget::{button as iced_button, column, container, pick_list, row, scrollable, slider, space, text, text_input, Column, Row};
+use iced::widget::{button as iced_button, column, container, row, scrollable, slider, space, text, text_input, Column, Row};
 use iced::{Alignment, Border, Color, Length};
 use std::fmt::Display;
 use std::path::PathBuf;
@@ -30,12 +31,24 @@ pub fn view(app: &Cinder) -> El<'_> {
         SettingsPage::Hotkeys => hotkeys(app),
         SettingsPage::Storage => storage(app),
         SettingsPage::Games => games(app),
+        SettingsPage::Overlay => super::overlay::page(app),
         SettingsPage::Appearance => appearance(app),
     };
-    let header = page_header(skin, page.label(), subtitle(skin, page.blurb()), vec![]);
+    // A calm header: the page's own icon, its name and what it covers.
+    let header = row![
+        super::icon_tile(skin, page.icon(), page.hue(), 44.0),
+        column![
+            text(page.label()).size(skin.type_size(Type::Title)).font(skin.type_font(Type::Title)).line_height(1.1),
+            subtitle(skin, page.blurb()),
+        ]
+        .spacing(4),
+    ]
+    .spacing(14)
+    .align_y(Alignment::Center);
     let content = scrollable(column![header, body].spacing(skin.sp(2.5)).padding(iced::Padding { right: 14.0, bottom: 12.0, ..Default::default() }))
         .style(skin.scroll())
         .height(Length::Fill);
+    let content = super::reveal(content, app.anim_progress(crate::app::Anim::SettingsPage), 8.0, skin.bg, 0.0);
     row![nav(app), container(content).width(Length::Fill).max_width(980)].spacing(skin.sp(3.0)).into()
 }
 
@@ -44,7 +57,7 @@ fn nav(app: &Cinder) -> El<'_> {
     let compact = app.window_width < 1180.0;
     let items = Column::with_children(SettingsPage::ALL.iter().map(|&p| {
         let selected = app.settings_page == p;
-        let mut r = Row::new().spacing(12).align_y(Alignment::Center).push(icon(p.icon(), 16.0, if selected { skin.accent } else { skin.muted }));
+        let mut r = Row::new().spacing(12).align_y(Alignment::Center).push(icon(p.icon(), 16.0, if selected { p.hue() } else { Color { a: 0.8, ..p.hue() } }));
         if !compact {
             r = r.push(text(p.label()).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)));
         }
@@ -62,29 +75,27 @@ fn nav(app: &Cinder) -> El<'_> {
     container(col.push(track)).width(if compact { 60.0 } else { 196.0 }).into()
 }
 
-fn pick<'a, T>(skin: Skin, options: impl std::borrow::Borrow<[T]> + 'a, selected: Option<T>, on: impl Fn(T) -> Message + 'a) -> El<'a>
+pub(super) fn pick<'a, T>(skin: Skin, options: impl std::borrow::Borrow<[T]> + 'a, selected: Option<T>, on: impl Fn(T) -> Message + 'a) -> El<'a>
 where
     T: ToString + PartialEq + Clone + 'a,
 {
-    pick_list(options, selected, on)
-        .text_size(skin.type_size(Type::Label))
-        .padding([7, 12])
-        .style(skin.pick())
-        .menu_style(skin.menu())
-        .into()
+    let opts: &[T] = options.borrow();
+    let at = selected.as_ref().and_then(|s| opts.iter().position(|o| o == s));
+    let label = selected.as_ref().map(|s| s.to_string()).unwrap_or_else(|| "Choose…".into());
+    super::dropdown::dropdown(skin, label, opts.iter().map(|o| (o.to_string(), on(o.clone()))).collect(), at)
 }
 
-fn slide<'a>(skin: Skin, range: std::ops::RangeInclusive<f32>, value: f32, step: f32, label: String, on: impl Fn(f32) -> Message + 'a) -> El<'a> {
+pub(super) fn slide<'a>(skin: Skin, range: std::ops::RangeInclusive<f32>, value: f32, step: f32, label: String, on: impl Fn(f32) -> Message + 'a) -> El<'a> {
     row![
-        slider(range, value, on).step(step).width(200).style(skin.slider()),
-        text(label).size(skin.type_size(Type::Label)).font(skin.mono()).width(84).align_x(Alignment::End),
+        slider(range, value, on).step(step).width(super::SLIDER_W).style(skin.slider()),
+        text(label).size(skin.type_size(Type::Label)).font(skin.mono()).width(super::READOUT_W).align_x(Alignment::End).wrapping(text::Wrapping::None),
     ]
     .spacing(12)
     .align_y(Alignment::Center)
     .into()
 }
 
-fn input<'a>(skin: Skin, placeholder: &'a str, value: &str, width: f32, on: impl Fn(String) -> Message + 'a) -> El<'a> {
+pub(super) fn input<'a>(skin: Skin, placeholder: &'a str, value: &str, width: f32, on: impl Fn(String) -> Message + 'a) -> El<'a> {
     text_input(placeholder, value).on_input(on).padding([7, 10]).size(skin.type_size(Type::Label)).width(width).style(skin.input()).into()
 }
 
@@ -114,7 +125,7 @@ where
 
 /// Edit a field of the custom profile. Editing switches the preset to
 /// Custom, starting from whatever preset was active.
-fn custom(f: impl Fn(&mut EncoderProfile) + Send + Sync + 'static) -> Message {
+pub(super) fn custom(f: impl Fn(&mut EncoderProfile) + Send + Sync + 'static) -> Message {
     edit(move |c| {
         if c.capture.preset != Preset::Custom {
             c.capture.custom = c.capture.profile();
@@ -144,7 +155,7 @@ fn path_input<'a>(skin: Skin, value: &'a std::path::Path, set: impl Fn(&mut Conf
                 let set = set.clone();
                 edit(move |c| set(c, PathBuf::from(&s)))
             })
-            .width(340)
+            .width(super::CONTROL_W - 40.0)
             .padding([7, 10])
             .size(skin.type_size(Type::Label))
             .style(skin.input()),
@@ -172,9 +183,73 @@ fn general(app: &Cinder) -> El<'_> {
         rows(
             skin,
             vec![
-                setting(skin, "Start hidden in the tray", "Capture still starts; open the window from the tray.", switch(skin, g.start_minimized, |v| edit(move |c| c.general.start_minimized = v))),
-                setting(skin, "Keep running when the window closes", "The replay buffer keeps going with almost no CPU use.", switch(skin, g.close_to_tray, |v| edit(move |c| c.general.close_to_tray = v))),
-                setting(skin, "Desktop notifications when hidden", "", switch(skin, g.notifications, |v| edit(move |c| c.general.notifications = v))),
+                setting(skin, "Start hidden in the tray", "Capture still runs; open it from the tray.", switch(skin, g.start_minimized, |v| edit(move |c| c.general.start_minimized = v))),
+                setting(skin, "Start when you log in", "Cinder opens with your desktop, so the replay buffer is always ready.", switch(skin, g.start_on_login, |v| edit(move |c| c.general.start_on_login = v))),
+                setting(
+                    skin,
+                    "Closing the window",
+                    "In the tray, the buffer keeps going.",
+                    segmented(
+                        skin,
+                        &[(cinder_core::config::CloseAction::Ask, "Ask"), (cinder_core::config::CloseAction::Tray, "Keep in tray"), (cinder_core::config::CloseAction::Quit, "Quit")],
+                        g.on_close,
+                        |v| edit(move |c| c.general.on_close = v),
+                    ),
+                ),
+                setting(skin, "First-run setup", "Puts every setting back to its default and starts setup.", button(skin, Kind::Secondary, Some(Icon::Sparkles), "Run setup again…", Some(Message::RunSetup), Size::Sm)),
+            ],
+        ),
+    );
+    let fb = &app.config.feedback;
+    let sound_name = match &fb.sound_file {
+        Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        None => "Built-in chime".into(),
+    };
+    let mut sound_controls = Row::new().spacing(8).align_y(Alignment::Center).push(text(sound_name).size(skin.type_size(Type::Label)).font(skin.mono()));
+    sound_controls = sound_controls.push(button(skin, Kind::Secondary, Some(Icon::Upload), "Choose file…", Some(Message::PickSaveSound), Size::Sm));
+    if fb.sound_file.is_some() {
+        sound_controls = sound_controls.push(small_button(skin, "Use chime", edit(|c| c.feedback.sound_file = None)));
+    }
+    sound_controls = sound_controls.push(super::icon_button(skin, Icon::Play, Some(Message::TestSaveSound)));
+    let feedback = section(
+        skin,
+        "When something is saved",
+        rows(
+            skin,
+            vec![
+                setting(skin, "Play a sound", "So you know a clip saved without leaving the game.", switch(skin, fb.sound, |v| edit(move |c| c.feedback.sound = v))),
+                setting(skin, "Sound", "OGG, Opus, WAV, MP3 or FLAC; the first 4 seconds play. Cinder keeps its own copy.", sound_controls),
+                setting(skin, "Volume", "", slide(skin, 0.0..=1.0, fb.sound_volume, 0.05, format!("{:.0}%", fb.sound_volume * 100.0), |v| edit(move |c| c.feedback.sound_volume = v))),
+                setting(skin, "Desktop notifications", "For saved clips and recordings. Click one to open the file.", pick(skin, &NotifyWhen::ALL[..], Some(fb.notify), |v| edit(move |c| c.feedback.notify = v))),
+            ],
+        ),
+    );
+    let up = &app.config.updates;
+    let up_status = match &app.update {
+        UpdateState::Idle => "Not checked yet".to_string(),
+        UpdateState::Checking => "Checking…".into(),
+        UpdateState::UpToDate => format!("Up to date ({})", crate::update::VERSION),
+        UpdateState::Available(r) => format!("Cinder {} is available", r.version),
+        UpdateState::Failed(e) => format!("Last check failed: {e}"),
+    };
+    let updates = section(
+        skin,
+        "Updates",
+        rows(
+            skin,
+            vec![
+                setting(skin, "Check for updates", "Once a day at most, from GitHub. Nothing is installed by itself.", switch(skin, up.check, |v| edit(move |c| c.updates.check = v))),
+                setting(
+                    skin,
+                    "Status",
+                    "",
+                    row![
+                        text(up_status).size(skin.type_size(Type::Label)),
+                        button(skin, Kind::Secondary, Some(Icon::RefreshCw), "Check now", (app.update != UpdateState::Checking).then_some(Message::CheckUpdates(true)), Size::Sm),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                ),
             ],
         ),
     );
@@ -205,7 +280,7 @@ fn general(app: &Cinder) -> El<'_> {
         skin,
         "Tray menu",
         None,
-        row![column![text("Quick actions at the top of the tray menu.").size(skin.type_size(Type::Caption)).style(skin.muted_text()), choices].spacing(skin.sp(1.5)).width(Length::Fill), preview]
+        row![choices.width(Length::Fill), preview]
             .spacing(skin.sp(3.0)),
     );
 
@@ -219,12 +294,13 @@ fn general(app: &Cinder) -> El<'_> {
         .spacing(6),
     );
     let quit = row![space::horizontal(), button(skin, Kind::Danger, Some(Icon::Power), "Quit Cinder", Some(Message::Run(Action::Quit)), Size::Md)];
-    column![startup, tray, socket, quit].spacing(skin.sp(2.0)).into()
+    column![startup, feedback, tray, updates, socket, quit].spacing(skin.sp(2.0)).into()
 }
 
 fn action_label(a: Action) -> &'static str {
     match a {
         Action::SaveClip => "Save clip",
+        Action::SaveClipFor(_) => "Save a shorter clip",
         Action::ToggleRecording => "Start / stop recording",
         Action::TogglePause => "Pause / resume recording",
         Action::Screenshot => "Screenshot",
@@ -267,7 +343,7 @@ fn tray_preview(app: &Cinder) -> El<'_> {
 
 fn tray_icon(a: Action) -> Icon {
     match a {
-        Action::SaveClip => Icon::History,
+        Action::SaveClip | Action::SaveClipFor(_) => Icon::History,
         Action::ToggleRecording | Action::StartRecording | Action::StopRecording => Icon::CircleDot,
         Action::TogglePause => Icon::Pause,
         Action::Screenshot => Icon::Camera,
@@ -284,9 +360,9 @@ fn capture(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let cap = &app.config.capture;
     let p = cap.profile();
-    let bytes_per_s = p.estimated_bytes_per_second(4);
-    let buffer_bytes = bytes_per_s * cap.replay_seconds as u64;
-    let over_ram = buffer_bytes > cap.replay_ram_limit_mb as u64 * 1_000_000;
+    let est = cap.buffer_estimate();
+    let bytes_per_s = est.per_second;
+    let over_ram = est.total > cap.replay_ram_limit_mb as u64 * 1_000_000;
 
     // Live summary of what the current settings produce.
     let spec = |label: &str, value: String| -> El<'_> {
@@ -300,7 +376,7 @@ fn capture(app: &Cinder) -> El<'_> {
                 spec("Frame rate", format!("{} fps", p.fps)),
                 spec("Codec", p.codec.to_string()),
                 spec("Per minute", format!("≈ {}", human_bytes(bytes_per_s * 60))),
-                spec("Buffer in RAM", format!("≈ {}", human_bytes(buffer_bytes))),
+                spec("Buffer in RAM", format!("≈ {}", human_bytes(est.ram))),
             ]
             .spacing(skin.sp(2.0)),
             text(format!("Encoder: {}. Estimates assume busy game footage with four audio tracks.", if app.status.encoder.is_empty() { format!("{:?} (chosen when capture starts)", p.backend) } else { app.status.encoder.clone() }))
@@ -315,6 +391,8 @@ fn capture(app: &Cinder) -> El<'_> {
         let prof = pr.profile();
         let (name, glyph) = match pr {
             Preset::Balanced1080p60 => ("Balanced", Icon::Gauge),
+            Preset::Light720p60 => ("Light", Icon::Cpu),
+            Preset::Sharp1440p60 => ("Sharp", Icon::Monitor),
             Preset::High1440p120 => ("High refresh", Icon::Zap),
             Preset::Quality4k60 => ("4K quality", Icon::Sparkles),
             Preset::SmallFiles => ("Small files", Icon::HardDrive),
@@ -362,6 +440,12 @@ fn capture(app: &Cinder) -> El<'_> {
         cinder_engine::CaptureState::Starting => (skin.accent, "Waiting for your desktop"),
         cinder_engine::CaptureState::Off => (skin.muted, "Not sharing"),
     };
+    // Named as the system calls it ("OMEN 27q · DP-2") once one is shared.
+    let screen_text = match (&app.status.screen, app.status.capture) {
+        (Some(name), cinder_engine::CaptureState::Live) => format!("Sharing {name}{}", super::screen_sizes(app)),
+        (Some(name), cinder_engine::CaptureState::Paused) => format!("{name}, paused while nothing records"),
+        _ => screen_text.to_string(),
+    };
     let screen = row![
         status_dot(skin, screen_color, 8.0),
         text(screen_text).size(skin.type_size(Type::Label)),
@@ -378,7 +462,7 @@ fn capture(app: &Cinder) -> El<'_> {
                 setting(
                     skin,
                     "Screen",
-                    "Your desktop asks once; changing settings never asks again. Use this to share a different screen or window.",
+                    "To share a different screen or window.",
                     screen,
                 ),
                 setting(skin, "Replay buffer", "Always keep the last few minutes ready to save.", switch(skin, cap.replay_enabled, |v| edit(move |c| c.capture.replay_enabled = v))),
@@ -390,14 +474,44 @@ fn capture(app: &Cinder) -> El<'_> {
                         edit(move |c| c.capture.replay_seconds = ((v / 5.0).round() * 5.0) as u32)
                     }),
                 ),
+                buffer_estimate(app),
+                setting(skin, "Clip length", "How much Save clip saves. Extra clip keys under Hotkeys save their own lengths.", clip_length(app)),
+                setting(
+                    skin,
+                    "Clear the buffer after saving",
+                    "So the next clip never repeats footage.",
+                    switch(skin, cap.clear_after_save, |v| edit(move |c| c.capture.clear_after_save = v)),
+                ),
                 setting(skin, "Memory limit for the buffer", ram_hint, slide(skin, 256.0..=8192.0, cap.replay_ram_limit_mb as f32, 256.0, format!("{:.1} GB", cap.replay_ram_limit_mb as f32 / 1000.0), |v| edit(move |c| c.capture.replay_ram_limit_mb = v as u32))),
                 setting(
                     skin,
                     "Spill to disk",
-                    "Keeps long buffers at high bitrates without using more RAM. Files live in your cache folder and are deleted when Cinder closes.",
+                    "Long buffers without more memory.",
                     switch(skin, cap.replay_spill_to_disk, |v| edit(move |c| c.capture.replay_spill_to_disk = v)),
                 ),
-                setting(skin, "Include the buffer in recordings", "Recordings start with the moments just before you pressed record.", switch(skin, cap.include_buffer_in_recordings, |v| edit(move |c| c.capture.include_buffer_in_recordings = v))),
+                setting(skin, "Include the buffer in recordings", "Recordings start a little before you pressed record.", switch(skin, cap.include_buffer_in_recordings, |v| edit(move |c| c.capture.include_buffer_in_recordings = v))),
+            ],
+        ),
+    );
+
+    let privacy = section(
+        skin,
+        "Privacy",
+        rows(
+            skin,
+            vec![
+                super::setting_block(
+                    skin,
+                    "Never record these apps",
+                    "While one is in front, capture pauses and its sound is left out.",
+                    blocklist(app),
+                ),
+                setting(
+                    skin,
+                    "Only capture games",
+                    "Capture pauses while you are not in a game.",
+                    switch(skin, cap.games_only, |v| edit(move |c| c.capture.games_only = v)),
+                ),
             ],
         ),
     );
@@ -408,17 +522,120 @@ fn capture(app: &Cinder) -> El<'_> {
         rows(
             skin,
             vec![
-                setting(skin, "Container", "MKV survives crashes and keeps named tracks. Convert to MP4 any time from the Library.", segmented(skin, &[(Container::Mkv, "MKV"), (Container::Mp4, "MP4")], cap.container, |v| edit(move |c| c.capture.container = v))),
-                setting(skin, "Also save an MP4 copy", "A fast remux after each capture, no quality loss.", switch(skin, cap.auto_convert_mp4, |v| edit(move |c| c.capture.auto_convert_mp4 = v))),
+                setting(skin, "Container", "MKV survives crashes; MP4 plays everywhere.", segmented(skin, &[(Container::Mkv, "MKV"), (Container::Mp4, "MP4")], cap.container, |v| edit(move |c| c.capture.container = v))),
+                setting(skin, "Also save an MP4 copy", "Made in seconds, no quality lost.", switch(skin, cap.auto_convert_mp4, |v| edit(move |c| c.capture.auto_convert_mp4 = v))),
                 setting(skin, "Screenshot format", "", segmented(skin, &[(ImageFormat::Png, "PNG"), (ImageFormat::Webp, "WebP"), (ImageFormat::Jpg, "JPG")], cap.screenshot_format, |v| edit(move |c| c.capture.screenshot_format = v))),
                 setting(skin, "Copy screenshots to the clipboard", "", switch(skin, cap.screenshot_to_clipboard, |v| edit(move |c| c.capture.screenshot_to_clipboard = v))),
             ],
         ),
     );
 
-    column![summary, card_titled(skin, "Quality preset", None, presets), recording, files, drawer(app, Drawer::Encoder, "Encoder and fine-grained control", encoder_pro(app, &p))]
+    // For systems where the defaults don't suit: another card, or drivers
+    // that trip over frames shared on the GPU.
+    let gpus = cinder_engine::media::video_enc::gpus();
+    let mut gpu_items: Vec<(String, Message)> = vec![("Automatic".into(), edit(|c| c.capture.gpu_device = None))];
+    gpu_items.extend(gpus.iter().map(|g| {
+        let node = g.node.clone();
+        (g.name.clone(), edit(move |c| c.capture.gpu_device = Some(node.clone())))
+    }));
+    let gpu_at = match &cap.gpu_device {
+        None => Some(0),
+        Some(d) => gpus.iter().position(|g| &g.node == d).map(|i| i + 1),
+    };
+    let gpu_label = gpu_at.and_then(|i| gpu_items.get(i)).map(|(l, _)| l.clone()).unwrap_or_else(|| "Automatic".into());
+    let mut compat_rows = vec![setting(
+        skin,
+        "Capture method",
+        "On the graphics card is smoothest. Copy frames if capture shows glitches or a black screen.",
+        segmented(skin, &[(true, "On the graphics card"), (false, "Copy frames")], cap.gpu_capture, |v| edit(move |c| c.capture.gpu_capture = v)),
+    )];
+    if gpus.len() > 1 || cap.gpu_device.is_some() {
+        compat_rows.push(setting(skin, "Graphics card", "Which card encodes. Applies after a restart.", super::dropdown::dropdown(skin, gpu_label, gpu_items, gpu_at)));
+    }
+    let compat = section(skin, "Compatibility", rows(skin, compat_rows));
+
+    column![summary, card_titled(skin, "Quality preset", None, presets), recording, privacy, files, compat, drawer(app, Drawer::Encoder, "Encoder and fine-grained control", encoder_pro(app, &p))]
         .spacing(skin.sp(2.0))
         .into()
+}
+
+/// Total memory, from `/proc/meminfo`.
+fn system_memory() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = info.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+/// What the buffer will cost: RAM, disk and frame memory, worked out live
+/// from the resolution, frame rate, bitrate, bit depth, HDR and limits.
+pub(super) fn buffer_estimate(app: &Cinder) -> El<'_> {
+    let skin = app.skin;
+    let cap = &app.config.capture;
+    let est = cap.buffer_estimate();
+    let p = cap.profile();
+    let mut first = format!("≈ {} in RAM", human_bytes(est.ram));
+    if est.disk > 0 {
+        first.push_str(&format!(" + {} on disk", human_bytes(est.disk)));
+    }
+    first.push_str(&format!(
+        " · ≈ {} of {} for frames being encoded",
+        human_bytes(est.frames),
+        if est.frames_on_gpu { "video memory" } else { "RAM" }
+    ));
+    let depth = if p.hdr != HdrMode::Off { "10-bit HDR".to_string() } else { format!("{}-bit", p.bit_depth) };
+    let mut detail = format!("{}×{} at {} fps, {}, {} a minute", p.width, p.height, p.fps, depth, human_bytes(est.per_second * 60));
+    let share = system_memory().map(|total| est.ram as f64 / total as f64).unwrap_or(0.0);
+    let mut warn = false;
+    if share > 0.25 {
+        warn = true;
+        detail = format!("That's {:.0}% of your memory. Lower the memory limit{}.", share * 100.0, if cap.replay_spill_to_disk { "" } else { " or turn on Spill to disk" });
+    } else if est.holds_secs + 1 < cap.replay_seconds {
+        warn = true;
+        detail = format!("Your limits hold about {} of footage, so the buffer will be that long.", fmt_duration(Duration::from_secs(est.holds_secs as u64)));
+    }
+    let color = if warn { skin.warning } else { skin.accent };
+    let (warn_text, muted_text) = (Skin::colored(skin.warning), skin.muted_text());
+    let (warn_box, well) = (skin.highlight(skin.warning), skin.well());
+    container(
+        row![
+            icon(if warn { Icon::CircleAlert } else { Icon::Gauge }, 16.0, color),
+            column![
+                text(first).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)),
+                text(detail).size(skin.type_size(Type::Caption)).style(move |t: &iced::Theme| if warn { warn_text(t) } else { muted_text(t) }),
+            ]
+            .spacing(3),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .padding([10, 14])
+    .width(Length::Fill)
+    .style(move |t: &iced::Theme| if warn { warn_box(t) } else { well(t) })
+    .into()
+}
+
+/// Whole buffer, or a shorter default clip.
+fn clip_length(app: &Cinder) -> El<'_> {
+    let skin = app.skin;
+    let cap = &app.config.capture;
+    let whole = cap.clip_seconds.is_none();
+    let mode = segmented(skin, &[(true, "Whole buffer"), (false, "Shorter")], whole, |w| {
+        edit(move |c| c.capture.clip_seconds = if w { None } else { Some((c.capture.replay_seconds / 2).max(Capture::MIN_CLIP_SECS)) })
+    });
+    if whole {
+        return mode;
+    }
+    let max = cap.replay_seconds.max(Capture::MIN_CLIP_SECS + 5) as f32;
+    let len = cap.clip_length();
+    column![
+        mode,
+        slide(skin, Capture::MIN_CLIP_SECS as f32..=max, len as f32, 5.0, fmt_duration(Duration::from_secs(len as u64)), |v| {
+            edit(move |c| c.capture.clip_seconds = Some((((v / 5.0).round() * 5.0) as u32).max(Capture::MIN_CLIP_SECS)))
+        }),
+    ]
+    .spacing(8)
+    .align_x(Alignment::End)
+    .into()
 }
 
 fn encoder_pro<'a>(app: &'a Cinder, p: &EncoderProfile) -> El<'a> {
@@ -445,7 +662,7 @@ fn encoder_pro<'a>(app: &'a Cinder, p: &EncoderProfile) -> El<'a> {
         vec![
             setting(skin, "Encoder", "Auto uses VAAPI on AMD and Intel, NVENC on NVIDIA.", pick(skin, &EncoderBackend::ALL[..], Some(p.backend), |v| custom(move |p| p.backend = v))),
             setting(skin, "Codec", "", pick(skin, &Codec::ALL[..], Some(p.codec), |v| custom(move |p| p.codec = v))),
-            setting(skin, "Encoder preset", "p1 to p7 (NVENC), ultrafast to veryslow (x264). Empty uses the default.", input(skin, "default", &p.encoder_preset, 160.0, |s| custom(move |p| p.encoder_preset = s.trim().to_owned()))),
+            setting(skin, "Encoder preset", "p1 to p7 (NVENC), ultrafast to veryslow (x264). Empty uses the default.", input(skin, "default", &p.encoder_preset, super::CONTROL_W, |s| custom(move |p| p.encoder_preset = s.trim().to_owned()))),
         ],
     );
     let mut rc_rows = vec![setting(skin, "Rate control", "", pick(skin, &RateControl::ALL[..], Some(p.rate_control), |v| custom(move |p| p.rate_control = v)))];
@@ -468,14 +685,32 @@ fn encoder_pro<'a>(app: &'a Cinder, p: &EncoderProfile) -> El<'a> {
         vec![
             setting(skin, "Bit depth", "10-bit needs HEVC or AV1.", segmented(skin, &[(8u8, "8-bit"), (10u8, "10-bit")], p.bit_depth, |v| custom(move |p| p.bit_depth = v))),
             setting(skin, "Colour range", "", segmented(skin, &[(ColorRange::Limited, "Limited"), (ColorRange::Full, "Full")], p.color_range, |v| custom(move |p| p.color_range = v))),
-            setting(skin, "Colour space", "", segmented(skin, &[(ColorSpace::Bt709, "BT.709"), (ColorSpace::Bt2020, "BT.2020")], p.color_space, |v| custom(move |p| p.color_space = v))),
+            setting(skin, "Colour space", "SDR files only; HDR files are always BT.2020.", segmented(skin, &[(ColorSpace::Bt709, "BT.709"), (ColorSpace::Bt2020, "BT.2020")], p.color_space, |v| custom(move |p| p.color_space = v))),
+            setting(
+                skin,
+                "HDR",
+                "HDR10 needs 10-bit HEVC or AV1. Auto follows the screen when your desktop marks it as HDR; HDR screens are tone-mapped when saving SDR.",
+                segmented(skin, &[(HdrMode::Off, "Off"), (HdrMode::Auto, "Auto"), (HdrMode::On, "Always")], p.hdr, |v| {
+                    custom(move |p| {
+                        p.hdr = v;
+                        // HDR10 needs 10 bits and a codec that carries it.
+                        if v != HdrMode::Off {
+                            p.bit_depth = 10;
+                            if !p.codec.supports_10bit() {
+                                p.codec = Codec::Hevc;
+                            }
+                        }
+                    })
+                }),
+            ),
+            setting(skin, "HDR peak brightness (nits)", "Brightest highlight: written into HDR files, and where HDR screens are tone-mapped from.", custom_num(skin, p.hdr_peak_nits, |p, v| p.hdr_peak_nits = v)),
         ],
     );
     let extra = group(
         "Audio and advanced",
         vec![
             setting(skin, "Audio bitrate per track (kbps)", "", custom_num(skin, p.audio_bitrate_kbps, |p, v| p.audio_bitrate_kbps = v)),
-            setting(skin, "Extra FFmpeg options", "key=value pairs, comma separated.", input(skin, "rc-lookahead=20, spatial_aq=1", &p.extra_options, 300.0, |s| custom(move |p| p.extra_options = s.clone()))),
+            setting(skin, "Extra FFmpeg options", "key=value pairs, comma separated.", input(skin, "rc-lookahead=20, spatial_aq=1", &p.extra_options, super::CONTROL_W, |s| custom(move |p| p.extra_options = s.clone()))),
         ],
     );
 
@@ -498,14 +733,16 @@ fn hotkeys(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let h = &app.config.hotkeys;
     let st = &app.hotkeys;
-    let rows_def: Vec<(&str, &str, &String, fn(&mut Config, String))> = vec![
-        ("Save clip", "save-clip", &h.save_clip, |c, v| c.hotkeys.save_clip = v),
-        ("Start / stop recording", "toggle-recording", &h.toggle_recording, |c, v| c.hotkeys.toggle_recording = v),
-        ("Pause / resume recording", "toggle-pause", &h.pause_recording, |c, v| c.hotkeys.pause_recording = v),
-        ("Screenshot", "screenshot", &h.screenshot, |c, v| c.hotkeys.screenshot = v),
-        ("Screenshot a region", "screenshot-region", &h.screenshot_region, |c, v| c.hotkeys.screenshot_region = v),
-        ("Mute / unmute mic", "toggle-mic", &h.toggle_mic, |c, v| c.hotkeys.toggle_mic = v),
+    let clip_note = format!("Saves {}", if app.config.capture.clip_seconds.is_some() { format!("the last {}", fmt_duration(Duration::from_secs(app.config.capture.clip_length() as u64))) } else { "the whole buffer".into() });
+    let rows_def: Vec<(&str, Action, &String, fn(&mut Config, String))> = vec![
+        ("Save clip", Action::SaveClip, &h.save_clip, |c, v| c.hotkeys.save_clip = v),
+        ("Start / stop recording", Action::ToggleRecording, &h.toggle_recording, |c, v| c.hotkeys.toggle_recording = v),
+        ("Pause / resume recording", Action::TogglePause, &h.pause_recording, |c, v| c.hotkeys.pause_recording = v),
+        ("Screenshot", Action::Screenshot, &h.screenshot, |c, v| c.hotkeys.screenshot = v),
+        ("Screenshot a region", Action::ScreenshotRegion, &h.screenshot_region, |c, v| c.hotkeys.screenshot_region = v),
+        ("Mute / unmute mic", Action::ToggleMic, &h.toggle_mic, |c, v| c.hotkeys.toggle_mic = v),
     ];
+    let bound_for = |a: Action| st.bound.iter().find(|(b, _)| *b == a).map(|(_, t)| t.clone()).filter(|t| !t.is_empty());
     let list = rows(
         skin,
         rows_def
@@ -514,17 +751,83 @@ fn hotkeys(app: &Cinder) -> El<'_> {
                 let set = *set;
                 let valid = value.trim().is_empty() || Combo::parse(value).is_some();
                 // What the desktop actually bound, when it says.
-                let bound = cinder_core::ipc::Action::parse(action).and_then(|a| st.bound.iter().find(|(b, _)| *b == a)).map(|(_, t)| t.clone()).filter(|t| !t.is_empty());
+                let bound = bound_for(*action);
                 let hint: &str = if !valid { "Not a key combination Cinder understands, e.g. Alt+F10 or Ctrl+Shift+S." } else { "" };
                 let mut right = Row::new().spacing(12).align_y(Alignment::Center);
+                if *action == Action::SaveClip {
+                    right = right.push(text(clip_note.clone()).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
+                }
                 if let Some(b) = bound {
                     right = right.push(text(format!("Desktop: {b}")).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
                 }
-                right = right.push(keycaps(skin, value)).push(input(skin, "unbound", value, 150.0, move |s| edit(move |c| set(c, s.clone()))));
+                let _ = set;
+                right = right.push(super::shortcut_picker(skin, value, crate::app::KeyTarget::Action(*action)));
                 setting(skin, label, hint, right)
             })
             .collect(),
     );
+
+    // Extra clip keys: each saves its own length.
+    let extra_rows: Vec<El<'_>> = h
+        .extra_clips
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let valid = k.keys.trim().is_empty() || Combo::parse(&k.keys).is_some();
+            let dup = h.extra_clips[..i].iter().any(|o| o.seconds == k.seconds);
+            let mut r = Row::new().spacing(10).align_y(Alignment::Center);
+            r = r.push(text("Last").size(skin.type_size(Type::Label)).style(skin.muted_text()));
+            r = r.push(num(skin, k.seconds, move |c, v: u32| {
+                if let Some(k) = c.hotkeys.extra_clips.get_mut(i) {
+                    k.seconds = v.clamp(1, Capture::REPLAY_RANGE.end().to_owned());
+                }
+            }));
+            r = r.push(text("seconds").size(skin.type_size(Type::Label)).style(skin.muted_text()));
+            r = r.push(space::horizontal());
+            if let Some(b) = bound_for(Action::SaveClipFor(k.seconds)) {
+                r = r.push(text(format!("Desktop: {b}")).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
+            }
+            r = r.push(super::shortcut_picker(skin, &k.keys, crate::app::KeyTarget::Extra(i)));
+            r = r.push(super::icon_button(skin, Icon::Trash2, Some(edit(move |c| {
+                if i < c.hotkeys.extra_clips.len() {
+                    c.hotkeys.extra_clips.remove(i);
+                }
+            }))));
+            let mut col = column![r].spacing(4);
+            let note = if !valid {
+                Some("Not a key combination Cinder understands, e.g. Ctrl+F10.".to_string())
+            } else if dup {
+                Some("Another key already saves this length, so this one is off.".to_string())
+            } else if k.seconds > app.config.capture.replay_seconds {
+                Some(format!("Longer than the buffer ({}); saves the whole buffer.", fmt_duration(Duration::from_secs(app.config.capture.replay_seconds as u64))))
+            } else {
+                None
+            };
+            if let Some(n) = note {
+                col = col.push(text(n).size(skin.type_size(Type::Caption)).style(Skin::colored(skin.warning)));
+            }
+            col.into()
+        })
+        .collect();
+    let add_clip_key = button(
+        skin,
+        Kind::Ghost,
+        Some(Icon::Plus),
+        "Add clip key",
+        Some(edit(|c| {
+            // Suggest a length not taken yet: 15 s, 30 s, 60 s, 90 s…
+            let taken: Vec<u32> = c.hotkeys.extra_clips.iter().map(|k| k.seconds).collect();
+            let seconds = [15, 30, 60, 90, 180, 300].into_iter().find(|s| !taken.contains(s)).unwrap_or(45);
+            c.hotkeys.extra_clips.push(cinder_core::config::ClipKey { keys: String::new(), seconds });
+        })),
+        Size::Sm,
+    );
+    let extra_body: El<'_> = if extra_rows.is_empty() {
+        text("Keys that save a shorter clip than Save clip, e.g. Ctrl+F10 for the last 15 seconds and Shift+F10 for the last minute.").size(skin.type_size(Type::Caption)).style(skin.muted_text()).into()
+    } else {
+        rows(skin, extra_rows)
+    };
+    let extra = card_titled(skin, "Extra clip keys", Some(add_clip_key), extra_body);
 
     // How each backend is doing, in plain words.
     fn state_row<'a>(skin: Skin, title: &'a str, what: &'a str, s: &'a BackendState) -> El<'a> {
@@ -584,12 +887,13 @@ fn hotkeys(app: &Cinder) -> El<'_> {
         status = status.push(row![space::horizontal(), button(skin, Kind::Secondary, Some(Icon::Keyboard), "Change them in desktop settings", Some(Message::ConfigureShortcuts), Size::Sm)]);
     }
 
+    let all: Vec<(String, String)> = crate::hotkeys::bindings(h).into_iter().map(|(a, k)| (a.name(), k)).collect();
     let mut snippet = String::from("# Any desktop or compositor: bind a key to run, e.g.\n");
-    for (_, action, value, _) in &rows_def {
+    for (action, value) in &all {
         snippet.push_str(&format!("#   {value:<16} cinder-ctl {action}\n"));
     }
     snippet.push_str("\n# Hyprland example (~/.config/hypr/hyprland.conf)\n");
-    for (_, action, value, _) in &rows_def {
+    for (action, value) in all.iter().filter(|(_, v)| !v.trim().is_empty()) {
         let (mods, key) = hypr_bind(value);
         snippet.push_str(&format!("bind = {mods}, {key}, exec, cinder-ctl {action}\n"));
     }
@@ -606,6 +910,7 @@ fn hotkeys(app: &Cinder) -> El<'_> {
             None,
             column![list, text("They do exactly what the buttons in Cinder do, and also work while Cinder's window is focused.").size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(skin.sp(2.0)),
         ),
+        extra,
         section(skin, "Status", status),
         drawer(app, Drawer::Hotkeys, "Desktop keybinds", pro),
     ]
@@ -614,7 +919,7 @@ fn hotkeys(app: &Cinder) -> El<'_> {
 }
 
 /// "Alt+Shift+F12" drawn as key caps.
-fn keycaps<'a>(skin: Skin, combo: &str) -> El<'a> {
+pub(super) fn keycaps<'a>(skin: Skin, combo: &str) -> El<'a> {
     let keys: Vec<String> = combo.split('+').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
     if keys.is_empty() {
         return text("Not set").size(skin.type_size(Type::Caption)).style(skin.faint_text()).into();
@@ -668,7 +973,7 @@ fn storage(app: &Cinder) -> El<'_> {
         Container::Mp4 => "mp4",
     };
 
-    let overview = card_titled(skin, "Space used", Some(text(human_bytes(totals.total_bytes())).size(skin.type_size(Type::Heading)).font(skin.weight(Weight::Semibold)).into()), storage_breakdown(skin, &totals, app.status.buffer_bytes));
+    let overview = card_titled(skin, "Space used", Some(text(human_bytes(totals.total_bytes())).size(skin.type_size(Type::Heading)).font(skin.weight(Weight::Semibold)).into()), storage_breakdown(app, &totals));
 
     let folders = section(
         skin,
@@ -679,10 +984,17 @@ fn storage(app: &Cinder) -> El<'_> {
                 setting(skin, "Clips", "", path_input(skin, &s.clips_dir, |c, v| c.storage.clips_dir = v)),
                 setting(skin, "Sessions and recordings", "", path_input(skin, &s.sessions_dir, |c, v| c.storage.sessions_dir = v)),
                 setting(skin, "Screenshots", "", path_input(skin, &s.screenshots_dir, |c, v| c.storage.screenshots_dir = v)),
+                setting(
+                    skin,
+                    "A folder for each game",
+                    "Clips go in a folder named after the game.",
+                    switch(skin, s.per_game_folders, |v| edit(move |c| c.storage.per_game_folders = v)),
+                ),
+                setting(skin, "Discord copy size", "Share makes a copy that fits this.", super::share_size(skin, s.share_limit_mb)),
             ],
         ),
     );
-    let tokens = Row::with_children(["{game}", "{date}", "{time}", "{mode}", "{res}", "{fps}", "{n}"].into_iter().map(|t| {
+    let tokens = Row::with_children(["{game}", "{stamp}", "{date}", "{time}", "{mode}", "{res}", "{fps}", "{n}"].into_iter().map(|t| {
         let tok = t.to_string();
         super::chip(skin, t.to_string(), None, s.filename_template.contains(t), edit(move |c| {
             if !c.storage.filename_template.contains(&tok) {
@@ -698,7 +1010,7 @@ fn storage(app: &Cinder) -> El<'_> {
         "File names",
         None,
         column![
-            input(skin, "{game} {date} {time}", &s.filename_template, 520.0, |v| edit(move |c| c.storage.filename_template = v.clone())),
+            text_input("{game} {date} {time}", &s.filename_template).on_input(|v| edit(move |c| c.storage.filename_template = v.clone())).padding([7, 10]).size(skin.type_size(Type::Label)).font(skin.mono()).width(Length::Fill).style(skin.input()),
             tokens,
             container(row![icon(Icon::Film, 14.0, skin.muted), text(format!("{preview}.{ext}")).font(skin.mono()).size(skin.type_size(Type::Label))].spacing(8).align_y(Alignment::Center))
                 .padding([8, 12])
@@ -711,52 +1023,162 @@ fn storage(app: &Cinder) -> El<'_> {
     let rules = rows(
         skin,
         vec![
-            text("Starred items are never removed automatically.").size(skin.type_size(Type::Caption)).style(skin.muted_text()).into(),
+            row![icon(Icon::Star, 14.0, skin.accent), text("Starred captures are never removed automatically, whatever these rules say.").size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(8).align_y(Alignment::Center).into(),
             setting(skin, "Limit total storage", "Removes the oldest unstarred sessions first, then clips, then screenshots.", switch(skin, r.max_total_gb.is_some(), |v| edit(move |c| c.storage.cleanup.max_total_gb = v.then_some(200.0)))),
             setting(skin, "Storage limit", "", slide(skin, 10.0..=2000.0, r.max_total_gb.unwrap_or(200.0) as f32, 10.0, format!("{:.0} GB", r.max_total_gb.unwrap_or(200.0)), |v| edit(move |c| if c.storage.cleanup.max_total_gb.is_some() {
                 c.storage.cleanup.max_total_gb = Some(((v / 10.0).round() * 10.0) as f64)
             }))),
-            setting(skin, "Remove sessions older than", "Days. Off when empty.", row![switch(skin, r.delete_sessions_older_than_days.is_some(), |v| edit(move |c| c.storage.cleanup.delete_sessions_older_than_days = v.then_some(30))), num(skin, r.delete_sessions_older_than_days.unwrap_or(30), |c, v: u32| if c.storage.cleanup.delete_sessions_older_than_days.is_some() {
+            setting(skin, "Remove sessions after", "Number of days. Starred ones are kept.", row![switch(skin, r.delete_sessions_older_than_days.is_some(), |v| edit(move |c| c.storage.cleanup.delete_sessions_older_than_days = v.then_some(30))), num(skin, r.delete_sessions_older_than_days.unwrap_or(30), |c, v: u32| if c.storage.cleanup.delete_sessions_older_than_days.is_some() {
                 c.storage.cleanup.delete_sessions_older_than_days = Some(v.max(1))
             })].spacing(12).align_y(Alignment::Center)),
-            setting(skin, "Remove clips older than", "Days.", row![switch(skin, r.delete_clips_older_than_days.is_some(), |v| edit(move |c| c.storage.cleanup.delete_clips_older_than_days = v.then_some(90))), num(skin, r.delete_clips_older_than_days.unwrap_or(90), |c, v: u32| if c.storage.cleanup.delete_clips_older_than_days.is_some() {
+            setting(skin, "Remove clips after", "Number of days. Starred ones are kept.", row![switch(skin, r.delete_clips_older_than_days.is_some(), |v| edit(move |c| c.storage.cleanup.delete_clips_older_than_days = v.then_some(90))), num(skin, r.delete_clips_older_than_days.unwrap_or(90), |c, v: u32| if c.storage.cleanup.delete_clips_older_than_days.is_some() {
                 c.storage.cleanup.delete_clips_older_than_days = Some(v.max(1))
             })].spacing(12).align_y(Alignment::Center)),
-            setting(skin, "Clear buffer cache files on exit", "", switch(skin, r.clear_temp_on_exit, |v| edit(move |c| c.storage.cleanup.clear_temp_on_exit = v))),
-            setting(skin, "Move to trash instead of deleting", "Restore files from your desktop's trash.", switch(skin, r.use_trash, |v| edit(move |c| c.storage.cleanup.use_trash = v))),
+            setting(skin, "Delete buffer files on exit", "Removes buffer footage spilled to disk when Cinder closes. Off leaves it in your cache folder.", switch(skin, r.clear_temp_on_exit, |v| edit(move |c| c.storage.cleanup.clear_temp_on_exit = v))),
+            setting(skin, "Move to trash instead of deleting", "So anything removed can still be restored.", switch(skin, r.use_trash, |v| edit(move |c| c.storage.cleanup.use_trash = v))),
         ],
     );
 
-    column![overview, folders, names, drawer(app, Drawer::StorageRules, "Automatic cleanup", rules)].spacing(skin.sp(2.0)).into()
+    let mut page = column![].spacing(skin.sp(2.0));
+    if let Some(sf) = &app.storage_warning {
+        page = page.push(
+            container(
+                row![
+                    icon(Icon::CircleAlert, 18.0, skin.warning),
+                    column![
+                        text("Over your storage limit").size(skin.type_size(Type::Body)).font(skin.weight(Weight::Semibold)),
+                        text(crate::app::storage_warning_text(sf)).size(skin.type_size(Type::Caption)),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    button(skin, Kind::Secondary, Some(Icon::Star), "Show favourites", Some(Message::SetLibraryFilter(crate::app::LibraryFilter::Starred)), Size::Sm),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .padding(skin.sp(1.75))
+            .width(Length::Fill)
+            .style(skin.highlight(skin.warning)),
+        );
+    }
+    page.push(overview).push(folders).push(names).push(drawer(app, Drawer::StorageRules, "Automatic cleanup", rules)).into()
 }
 
 /// Stacked bar and legend: clips, sessions, screenshots, buffer.
-fn storage_breakdown<'a>(skin: Skin, t: &Totals, buffer: u64) -> El<'a> {
+/// Size and free space of the drive holding `path`.
+fn drive_of(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    // The folder may not exist yet: ask about the nearest one that does.
+    let mut p = path.to_path_buf();
+    while !p.exists() {
+        p = p.parent()?.to_path_buf();
+    }
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let block = st.f_frsize as u64;
+    Some((st.f_blocks as u64 * block, st.f_bavail as u64 * block))
+}
+
+/// The drive at a glance: everything else on it, Cinder's captures by kind,
+/// and what is free, with the storage limit marked; then the games taking
+/// the most room.
+fn storage_breakdown<'a>(app: &'a Cinder, t: &Totals) -> El<'a> {
+    let skin = app.skin;
+    let mine = t.total_bytes();
     let parts = [
-        ("Clips", t.clips.0, t.clips.1, skin.accent),
-        ("Sessions", t.sessions.0, t.sessions.1, skin.accent_alt),
-        ("Screenshots", t.screenshots.0, t.screenshots.1, skin.success),
-        ("Buffer (RAM)", buffer, 0, skin.warning),
+        ("Clips", t.clips.0, t.clips.1, super::hue::BLUE),
+        ("Recordings", t.sessions.0, t.sessions.1, super::hue::PURPLE),
+        ("Screenshots", t.screenshots.0, t.screenshots.1, super::hue::GREEN),
     ];
-    let total: u64 = parts.iter().map(|p| p.1).sum::<u64>().max(1);
-    let bar = Row::with_children(parts.iter().filter(|p| p.1 > 0).map(|p| {
-        let portion = ((p.1 as f64 / total as f64) * 1000.0).max(8.0) as u16;
-        container(space::horizontal()).width(Length::FillPortion(portion)).height(10).style(skin.fill(p.3, 3.0)).into()
-    }))
-    .spacing(3)
-    .width(Length::Fill);
-    let legend = Row::with_children(parts.iter().map(|p| {
+    let drive = drive_of(&app.config.storage.clips_dir);
+    let (size, free) = drive.unwrap_or((mine.max(1), 0));
+    let other = size.saturating_sub(free).saturating_sub(mine);
+    let other_c = skin.soft(skin.muted, 0.55);
+    let free_c = skin.wash(0.06);
+    let seg = |bytes: u64, color: Color| -> El<'a> {
+        let portion = ((bytes as f64 / size.max(1) as f64) * 1000.0).round() as u16;
+        container(space::horizontal()).width(Length::FillPortion(portion.max(4))).height(14).style(skin.fill(color, 4.0)).into()
+    };
+    let mut bar = Row::new().spacing(3).width(Length::Fill);
+    if drive.is_some() && other > 0 {
+        bar = bar.push(seg(other, other_c));
+    }
+    for p in parts.iter().filter(|p| p.1 > 0) {
+        bar = bar.push(seg(p.1, p.3));
+    }
+    if free > 0 {
+        bar = bar.push(seg(free, free_c));
+    }
+
+    let key = |label: String, value: String, color: Color| -> El<'a> {
         column![
-            row![status_dot(skin, p.3, 8.0), text(p.0).size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(6).align_y(Alignment::Center),
-            text(if p.2 > 0 { format!("{} · {}", human_bytes(p.1), p.2) } else { human_bytes(p.1) }).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)),
+            row![status_dot(skin, color, 8.0), text(label).size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(6).align_y(Alignment::Center),
+            text(value).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)),
         ]
         .spacing(4)
-        .width(Length::FillPortion(1))
         .into()
-    }))
-    .spacing(skin.sp(2.0));
-    let bar: El<'a> = if t.total_bytes() + buffer == 0 { container(space::horizontal()).width(Length::Fill).height(10).style(skin.fill(skin.wash(0.08), 3.0)).into() } else { bar.into() };
-    column![bar, legend].spacing(skin.sp(1.75)).into()
+    };
+    let mut keys: Vec<El<'a>> = parts.iter().map(|p| key(p.0.into(), if p.2 > 0 { format!("{} · {}", human_bytes(p.1), p.2) } else { human_bytes(p.1) }, p.3)).collect();
+    if drive.is_some() {
+        keys.push(key("Other files".into(), human_bytes(other), other_c));
+        keys.push(key("Free".into(), human_bytes(free), skin.wash(0.25)));
+    }
+    let legend = Row::with_children(keys).spacing(skin.sp(3.0)).wrap();
+
+    let mut col = column![bar, legend].spacing(skin.sp(1.5));
+    let mut notes: Vec<String> = Vec::new();
+    if drive.is_some() {
+        notes.push(format!("On a {} drive, {} free.", human_bytes(size), human_bytes(free)));
+    }
+    if let Some(limit) = app.config.storage.cleanup.max_total_gb {
+        let lim = (limit * 1e9) as u64;
+        let pct = (mine as f64 / lim.max(1) as f64 * 100.0).round();
+        notes.push(format!("Using {pct:.0}% of your {} limit.", human_bytes(lim)));
+    }
+    if app.status.buffer_bytes > 0 {
+        notes.push(format!("The replay buffer holds {} in memory.", human_bytes(app.status.buffer_bytes)));
+    }
+    if !notes.is_empty() {
+        col = col.push(text(notes.join(" ")).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
+    }
+
+    // The games using the most room.
+    let mut by_game: Vec<(String, u64, usize)> = Vec::new();
+    for i in &app.library {
+        if i.game.is_empty() || i.kind == cinder_core::cleanup::MediaKind::BufferTemp {
+            continue;
+        }
+        match by_game.iter_mut().find(|g| g.0 == i.game) {
+            Some(g) => {
+                g.1 += i.bytes;
+                g.2 += 1;
+            }
+            None => by_game.push((i.game.clone(), i.bytes, 1)),
+        }
+    }
+    by_game.sort_by_key(|g| std::cmp::Reverse(g.1));
+    if !by_game.is_empty() {
+        let top = by_game[0].1.max(1);
+        let mut games = Column::new().spacing(skin.sp(1.0));
+        for (name, bytes, n) in by_game.into_iter().take(5) {
+            let color = super::hue::of(&name);
+            games = games.push(
+                row![
+                    super::icon_tile(skin, Icon::Gamepad2, color, 26.0),
+                    text(name).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).width(160).wrapping(text::Wrapping::None),
+                    container(super::progress_bar_colored(skin, bytes as f32 / top as f32, color, skin.wash(0.06), 6.0)).width(Length::Fill),
+                    text(format!("{} · {n}", human_bytes(bytes))).size(skin.type_size(Type::Caption)).style(skin.muted_text()).width(110).align_x(Alignment::End),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            );
+        }
+        col = col.push(super::divider(skin)).push(text("By game").size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium))).push(games);
+    }
+    col.into()
 }
 
 fn games(app: &Cinder) -> El<'_> {
@@ -793,10 +1215,16 @@ fn games(app: &Cinder) -> El<'_> {
         rows(
             skin,
             vec![
-                setting(skin, "Detect games automatically", "Names files and tags clips by game.", switch(skin, g.detection_enabled, |v| edit(move |c| c.games.detection_enabled = v))),
+                setting(skin, "Know which game is running", "Names files and tags clips after the game.", switch(skin, g.detection_enabled, |v| edit(move |c| c.games.detection_enabled = v))),
                 setting(
                     skin,
-                    "Find games automatically",
+                    "Only capture games",
+                    "Buffer and record only while a game is in front; the desktop and other apps are never kept. Works even with automatic detection off, using your games below.",
+                    switch(skin, app.config.capture.games_only, |v| edit(move |c| c.capture.games_only = v)),
+                ),
+                setting(
+                    skin,
+                    "Recognise installed games",
                     "Steam (native and Proton), Wine, Lutris, Heroic and Bottles games, plus anything installed as a game, including Flatpak and Snap ones like Sober.",
                     switch(skin, g.detect_launchers, |v| edit(move |c| c.games.detect_launchers = v)),
                 ),
@@ -810,25 +1238,65 @@ fn games(app: &Cinder) -> El<'_> {
         .iter()
         .enumerate()
         .map(|(i, r)| {
-            row![
-                input(skin, "Name", &r.name, 180.0, move |s| edit(move |c| if let Some(r) = c.games.rules.get_mut(i) {
-                    r.name = s.clone()
-                })),
-                input(skin, "program, Flatpak id or window class", &r.matcher, 220.0, move |s| edit(move |c| if let Some(r) = c.games.rules.get_mut(i) {
-                    r.matcher = s.clone()
-                })),
-                space::horizontal(),
-                segmented(skin, &actions, r.action, move |a| edit(move |c| if let Some(r) = c.games.rules.get_mut(i) {
-                    r.action = a
-                })),
-                super::icon_button(skin, Icon::Trash2, Some(edit(move |c| {
-                    if i < c.games.rules.len() {
-                        c.games.rules.remove(i);
-                    }
-                }))),
+            // Two lines, fields filling the width: nothing gets cut off.
+            let field = |title: &'static str, w: u16, el: El<'static>| -> El<'static> {
+                column![text(title).size(skin.type_size(Type::Caption)).style(skin.muted_text()), el].spacing(4).width(Length::FillPortion(w)).into()
+            };
+            let name = field(
+                "Name",
+                2,
+                text_input("Name", &r.name)
+                    .on_input(move |s| edit(move |c| if let Some(r) = c.games.rules.get_mut(i) {
+                        r.name = s.clone()
+                    }))
+                    .padding([7, 10])
+                    .size(skin.type_size(Type::Label))
+                    .width(Length::Fill)
+                    .style(skin.input())
+                    .into(),
+            );
+            // What it matches is picked from the apps, never typed: a typo
+            // would silently stop the game from being recognised.
+            let matcher = field(
+                "Recognised by",
+                3,
+                container(
+                    row![
+                        text(r.matcher.clone()).size(skin.type_size(Type::Label)).font(skin.mono()).wrapping(text::Wrapping::None).width(Length::Fill),
+                        button(skin, Kind::Ghost, Some(Icon::AppWindow), "Change…", Some(Message::OpenAppPicker(crate::app::PickerTarget::RuleMatch(i))), Size::Sm),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding(iced::Padding { left: 10.0, right: 2.0, top: 1.0, bottom: 1.0 })
+                .width(Length::Fill)
+                .clip(true)
+                .style(skin.well())
+                .into(),
+            );
+            column![
+                row![
+                    name,
+                    matcher,
+                    container(super::icon_button(skin, Icon::Trash2, Some(edit(move |c| {
+                        if i < c.games.rules.len() {
+                            c.games.rules.remove(i);
+                        }
+                    }))))
+                    .padding(iced::Padding { top: 18.0, ..Default::default() }),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Start),
+                row![
+                    text("When it starts").size(skin.type_size(Type::Caption)).style(skin.muted_text()).width(Length::Fill),
+                    segmented(skin, &actions, r.action, move |a| edit(move |c| if let Some(r) = c.games.rules.get_mut(i) {
+                        r.action = a
+                    })),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
             ]
-            .spacing(8)
-            .align_y(Alignment::Center)
+            .spacing(skin.sp(1.0))
             .into()
         })
         .collect();
@@ -844,12 +1312,13 @@ fn games(app: &Cinder) -> El<'_> {
         "Add a game",
         None,
         column![
-            text("For games Cinder doesn't spot on its own. Pick one that's running, choose its program file, or type a name above.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+            text("For games Cinder doesn't spot on its own. Pick it from what's running or what's installed (Flatpak and Snap included), or point at its program file.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
             row![
-                button(skin, Kind::Primary, Some(Icon::AppWindow), "Choose a running app…", Some(Message::OpenAppPicker), Size::Md),
+                button(skin, Kind::Primary, Some(Icon::AppWindow), "Choose an app…", Some(Message::OpenAppPicker(crate::app::PickerTarget::Game)), Size::Md),
                 button(skin, Kind::Secondary, Some(Icon::FolderOpen), "Browse for a program…", Some(Message::PickGameExecutable), Size::Md),
             ]
-            .spacing(8),
+            .spacing(8)
+            .wrap(),
         ]
         .spacing(skin.sp(1.25)),
     );
@@ -904,7 +1373,13 @@ fn appearance(app: &Cinder) -> El<'_> {
                 setting(skin, "Border strength", "", slide(skin, 0.0..=2.0, a.border_strength, 0.1, format!("{:.0}%", a.border_strength * 100.0), |v| edit(move |c| c.appearance.border_strength = v))),
                 setting(skin, "Sidebar position", "", segmented(skin, &[(false, "Left"), (true, "Right")], a.sidebar_right, |v| edit(move |c| c.appearance.sidebar_right = v))),
                 setting(skin, "Animation speed", "", slide(skin, 0.25..=2.0, a.animation_speed, 0.05, format!("{:.2}×", 1.0 / a.animation_speed), |v| edit(move |c| c.appearance.animation_speed = v))),
-                setting(skin, "Reduce motion", "Turns animations off.", switch(skin, a.reduce_motion, |v| edit(move |c| c.appearance.reduce_motion = v))),
+                setting(skin, "Reduce motion", "Turns animations off; things appear and disappear at once.", switch(skin, a.reduce_motion, |v| edit(move |c| c.appearance.reduce_motion = v))),
+                setting(
+                    skin,
+                    "Reduced effects",
+                    "For slower machines and for comfort: no shadows, glows or see-through layers, and animations kept to a minimum.",
+                    switch(skin, a.reduced_effects, |v| edit(move |c| c.appearance.reduced_effects = v)),
+                ),
                 setting(skin, "Notification position", "", pick(skin, &Corner::ALL[..], Some(a.toast_corner), |v| edit(move |c| c.appearance.toast_corner = v))),
             ],
         ),
@@ -914,7 +1389,7 @@ fn appearance(app: &Cinder) -> El<'_> {
 }
 
 /// A miniature of the app in the theme's colours.
-fn theme_card<'a>(skin: Skin, t: ThemeDef, a: &cinder_core::theme::Appearance) -> El<'a> {
+pub(super) fn theme_card<'a>(skin: Skin, t: ThemeDef, a: &cinder_core::theme::Appearance) -> El<'a> {
     let selected = t.name.eq_ignore_ascii_case(&a.theme);
     let name = t.name.clone();
     let (bg, surface, raised, accent, alt, txt, muted) = (c(t.background), c(t.surface), c(t.surface_raised), c(t.accent), c(t.accent_alt.unwrap_or(t.accent)), c(t.text), c(t.text_muted));
@@ -947,33 +1422,88 @@ fn theme_card<'a>(skin: Skin, t: ThemeDef, a: &cinder_core::theme::Appearance) -
     pressable(column![mini, label].spacing(8)).on_press(edit(move |c| c.appearance.theme = name.clone())).selected(selected).padding(8).speed(skin.motion).style(skin.tile_i()).into()
 }
 
-/// The "choose a running app" dialog for Settings > Games.
+/// The "choose an app" dialog for every list of apps: what is playing sound
+/// (audio lists), what is running now, or everything installed.
 pub fn app_picker_layer(app: &Cinder) -> Option<El<'_>> {
+    use crate::app::PickerSource;
     let picker = app.app_picker.as_ref()?;
     let skin = app.skin;
     let q = picker.search.to_ascii_lowercase();
-    let body: El<'_> = match &picker.apps {
-        None => container(text("Looking at what's running…").size(skin.type_size(Type::Body)).style(skin.muted_text())).padding(skin.sp(3.0)).center_x(Length::Fill).into(),
+    let (title, verb) = picker.target.title_and_verb();
+    // Apps making sound right now, as PipeWire names them: for audio lists
+    // these always match.
+    let playing: Option<Vec<cinder_engine::games::RunningApp>> = Some(
+        app.playing
+            .iter()
+            .map(|p| cinder_engine::games::RunningApp {
+                name: p.name.clone(),
+                matcher: p.matcher.clone(),
+                detail: match &p.track {
+                    Some(t) => format!("Playing · on {t}"),
+                    None => "Playing · not recorded".into(),
+                },
+                likely_game: false,
+                windowed: true,
+            })
+            .collect(),
+    );
+    let list = match picker.source {
+        PickerSource::Playing => &playing,
+        PickerSource::Running => &picker.apps,
+        PickerSource::Installed => &picker.installed,
+    };
+    let body: El<'_> = match list {
+        None => container(text(if picker.source == PickerSource::Running { "Looking at what's running…" } else { "Reading your installed apps…" }).size(skin.type_size(Type::Body)).style(skin.muted_text()))
+            .padding(skin.sp(3.0))
+            .center_x(Length::Fill)
+            .into(),
         Some(apps) => {
-            let shown: Vec<_> = apps.iter().filter(|a| q.is_empty() || a.name.to_ascii_lowercase().contains(&q) || a.detail.to_ascii_lowercase().contains(&q)).collect();
+            let shown: Vec<_> = apps
+                .iter()
+                .filter(|a| q.is_empty() || a.name.to_ascii_lowercase().contains(&q) || a.detail.to_ascii_lowercase().contains(&q))
+                // Games first when adding a game.
+                .collect();
             if shown.is_empty() {
-                container(text("Nothing matches. Start the game first, or use Browse for a program.").size(skin.type_size(Type::Body)).style(skin.muted_text())).padding(skin.sp(3.0)).center_x(Length::Fill).into()
+                let hint = match picker.source {
+                    PickerSource::Playing if q.is_empty() => "Nothing is playing sound right now. Play something in the app, or look under Running now or Installed.",
+                    PickerSource::Playing => "Nothing playing matches. Try Running now or Installed.",
+                    PickerSource::Running => "Nothing matches. Start the app first, or look under Installed.",
+                    PickerSource::Installed => "Nothing matches. Try Running now.",
+                };
+                container(text(hint).size(skin.type_size(Type::Body)).style(skin.muted_text())).padding(skin.sp(3.0)).center_x(Length::Fill).into()
             } else {
                 let rows = Column::with_children(shown.into_iter().map(|a| {
-                    let mut name = Row::new().spacing(8).align_y(Alignment::Center).push(text(a.name.clone()).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)));
+                    let mut name = Row::new().spacing(8).align_y(Alignment::Center).push(text(a.name.clone()).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).wrapping(text::Wrapping::None));
                     if a.likely_game {
                         name = name.push(badge(skin, "GAME", skin.accent));
                     }
-                    let added = app.config.games.rules.iter().any(|r| r.matcher.eq_ignore_ascii_case(&a.matcher));
-                    let (n, m) = (a.name.clone(), a.matcher.clone());
+                    let added = picker.target.contains(&app.config, &a.matcher);
+                    let msg = Message::PickedApp(picker.target, a.name.clone(), a.matcher.clone());
+                    let glyph = if picker.source == PickerSource::Playing {
+                        Icon::AudioLines
+                    } else if a.likely_game {
+                        Icon::Gamepad2
+                    } else {
+                        Icon::AppWindow
+                    };
                     row![
-                        icon(if a.windowed { Icon::AppWindow } else { Icon::Gamepad2 }, 16.0, skin.muted),
-                        column![name, text(a.detail.clone()).size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(2).width(Length::Fill),
-                        if added {
-                            badge(skin, "ADDED", skin.success)
+                        container(icon(glyph, 16.0, if a.windowed { skin.accent } else { skin.muted })).width(28).center_x(28),
+                        column![name, text(a.detail.clone()).size(skin.type_size(Type::Caption)).style(skin.muted_text()).wrapping(text::Wrapping::None)].spacing(2).width(Length::Fill).clip(true),
+                        container::<Message, _, _>(if added {
+                            badge(skin, picker.target.done_badge(), skin.success)
+                        } else if picker.target == crate::app::PickerTarget::TrackOrGame {
+                            // A track of its own, or a game: the user says which.
+                            row![
+                                button(skin, Kind::Secondary, Some(Icon::AudioLines), "Track", Some(msg), Size::Sm),
+                                button(skin, Kind::Secondary, Some(Icon::Gamepad2), "Game", Some(Message::PickedApp(crate::app::PickerTarget::Game, a.name.clone(), a.matcher.clone())), Size::Sm),
+                            ]
+                            .spacing(6)
+                            .into()
                         } else {
-                            button(skin, Kind::Secondary, Some(Icon::Plus), "Add", Some(Message::AddGameRule(n, m)), Size::Sm)
-                        },
+                            button(skin, Kind::Secondary, Some(Icon::Plus), verb, Some(msg), Size::Sm)
+                        })
+                        .width(if picker.target == crate::app::PickerTarget::TrackOrGame { 190 } else { 84 })
+                        .align_x(Alignment::End),
                     ]
                     .spacing(12)
                     .padding([8, 6])
@@ -981,29 +1511,57 @@ pub fn app_picker_layer(app: &Cinder) -> Option<El<'_>> {
                     .into()
                 }))
                 .spacing(2);
-                scrollable(rows.padding(iced::Padding { right: 12.0, ..Default::default() })).style(skin.scroll()).height(Length::Fill).into()
+                let list = scrollable(rows.padding(iced::Padding { right: 12.0, ..Default::default() })).style(skin.scroll()).height(Length::Fill);
+                super::reveal(list, app.anim_progress(crate::app::Anim::PickerList), 6.0, skin.popover_bg(), 0.0)
             }
         }
     };
+    let count = |l: &Option<Vec<cinder_engine::games::RunningApp>>| l.as_ref().map(|v| v.len());
+    let running_label = match count(&picker.apps) {
+        Some(n) => format!("Running now · {n}"),
+        None => "Running now".into(),
+    };
+    let installed_label = match count(&picker.installed) {
+        Some(n) => format!("Installed · {n}"),
+        None => "Installed".into(),
+    };
+    let mut sources = row![].spacing(6);
+    if picker.target.is_audio() {
+        let label = format!("Playing sound · {}", count(&playing).unwrap_or(0));
+        sources = sources.push(super::chip(skin, label, None, picker.source == PickerSource::Playing, Message::PickerSource(PickerSource::Playing)));
+    }
+    let sources = sources
+        .push(super::chip(skin, running_label, None, picker.source == PickerSource::Running, Message::PickerSource(PickerSource::Running)))
+        .push(super::chip(skin, installed_label, None, picker.source == PickerSource::Installed, Message::PickerSource(PickerSource::Installed)));
+    let note = picker.target.note();
     let dialog = container(
         column![
             row![
-                text("Choose a running app").size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)).width(Length::Fill),
+                text(title).size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)).width(Length::Fill),
                 super::icon_button(skin, Icon::X, Some(Message::CloseAppPicker)),
             ]
             .align_y(Alignment::Center),
-            text_input("Search", &picker.search).on_input(Message::AppPickerSearch).padding([8, 12]).size(skin.type_size(Type::Label)).style(skin.input()),
+            text(note).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+            sources,
+            text_input("Search by name, program or Flatpak id", &picker.search).on_input(Message::AppPickerSearch).padding([8, 12]).size(skin.type_size(Type::Label)).style(skin.input()),
             body,
         ]
-        .spacing(skin.sp(1.5)),
+        .spacing(skin.sp(1.25)),
     )
     .padding(skin.sp(2.5))
-    .width(560)
-    .height((app.window_height * 0.7).clamp(320.0, 640.0))
+    .width(580)
+    .height((app.window_height * 0.75).clamp(360.0, 680.0))
     .style(skin.popover());
-    let backdrop = iced::widget::mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: 0.45, ..Color::BLACK }, 0.0)))
+    let t = app.anim_progress(crate::app::Anim::Modal);
+    let backdrop = iced::widget::mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: skin.alpha(0.45) * t, ..Color::BLACK }, 0.0)))
         .on_press(Message::CloseAppPicker);
+    let dialog = super::reveal(dialog, t, 12.0, skin.popover_bg(), skin.radius);
     Some(iced::widget::stack![backdrop, container(iced::widget::opaque(dialog)).center(Length::Fill)].into())
+}
+
+/// The blocklist: one chip per app, and the picker to add more.
+fn blocklist(app: &Cinder) -> El<'_> {
+    super::app_list(app, crate::app::PickerTarget::Blocklist, &app.config.capture.blocked_apps, "No apps blocked.")
 }
 
 #[cfg(test)]

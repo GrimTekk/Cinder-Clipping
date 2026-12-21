@@ -185,7 +185,11 @@ pub struct MediaInfo {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
+    /// The video codec's FFmpeg name ("h264", "hevc", "av1").
+    pub video_codec: String,
     pub audio_tracks: u32,
+    /// Each audio stream's title (empty when it has none).
+    pub audio_titles: Vec<String>,
 }
 
 pub fn info(path: &Path) -> Result<MediaInfo, EncodeError> {
@@ -199,12 +203,19 @@ pub fn info(path: &Path) -> Result<MediaInfo, EncodeError> {
                     out.width = dec.width();
                     out.height = dec.height();
                 }
+                out.video_codec = s.parameters().id().name().to_string();
                 let r = s.avg_frame_rate();
                 if r.denominator() != 0 {
                     out.fps = f64::from(r);
                 }
             }
-            ffmpeg::media::Type::Audio => out.audio_tracks += 1,
+            ffmpeg::media::Type::Audio => {
+                out.audio_tracks += 1;
+                let meta = s.metadata();
+                // MP4 keeps the name as the handler; ignore generic ones.
+                let title = meta.get("title").or_else(|| meta.get("handler_name").filter(|h| !h.ends_with("Handler"))).unwrap_or("");
+                out.audio_titles.push(title.trim().to_string());
+            }
             _ => {}
         }
     }

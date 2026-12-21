@@ -1,5 +1,5 @@
 //! Simulated audio: a soft chord for "game", a burst pattern for "mic" and a
-//! slow pad for "comms". Used by the simulated backend and tests.
+//! slow pad for "external". Used by the simulated backend and tests.
 
 use super::{SourceQueue, Track};
 use crate::media::audio_enc::SAMPLE_RATE;
@@ -28,7 +28,7 @@ pub fn run(queues: Vec<SourceQueue>, stop: Arc<AtomicBool>) {
                                 let talking = (s * 0.5).sin() > 0.2;
                                 if talking { 0.15 * (s * 180.0 * std::f32::consts::TAU).sin() * (s * 6.0).sin().abs() } else { 0.0 }
                             }
-                            Track::Comms => 0.05 * (s * 330.0 * std::f32::consts::TAU).sin(),
+                            Track::App(i) => 0.05 / (1.0 + i as f32) * (s * 330.0 * std::f32::consts::TAU).sin(),
                             Track::Master => 0.0,
                         };
                         buf.extend([v, v]);

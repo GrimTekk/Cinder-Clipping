@@ -1,6 +1,6 @@
 //! Muxing encoded packets into MKV or MP4 by stream copy.
 
-use super::{ffmpeg, StreamInfo, TIME_BASE_US};
+use super::{ffmpeg, StreamInfo, StreamKind, TIME_BASE_US};
 use ffmpeg::Rescale;
 use super::video_enc::EncodeError;
 use crate::ring::Packet;
@@ -16,6 +16,11 @@ pub struct Muxer {
     base_us: Option<i64>,
     /// Added after a pause so the recording has no gap.
     pub offset_us: i64,
+    /// Added to audio timestamps only: the audio sync offset. Positive
+    /// delays the sound against the picture.
+    pub audio_offset_us: i64,
+    kinds: Vec<StreamKind>,
+    has_video: bool,
     last_dts: Vec<Option<i64>>,
 }
 
@@ -62,15 +67,33 @@ impl Muxer {
         }
         out.write_header_with(opts)?;
         let time_bases = out.streams().map(|s| s.time_base()).collect();
-        Ok(Self { out, time_bases, index_of, base_us: None, offset_us: 0, last_dts: vec![None; streams.len()] })
+        let kinds: Vec<StreamKind> = streams.iter().map(|(_, s)| s.kind).collect();
+        let has_video = kinds.contains(&StreamKind::Video);
+        Ok(Self { out, time_bases, index_of, base_us: None, offset_us: 0, audio_offset_us: 0, kinds, has_video, last_dts: vec![None; streams.len()] })
+    }
+
+    /// Set the audio sync offset (before the first write).
+    pub fn with_audio_offset(mut self, us: i64) -> Self {
+        self.audio_offset_us = us;
+        self
     }
 
     pub fn write(&mut self, p: &Packet) -> Result<(), EncodeError> {
         let Some(Some(idx)) = self.index_of.get(p.stream as usize).copied() else { return Ok(()) };
         let tb = self.time_bases[idx];
+        let audio = self.kinds[idx] == StreamKind::Audio;
+        let shift = if audio { self.audio_offset_us } else { 0 };
+        // The file starts with the picture: audio waits for the first video
+        // packet, and sound moved before the start by the sync offset is cut.
+        if audio && self.has_video && self.base_us.is_none() {
+            return Ok(());
+        }
         let base = *self.base_us.get_or_insert(p.dts_us.min(p.pts_us));
-        let pts = p.pts_us - base + self.offset_us;
-        let mut dts = p.dts_us - base + self.offset_us;
+        if audio && p.pts_us + shift < base {
+            return Ok(());
+        }
+        let pts = p.pts_us + shift - base + self.offset_us;
+        let mut dts = p.dts_us + shift - base + self.offset_us;
         // Muxers reject non-increasing DTS; nudge forward if a source jittered.
         if let Some(prev) = self.last_dts[idx] {
             let prev_us = prev;
@@ -92,6 +115,11 @@ impl Muxer {
     }
 
     /// True once the first packet has been written.
+    /// The engine time (µs) the file's time zero stands for.
+    pub fn base_us(&self) -> Option<i64> {
+        self.base_us
+    }
+
     pub fn started(&self) -> bool {
         self.base_us.is_some()
     }
@@ -102,13 +130,22 @@ impl Muxer {
     }
 }
 
-/// Write a whole clip in one go.
-pub fn write_clip(path: &Path, container: Container, streams: &[(u8, StreamInfo)], packets: &[Packet]) -> Result<(), EncodeError> {
-    let mut m = Muxer::create(path, container, streams)?;
-    // Audio packets that precede the first video keyframe would start the file
-    // with sound over a black frame; skip them.
+/// Write a whole clip in one go, with the audio moved by `audio_offset_us`.
+pub fn write_clip(path: &Path, container: Container, streams: &[(u8, StreamInfo)], packets: &[Packet], audio_offset_us: i64) -> Result<(), EncodeError> {
+    let mut m = Muxer::create(path, container, streams)?.with_audio_offset(audio_offset_us);
+    // Audio packets that (after the offset) precede the first video keyframe
+    // would start the file with sound over a black frame; skip them.
     let start = packets.iter().find(|p| p.stream == 0 && p.keyframe).map(|p| p.pts_us).unwrap_or(i64::MIN);
-    for p in packets.iter().filter(|p| p.stream == 0 || p.pts_us >= start) {
+    let mut video_started = false;
+    for p in packets {
+        if p.stream == 0 {
+            video_started |= p.keyframe;
+            if !video_started {
+                continue;
+            }
+        } else if p.pts_us + audio_offset_us < start {
+            continue;
+        }
         m.write(p)?;
     }
     m.finish()

@@ -27,8 +27,10 @@ use std::sync::Arc;
 /// Which on-screen surface a frame is for. Each keeps its own textures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Surface {
+    #[allow(dead_code)]
     HomePreview,
     EditorViewer,
+    ClipViewer,
 }
 
 /// A video surface showing `frame`, letterboxed to fit.

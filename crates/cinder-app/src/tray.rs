@@ -58,6 +58,7 @@ fn label(a: Action, v: &TrayView) -> &'static str {
     let recording = matches!(v.state, TrayState::Recording | TrayState::Paused);
     match a {
         Action::SaveClip => "Save clip",
+        Action::SaveClipFor(_) => "Save a shorter clip",
         Action::ToggleRecording if recording => "Stop recording",
         Action::ToggleRecording => "Start recording",
         Action::StartRecording => "Start recording",
@@ -79,7 +80,7 @@ fn label(a: Action, v: &TrayView) -> &'static str {
 /// Freedesktop icon names, so the menu matches the desktop's icon theme.
 fn icon_name(a: Action) -> &'static str {
     match a {
-        Action::SaveClip => "document-save",
+        Action::SaveClip | Action::SaveClipFor(_) => "document-save",
         Action::ToggleRecording | Action::StartRecording => "media-record",
         Action::StopRecording => "media-playback-stop",
         Action::TogglePause => "media-playback-pause",
@@ -191,15 +192,18 @@ impl Tray for CinderTray {
     }
 }
 
-/// The app icon as ARGB32 (network byte order), with an optional status dot.
+/// The in-app flame logo as ARGB32 (network byte order), with an optional
+/// status dot. Each size is rendered from the logo's vector source ahead of
+/// time, so it is sharp at every size the tray asks for.
 fn tray_icon(size: u32, dot: Option<[u8; 3]>) -> Option<ksni::Icon> {
-    static SRC: LazyLock<Option<image::RgbaImage>> = LazyLock::new(|| {
-        image::load_from_memory_with_format(include_bytes!("../../../assets/icons/hicolor/256x256/apps/cinder.png"), image::ImageFormat::Png)
-            .ok()
-            .map(|i| i.to_rgba8())
-    });
-    let src = SRC.as_ref()?;
-    let img = image::imageops::resize(src, size, size, image::imageops::FilterType::Lanczos3);
+    let bytes: &[u8] = match size {
+        22 => include_bytes!("../../../assets/brand/tray/tray-22.png"),
+        32 => include_bytes!("../../../assets/brand/tray/tray-32.png"),
+        48 => include_bytes!("../../../assets/brand/tray/tray-48.png"),
+        _ => include_bytes!("../../../assets/brand/tray/tray-64.png"),
+    };
+    let src = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?.to_rgba8();
+    let img = if src.width() == size { src } else { image::imageops::resize(&src, size, size, image::imageops::FilterType::Lanczos3) };
     let mut data = Vec::with_capacity((size * size * 4) as usize);
     let (cx, cy, r) = (size as f32 * 0.78, size as f32 * 0.78, size as f32 * 0.2);
     for (x, y, p) in img.enumerate_pixels() {

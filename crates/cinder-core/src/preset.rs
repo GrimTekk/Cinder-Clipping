@@ -115,6 +115,35 @@ pub enum ColorSpace {
     Bt2020,
 }
 
+/// High dynamic range output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HdrMode {
+    /// SDR (BT.709) files. HDR screens are tone-mapped down to SDR.
+    #[default]
+    Off,
+    /// HDR10 files when the desktop says the shared screen is HDR,
+    /// SDR otherwise.
+    Auto,
+    /// Always HDR10 (BT.2020, PQ). SDR screens are placed at the standard
+    /// 203-nit reference white, so they look the same on HDR displays.
+    On,
+}
+
+impl HdrMode {
+    pub const ALL: [HdrMode; 3] = [HdrMode::Off, HdrMode::Auto, HdrMode::On];
+}
+
+impl fmt::Display for HdrMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            HdrMode::Off => "Off (SDR)",
+            HdrMode::Auto => "Auto",
+            HdrMode::On => "Always HDR10",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FramePacing {
@@ -145,6 +174,12 @@ pub struct EncoderProfile {
     pub bit_depth: u8,
     pub color_range: ColorRange,
     pub color_space: ColorSpace,
+    /// HDR10 output (needs 10-bit HEVC or AV1).
+    pub hdr: HdrMode,
+    /// Brightest highlight, in nits: written as the files' mastering and
+    /// content light levels, and the level HDR screens are tone-mapped
+    /// from when saving SDR.
+    pub hdr_peak_nits: u16,
     pub audio_bitrate_kbps: u32,
     /// Extra `key=value` encoder options, one per line or comma separated.
     pub extra_options: String,
@@ -187,6 +222,12 @@ impl EncoderProfile {
         if self.bit_depth != 8 && self.bit_depth != 10 {
             problems.push("Bit depth must be 8 or 10.".into());
         }
+        if self.hdr != HdrMode::Off && !self.hdr_capable() {
+            problems.push("HDR needs 10-bit HEVC or AV1; until then files are saved in SDR.".into());
+        }
+        if !(100..=10_000).contains(&self.hdr_peak_nits) {
+            problems.push("HDR peak brightness must be between 100 and 10000 nits.".into());
+        }
         if self.rate_control.uses_bitrate() && self.bitrate_kbps < 500 {
             problems.push("Bitrate below 500 kbps will look very poor.".into());
         }
@@ -197,6 +238,17 @@ impl EncoderProfile {
             problems.push("Keyframe interval must be between 0.25 and 10 seconds.".into());
         }
         problems
+    }
+
+    /// 10-bit with a codec that carries HDR10.
+    pub fn hdr_capable(&self) -> bool {
+        self.bit_depth == 10 && self.codec.supports_10bit()
+    }
+
+    /// The HDR mode that actually applies: `Off` unless the profile can
+    /// carry HDR10.
+    pub fn effective_hdr(&self) -> HdrMode {
+        if self.hdr_capable() { self.hdr } else { HdrMode::Off }
     }
 
     /// Rough bytes per second of video plus audio, used to size the replay buffer.
@@ -218,6 +270,11 @@ impl EncoderProfile {
 pub enum Preset {
     #[default]
     Balanced1080p60,
+    /// 720p at 60: the least work for the PC, for older machines or when
+    /// every frame of the game counts.
+    Light720p60,
+    /// 1440p at 60: sharp, at half the frames of the high-refresh preset.
+    Sharp1440p60,
     High1440p120,
     Quality4k60,
     SmallFiles,
@@ -227,8 +284,10 @@ pub enum Preset {
 }
 
 impl Preset {
-    pub const ALL: [Preset; 6] = [
+    pub const ALL: [Preset; 8] = [
+        Preset::Light720p60,
         Preset::Balanced1080p60,
+        Preset::Sharp1440p60,
         Preset::High1440p120,
         Preset::Quality4k60,
         Preset::SmallFiles,
@@ -254,11 +313,22 @@ impl Preset {
             bit_depth: 8,
             color_range: ColorRange::Limited,
             color_space: ColorSpace::Bt709,
+            hdr: HdrMode::Off,
+            hdr_peak_nits: 1000,
             audio_bitrate_kbps: 160,
             extra_options: String::new(),
         };
         match self {
             Preset::Balanced1080p60 | Preset::Custom => base,
+            Preset::Light720p60 => EncoderProfile { width: 1280, height: 720, bitrate_kbps: 8_000, max_bitrate_kbps: 12_000, audio_bitrate_kbps: 128, ..base },
+            Preset::Sharp1440p60 => EncoderProfile {
+                width: 2560,
+                height: 1440,
+                codec: Codec::Hevc,
+                bitrate_kbps: 28_000,
+                max_bitrate_kbps: 40_000,
+                ..base
+            },
             Preset::High1440p120 => EncoderProfile {
                 width: 2560,
                 height: 1440,
@@ -293,6 +363,8 @@ impl fmt::Display for Preset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Preset::Balanced1080p60 => "1080p 60fps Balanced",
+            Preset::Light720p60 => "720p 60fps Light",
+            Preset::Sharp1440p60 => "1440p 60fps Sharp",
             Preset::High1440p120 => "1440p 120fps High",
             Preset::Quality4k60 => "4K 60fps Quality",
             Preset::SmallFiles => "1080p 60fps Small files",
@@ -317,6 +389,22 @@ mod tests {
     fn rejects_10bit_h264() {
         let p = EncoderProfile { bit_depth: 10, codec: Codec::H264, ..Default::default() };
         assert_eq!(p.validate().len(), 1);
+    }
+
+    #[test]
+    fn hdr_needs_ten_bit_hevc_or_av1() {
+        let p = EncoderProfile { hdr: HdrMode::On, ..Default::default() };
+        assert_eq!(p.effective_hdr(), HdrMode::Off);
+        assert_eq!(p.validate().len(), 1);
+        let p = EncoderProfile { hdr: HdrMode::Auto, bit_depth: 10, codec: Codec::Hevc, ..Default::default() };
+        assert_eq!(p.effective_hdr(), HdrMode::Auto);
+        assert!(p.validate().is_empty());
+    }
+
+    #[test]
+    fn old_profiles_load_without_hdr_keys() {
+        let p: EncoderProfile = toml::from_str("fps = 144\n").unwrap();
+        assert_eq!((p.fps, p.hdr, p.hdr_peak_nits), (144, HdrMode::Off, 1000));
     }
 
     #[test]

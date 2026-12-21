@@ -70,7 +70,7 @@ impl Drop for LivePreview {
 
 struct Scaler {
     ctx: scaling::Context,
-    key: (u32, u32, u32, u32),
+    key: (u32, u32, u32, u32, crate::media::color::FrameFormat),
 }
 
 fn worker(shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, tx: Sender<EngineMsg>) {
@@ -101,8 +101,8 @@ fn worker(shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, tx: Sender<EngineMs
         next = Instant::now().max(next + interval);
 
         let Some((seq, frame)) = mailbox.latest() else { continue };
-        if seq == last_seq {
-            continue; // static screen: the UI already shows this frame
+        if seq == last_seq || frame.data.is_empty() {
+            continue; // static screen, or a GPU-only frame with no pixels here
         }
         last_seq = seq;
         match scale(&frame, size, &pool, &mut scaler) {
@@ -120,21 +120,30 @@ fn worker(shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, tx: Sender<EngineMs
 }
 
 fn scale(frame: &RawVideoFrame, size: PreviewSize, pool: &Arc<BufPool>, scaler: &mut Option<Scaler>) -> Result<VideoFrame, String> {
+    // HDR is tone-mapped for the (SDR) window; 10-bit SDR is converted by
+    // the scaler itself.
+    let sdr;
+    let frame = if frame.color == crate::media::color::SourceColor::Hdr10 {
+        sdr = crate::media::color::to_bgrx8(frame, crate::media::color::PREVIEW_PEAK_NITS);
+        &*sdr
+    } else {
+        frame
+    };
     let (tw, th) = fit(frame.width, frame.height, size);
     let stride = tw as usize * 4;
     let mut out: FrameBuf = pool.get(stride * th as usize);
-    if (tw, th) == (frame.width, frame.height) {
+    if (tw, th) == (frame.width, frame.height) && frame.format == crate::media::color::FrameFormat::Bgrx {
         // Same size: copy rows (the capture stride may be padded).
         let row = frame.width as usize * 4;
         for y in 0..th as usize {
             out[y * stride..y * stride + row].copy_from_slice(&frame.data[y * frame.stride..y * frame.stride + row]);
         }
     } else {
-        let key = (frame.width, frame.height, tw, th);
+        let key = (frame.width, frame.height, tw, th, frame.format);
         if scaler.as_ref().is_none_or(|s| s.key != key) {
             // Area averaging is the right filter for downscaling: every
             // source pixel counts, so fine detail doesn't shimmer.
-            let ctx = scaling::Context::get(Pixel::BGRZ, frame.width, frame.height, Pixel::BGRZ, tw, th, scaling::Flags::AREA)
+            let ctx = scaling::Context::get(frame.format.pixel(), frame.width, frame.height, Pixel::BGRZ, tw, th, scaling::Flags::AREA)
                 .map_err(|e| e.to_string())?;
             *scaler = Some(Scaler { ctx, key });
         }
@@ -187,7 +196,7 @@ mod tests {
         for px in data.chunks_exact_mut(4) {
             px.copy_from_slice(&[10, 20, 200, 255]);
         }
-        let frame = RawVideoFrame { width: w, height: h, stride: (w * 4) as usize, data: data.into(), pts_us: 0 };
+        let frame = RawVideoFrame::bgrx(w, h, (w * 4) as usize, data.into(), 0);
         let pool = BufPool::new(2);
         let mut scaler = None;
         let out = scale(&frame, size(32, 32), &pool, &mut scaler).unwrap();

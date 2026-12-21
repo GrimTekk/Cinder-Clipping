@@ -1,11 +1,24 @@
-//! Video encoder: VAAPI, NVENC or software, fed with BGRx CPU frames.
+//! Video encoder: VAAPI, NVENC or software, fed with CPU frames (8-bit BGRx
+//! or packed 10-bit RGB).
 //!
-//! - NVENC takes BGR0 directly (the GPU converts to YUV), so there is no CPU
-//!   colour conversion on NVIDIA.
-//! - VAAPI gets NV12 surfaces: frames are converted with swscale, then
-//!   uploaded. (The zero-copy DMA-BUF route replaces this in a later step.)
-//! - Software (x264 / x265 / SVT-AV1) gets YUV420P.
+//! - NVENC takes 8-bit BGR0 directly (the GPU converts to YUV), so there is
+//!   no CPU colour conversion on NVIDIA; 10-bit gets P010.
+//! - VAAPI gets NV12 (P010 for 10-bit) surfaces: frames are converted with
+//!   swscale, then uploaded; or, when the screen is shared as a DMA-BUF,
+//!   they arrive already converted on the GPU (see `media::gpu`) and are
+//!   encoded as they are.
+//! - Software (x264 / x265 / SVT-AV1) gets YUV420P (YUV420P10 for 10-bit).
+//!
+//! Colour: swscale is told the output's matrix and range (BT.709 or BT.2020,
+//! limited or full), so the pixels match what the file says they are.
+//!
+//! HDR10 files (10-bit HEVC or AV1): tagged BT.2020 / PQ, with mastering
+//! display and content light level metadata on every frame (and in the x265
+//! and SVT-AV1 parameters, which don't read frame metadata). HDR screens go
+//! in as they are; SDR screens are placed at the 203-nit reference white.
+//! SDR files from an HDR screen are tone-mapped (see `media::color`).
 
+use super::color::{self, SourceColor};
 use super::{ffmpeg, RawVideoFrame, StreamInfo, StreamKind, TIME_BASE_US};
 use crate::ring::Packet;
 use cinder_core::preset::{Codec, ColorRange, ColorSpace, EncoderBackend, EncoderProfile, RateControl};
@@ -28,7 +41,50 @@ pub enum EncodeError {
 
 /// Default VAAPI render node; overridable with CINDER_VAAPI_DEVICE.
 pub fn vaapi_device() -> String {
-    std::env::var("CINDER_VAAPI_DEVICE").unwrap_or_else(|_| "/dev/dri/renderD128".into())
+    if let Ok(d) = std::env::var("CINDER_VAAPI_DEVICE") {
+        return d;
+    }
+    CHOSEN_DEVICE.lock().ok().and_then(|d| d.clone()).unwrap_or_else(|| "/dev/dri/renderD128".into())
+}
+
+static CHOSEN_DEVICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Encode on this render node from now on (`None`: the first). The device
+/// shared with GPU capture is opened once, so a change applies after a
+/// restart.
+pub fn set_vaapi_device(path: Option<String>) {
+    if let Ok(mut d) = CHOSEN_DEVICE.lock() {
+        *d = path;
+    }
+}
+
+/// A graphics card that can encode: its render node and a name for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gpu {
+    pub node: String,
+    pub name: String,
+}
+
+/// Every render node, named by maker and driver ("AMD (amdgpu)").
+pub fn gpus() -> Vec<Gpu> {
+    let mut out = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/sys/class/drm") else { return out };
+    let mut names: Vec<String> = dir.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("renderD")).collect();
+    names.sort();
+    for n in names {
+        let dev = std::path::Path::new("/sys/class/drm").join(&n).join("device");
+        let vendor = std::fs::read_to_string(dev.join("vendor")).unwrap_or_default();
+        let maker = match vendor.trim() {
+            "0x1002" => "AMD",
+            "0x10de" => "NVIDIA",
+            "0x8086" => "Intel",
+            _ => "Graphics card",
+        };
+        let driver = std::fs::read_link(dev.join("driver")).ok().and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned())).unwrap_or_default();
+        let name = if driver.is_empty() { format!("{maker} ({n})") } else { format!("{maker} · {driver}") };
+        out.push(Gpu { node: format!("/dev/dri/{n}"), name });
+    }
+    out
 }
 
 struct Vaapi {
@@ -49,12 +105,101 @@ pub struct VideoEncoder {
     encoder: ffmpeg::encoder::Video,
     backend: EncoderBackend,
     name: &'static str,
-    scaler: Option<(scaling::Context, u32, u32)>,
+    /// The scaler and the source size and pixel format it was built for.
+    scaler: Option<(scaling::Context, u32, u32, Pixel)>,
     input_format: Pixel,
     width: u32,
     height: u32,
     vaapi: Option<Vaapi>,
     sw_frame: ffmpeg::frame::Video,
+    /// HDR10 output.
+    hdr: bool,
+    /// Where HDR screens are tone-mapped from for SDR output.
+    peak_nits: f32,
+    /// swscale colourspace (`SWS_CS_*`) and range of the output.
+    sws_space: i32,
+    full_range: bool,
+}
+
+// libavutil's HDR metadata (mastering_display_metadata.h); not part of the
+// generated bindings, and stable since FFmpeg 3.
+#[repr(C)]
+struct AVMasteringDisplayMetadata {
+    display_primaries: [[ff::AVRational; 2]; 3],
+    white_point: [ff::AVRational; 2],
+    min_luminance: ff::AVRational,
+    max_luminance: ff::AVRational,
+    has_primaries: i32,
+    has_luminance: i32,
+}
+
+#[repr(C)]
+struct AVContentLightMetadata {
+    max_cll: u32,
+    max_fall: u32,
+}
+
+unsafe extern "C" {
+    fn av_mastering_display_metadata_create_side_data(frame: *mut ff::AVFrame) -> *mut AVMasteringDisplayMetadata;
+    fn av_content_light_metadata_create_side_data(frame: *mut ff::AVFrame) -> *mut AVContentLightMetadata;
+}
+
+/// HDR10 mastering metadata: BT.2020 primaries, D65 white, the configured
+/// peak, and a frame-average light level capped at 400 nits.
+pub struct HdrMeta {
+    pub peak_nits: u32,
+}
+
+impl HdrMeta {
+    /// (x, y) chromaticities of R, G, B and white (BT.2020, D65).
+    const PRIMARIES: [(f64, f64); 4] = [(0.708, 0.292), (0.170, 0.797), (0.131, 0.046), (0.3127, 0.3290)];
+
+    pub fn max_fall(&self) -> u32 {
+        self.peak_nits.min(400)
+    }
+
+    /// x265's `master-display` (units of 0.00002 and 0.0001 nits) and
+    /// `max-cll` values.
+    pub fn x265_params(&self) -> String {
+        let c = |v: f64| (v / 0.00002).round() as u32;
+        let [r, g, b, w] = Self::PRIMARIES;
+        format!(
+            "hdr10=1:hdr10-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G({},{})B({},{})R({},{})WP({},{})L({},1):max-cll={},{}",
+            c(g.0), c(g.1), c(b.0), c(b.1), c(r.0), c(r.1), c(w.0), c(w.1), self.peak_nits as u64 * 10_000, self.peak_nits, self.max_fall()
+        )
+    }
+
+    /// SVT-AV1's `mastering-display` and `content-light` values.
+    pub fn svtav1_params(&self) -> String {
+        let [r, g, b, w] = Self::PRIMARIES;
+        format!(
+            "enable-hdr=1:mastering-display=G({},{})B({},{})R({},{})WP({},{})L({},0.0001):content-light={},{}",
+            g.0, g.1, b.0, b.1, r.0, r.1, w.0, w.1, self.peak_nits, self.peak_nits, self.max_fall()
+        )
+    }
+
+    /// Attach the metadata to a frame, for encoders that write it from
+    /// there (NVENC, VAAPI, and x265 / SVT-AV1 in newer FFmpeg).
+    unsafe fn attach(&self, frame: *mut ff::AVFrame) {
+        let q = |v: f64, den: i32| ff::AVRational { num: (v * den as f64).round() as i32, den };
+        unsafe {
+            let md = av_mastering_display_metadata_create_side_data(frame);
+            if let Some(md) = md.as_mut() {
+                for (i, (x, y)) in Self::PRIMARIES[..3].iter().enumerate() {
+                    md.display_primaries[i] = [q(*x, 50_000), q(*y, 50_000)];
+                }
+                md.white_point = [q(Self::PRIMARIES[3].0, 50_000), q(Self::PRIMARIES[3].1, 50_000)];
+                md.min_luminance = ff::AVRational { num: 1, den: 10_000 };
+                md.max_luminance = ff::AVRational { num: self.peak_nits as i32, den: 1 };
+                md.has_primaries = 1;
+                md.has_luminance = 1;
+            }
+            if let Some(cl) = av_content_light_metadata_create_side_data(frame).as_mut() {
+                cl.max_cll = self.peak_nits;
+                cl.max_fall = self.max_fall();
+            }
+        }
+    }
 }
 
 // The raw pointers are only touched from the thread that owns the encoder.
@@ -75,12 +220,13 @@ fn pick_order(requested: EncoderBackend) -> Vec<EncoderBackend> {
 
 impl VideoEncoder {
     /// Open the best encoder for `profile`, falling back in order. Returns the
-    /// encoder and the problems hit on the way (for the UI / logs).
-    pub fn open_best(profile: &EncoderProfile) -> Result<(Self, Vec<String>), EncodeError> {
+    /// encoder and the problems hit on the way (for the UI / logs). With
+    /// `hdr`, the file is HDR10 (the profile must be 10-bit HEVC or AV1).
+    pub fn open_best(profile: &EncoderProfile, hdr: bool) -> Result<(Self, Vec<String>), EncodeError> {
         super::init();
         let mut notes = Vec::new();
         for backend in pick_order(profile.backend) {
-            match Self::open(profile, backend) {
+            match Self::open(profile, backend, hdr) {
                 Ok(enc) => return Ok((enc, notes)),
                 Err(e) => notes.push(format!("{backend:?}: {e}")),
             }
@@ -88,8 +234,10 @@ impl VideoEncoder {
         Err(EncodeError::NoneWorking(profile.codec)).inspect_err(|_| tracing::warn!("encoders failed: {notes:?}"))
     }
 
-    pub fn open(profile: &EncoderProfile, backend: EncoderBackend) -> Result<Self, EncodeError> {
+    pub fn open(profile: &EncoderProfile, backend: EncoderBackend, hdr: bool) -> Result<Self, EncodeError> {
         super::init();
+        let hdr = hdr && profile.hdr_capable();
+        let meta = HdrMeta { peak_nits: profile.hdr_peak_nits.clamp(100, 10_000) as u32 };
         let name = backend.ffmpeg_name(profile.codec).ok_or_else(|| EncodeError::Other("Auto is not a concrete encoder".into()))?;
         let codec = ffmpeg::encoder::find_by_name(name).ok_or_else(|| EncodeError::Missing(name.into()))?;
         let mut enc = ffmpeg::codec::context::Context::new_with_codec(codec).encoder().video()?;
@@ -105,9 +253,10 @@ impl VideoEncoder {
             ColorRange::Limited => ffmpeg::color::Range::MPEG,
             ColorRange::Full => ffmpeg::color::Range::JPEG,
         });
-        let (space, prim, trc) = match profile.color_space {
-            ColorSpace::Bt709 => (ffmpeg::color::Space::BT709, ffmpeg::color::Primaries::BT709, ffmpeg::color::TransferCharacteristic::BT709),
-            ColorSpace::Bt2020 => (ffmpeg::color::Space::BT2020NCL, ffmpeg::color::Primaries::BT2020, ffmpeg::color::TransferCharacteristic::BT2020_10),
+        let (space, prim, trc, sws_space) = match (hdr, profile.color_space) {
+            (true, _) => (ffmpeg::color::Space::BT2020NCL, ffmpeg::color::Primaries::BT2020, ffmpeg::color::TransferCharacteristic::SMPTE2084, ff::SWS_CS_BT2020),
+            (false, ColorSpace::Bt709) => (ffmpeg::color::Space::BT709, ffmpeg::color::Primaries::BT709, ffmpeg::color::TransferCharacteristic::BT709, ff::SWS_CS_ITU709),
+            (false, ColorSpace::Bt2020) => (ffmpeg::color::Space::BT2020NCL, ffmpeg::color::Primaries::BT2020, ffmpeg::color::TransferCharacteristic::BT2020_10, ff::SWS_CS_BT2020),
         };
         enc.set_colorspace(space);
         enc.set_color_primaries(prim);
@@ -199,7 +348,14 @@ impl VideoEncoder {
             }
             EncoderBackend::Software => {
                 if profile.codec == Codec::Hevc {
-                    opts.set("x265-params", "log-level=error");
+                    if hdr {
+                        opts.set("x265-params", &format!("log-level=error:{}", meta.x265_params()));
+                    } else {
+                        opts.set("x265-params", "log-level=error");
+                    }
+                }
+                if profile.codec == Codec::Av1 && hdr {
+                    opts.set("svtav1-params", &meta.svtav1_params());
                 }
                 if profile.codec != Codec::Av1 {
                     opts.set("forced-idr", "1");
@@ -218,6 +374,11 @@ impl VideoEncoder {
         }
 
         let encoder = enc.open_as_with(codec, opts)?;
+        let mut sw_frame = ffmpeg::frame::Video::new(input_format, w, h);
+        if hdr {
+            // Kept on the reused frame, so every frame carries it.
+            unsafe { meta.attach(sw_frame.as_mut_ptr()) };
+        }
         Ok(Self {
             encoder,
             backend,
@@ -227,8 +388,17 @@ impl VideoEncoder {
             width: w,
             height: h,
             vaapi,
-            sw_frame: ffmpeg::frame::Video::new(input_format, w, h),
+            sw_frame,
+            hdr,
+            peak_nits: meta.peak_nits as f32,
+            sws_space,
+            full_range: profile.color_range == ColorRange::Full,
         })
+    }
+
+    /// Whether this encoder writes HDR10.
+    pub fn is_hdr(&self) -> bool {
+        self.hdr
     }
 
     pub fn backend(&self) -> EncoderBackend {
@@ -254,6 +424,25 @@ impl VideoEncoder {
     /// configured interval on every backend, which is what keeps the replay
     /// buffer's sliding window precise.
     pub fn encode_at(&mut self, frame: &RawVideoFrame, pts_us: i64, force_key: bool) -> Result<Vec<Packet>, EncodeError> {
+        if let Some(g) = &frame.gpu {
+            // Already an NV12 surface on our device: encode it as it is.
+            if self.vaapi.is_some() && !self.hdr && self.input_format == Pixel::NV12 && g.size() == (self.width, self.height) {
+                let kind = if force_key { ff::AVPictureType::AV_PICTURE_TYPE_I } else { ff::AVPictureType::AV_PICTURE_TYPE_NONE };
+                let mut hw = ffmpeg::frame::Video::empty();
+                unsafe {
+                    check(ff::av_frame_ref(hw.as_mut_ptr(), g.as_ptr()))?;
+                    (*hw.as_mut_ptr()).pict_type = kind;
+                }
+                hw.set_pts(Some(pts_us));
+                self.encoder.send_frame(&hw)?;
+                return self.drain();
+            }
+            // Made for another encoder setup (settings just changed): with
+            // no CPU copy there is nothing to encode until frames catch up.
+            if frame.data.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
         self.fill_sw_frame(frame)?;
         let kind = if force_key { ffmpeg::picture::Type::I } else { ffmpeg::picture::Type::None };
         self.sw_frame.set_pts(Some(pts_us));
@@ -263,6 +452,8 @@ impl VideoEncoder {
             unsafe {
                 check(ff::av_hwframe_get_buffer(v.frames, hw.as_mut_ptr(), 0))?;
                 check(ff::av_hwframe_transfer_data(hw.as_mut_ptr(), self.sw_frame.as_ptr(), 0))?;
+                // Colour tags and HDR metadata travel with the frame.
+                check(ff::av_frame_copy_props(hw.as_mut_ptr(), self.sw_frame.as_ptr()))?;
             }
             hw.set_pts(Some(pts_us));
             hw.set_kind(kind);
@@ -297,9 +488,27 @@ impl VideoEncoder {
         Ok(out)
     }
 
-    /// Convert/scale the BGRx input into `sw_frame` in the encoder's input format.
+    /// Convert/scale the captured frame into `sw_frame` in the encoder's
+    /// input format, mapping between SDR and HDR10 first when the screen and
+    /// the file differ.
     fn fill_sw_frame(&mut self, f: &RawVideoFrame) -> Result<(), EncodeError> {
-        let direct = self.input_format == Pixel::BGRZ && f.width == self.width && f.height == self.height;
+        let mapped;
+        let f: &RawVideoFrame = match (self.hdr, f.color) {
+            (true, SourceColor::Sdr) => {
+                mapped = color::to_hdr10(f);
+                &mapped
+            }
+            (false, SourceColor::Hdr10) => {
+                mapped = color::to_bgrx8(f, self.peak_nits);
+                &mapped
+            }
+            _ => f,
+        };
+        if f.data.len() < f.stride * f.height as usize || f.stride < f.width as usize * 4 {
+            return Err(EncodeError::Other("captured frame is smaller than its size says".into()));
+        }
+        let src_format = f.format.pixel();
+        let direct = self.input_format == Pixel::BGRZ && src_format == Pixel::BGRZ && f.width == self.width && f.height == self.height;
         if direct {
             let stride = self.sw_frame.stride(0);
             let row = (f.width * 4) as usize;
@@ -309,18 +518,32 @@ impl VideoEncoder {
             }
             return Ok(());
         }
-        let rebuild = !matches!(&self.scaler, Some((_, w, h)) if *w == f.width && *h == f.height);
+        let rebuild = !matches!(&self.scaler, Some((_, w, h, p)) if *w == f.width && *h == f.height && *p == src_format);
         if rebuild {
-            let ctx = scaling::Context::get(Pixel::BGRZ, f.width, f.height, self.input_format, self.width, self.height, scaling::Flags::BILINEAR)?;
-            self.scaler = Some((ctx, f.width, f.height));
+            let mut ctx = scaling::Context::get(src_format, f.width, f.height, self.input_format, self.width, self.height, scaling::Flags::BILINEAR)?;
+            unsafe {
+                // RGB in, the file's matrix and range out (swscale would
+                // otherwise use BT.601, limited).
+                let res = ff::sws_setColorspaceDetails(
+                    ctx.as_mut_ptr(),
+                    ff::sws_getCoefficients(ff::SWS_CS_DEFAULT),
+                    1,
+                    ff::sws_getCoefficients(self.sws_space),
+                    self.full_range as i32,
+                    0,
+                    1 << 16,
+                    1 << 16,
+                );
+                if res < 0 {
+                    tracing::debug!("swscale kept its default colourspace ({res})");
+                }
+            }
+            self.scaler = Some((ctx, f.width, f.height, src_format));
         }
-        let (scaler, _, _) = self.scaler.as_mut().expect("scaler set above");
+        let (scaler, _, _, _) = self.scaler.as_mut().expect("scaler set above");
         // Scale straight from the captured bytes: no intermediate copy.
         let src: [*const u8; 4] = [f.data.as_ptr(), ptr::null(), ptr::null(), ptr::null()];
         let src_stride: [i32; 4] = [f.stride as i32, 0, 0, 0];
-        if f.data.len() < f.stride * f.height as usize {
-            return Err(EncodeError::Other("captured frame is smaller than its size says".into()));
-        }
         unsafe {
             let dst = self.sw_frame.as_mut_ptr();
             let res = ff::sws_scale(
@@ -347,10 +570,9 @@ fn check(code: i32) -> Result<(), EncodeError> {
 /// Create a VAAPI device + frames context and attach it to the encoder.
 unsafe fn setup_vaapi(enc: &mut ffmpeg::encoder::video::Video, w: u32, h: u32, sw: Pixel) -> Result<Vaapi, EncodeError> {
     unsafe {
-        let dev_path = std::ffi::CString::new(vaapi_device()).expect("no NUL in path");
-        let mut device: *mut ff::AVBufferRef = ptr::null_mut();
-        check(ff::av_hwdevice_ctx_create(&mut device, ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI, dev_path.as_ptr(), ptr::null_mut(), 0))
-            .map_err(|e| EncodeError::Other(format!("cannot open VAAPI device {}: {e}", vaapi_device())))?;
+        // The device frames shared on the GPU are converted on, so their
+        // surfaces can be encoded as they are.
+        let mut device = super::gpu::vaapi_device_ref().map_err(EncodeError::Other)?;
         let frames = ff::av_hwframe_ctx_alloc(device);
         if frames.is_null() {
             ff::av_buffer_unref(&mut device);

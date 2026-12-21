@@ -92,7 +92,7 @@ impl canvas::Program<Message> for Bar {
 }
 
 /// A labelled meter row: name, bar, and the level in dB.
-pub fn meter<'a>(skin: Skin, label: &'a str, m: &crate::app::Meter, enabled: bool, threshold_db: Option<f32>) -> El<'a> {
+pub fn meter<'a>(skin: Skin, label: impl Into<String>, m: &crate::app::Meter, enabled: bool, threshold_db: Option<f32>) -> El<'a> {
     let threshold = threshold_db.map(|db| ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0));
     let bar = Canvas::new(Bar { skin, level: m.level.clamp(0.0, 1.0), peak: m.peak.clamp(m.level, 1.0), enabled, threshold }).width(Length::Fill).height(10);
     let db = m.readout_db;
@@ -106,9 +106,10 @@ pub fn meter<'a>(skin: Skin, label: &'a str, m: &crate::app::Meter, enabled: boo
     // Below the gate: the readout says so in the warning colour.
     let gated = threshold.is_some_and(|t| enabled && m.level < t && m.level > 0.05);
     row![
-        text(label)
+        text(label.into())
             .size(skin.type_size(Type::Caption))
             .font(skin.weight(Weight::Medium))
+            .wrapping(iced::widget::text::Wrapping::None)
             .width(96)
             .style(Skin::colored(if enabled { skin.muted } else { Color { a: 0.7, ..skin.muted } })),
         bar,
@@ -123,6 +124,24 @@ pub fn meter<'a>(skin: Skin, label: &'a str, m: &crate::app::Meter, enabled: boo
     .align_y(Alignment::Center)
     .into()
 }
+
+/// Just the bar and its dB readout, for rows that name the track themselves.
+pub fn compact<'a>(skin: Skin, m: &crate::app::Meter, enabled: bool) -> El<'a> {
+    let bar = Canvas::new(Bar { skin, level: m.level.clamp(0.0, 1.0), peak: m.peak.clamp(m.level, 1.0), enabled, threshold: None }).width(Length::Fill).height(8);
+    let db = m.readout_db;
+    let readout = if !enabled {
+        "off".to_string()
+    } else if !db.is_finite() || db < FLOOR_DB + 0.5 {
+        "−∞".to_string()
+    } else {
+        format!("{:.0}", db.min(0.0)).replace('-', "−")
+    };
+    row![bar, text(readout).size(skin.type_size(Type::Caption)).font(skin.mono()).width(36).align_x(Alignment::End).style(Skin::colored(Color { a: 0.7, ..skin.muted }))]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 
 #[cfg(test)]
 mod tests {

@@ -9,22 +9,41 @@ use crate::icons::Icon;
 use crate::style::{mix, Skin, Type};
 use crate::widgets::pressable;
 use cinder_core::config::Container;
-use cinder_core::timeline::{AudioMode, BlurQuality, ExportCodec, ExportQuality, Resolution, Timeline, MAX_SPEED, MIN_SPEED, SPEED_STEPS};
+use cinder_core::timeline::{AudioMode, BlurQuality, ExportCodec, ExportPreset, ExportQuality, Resolution, Timeline, MAX_SPEED, MIN_SPEED, SPEED_STEPS};
 use cinder_engine::media::render;
 use iced::font::Weight;
 use iced::mouse;
 use iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Path, Stroke};
-use super::menu::{more_button, MenuTarget};
-use iced::widget::{column, container, row, scrollable, slider, space, stack, text, tooltip, Column, Row};
+use super::menu::MenuTarget;
+use iced::widget::{column, container, row, scrollable, slider, space, stack, text, Column, Row};
 use iced::{Alignment, Color, Length, Point, Rectangle, Renderer, Size, Theme};
 
 const RULER_H: f32 = 26.0;
 const VIDEO_H: f32 = 64.0;
 const AUDIO_H: f32 = 34.0;
 const MUSIC_H: f32 = 40.0;
+/// The timeline's own scrollbar, under the lanes.
+const SCROLL_H: f32 = 10.0;
 const LANE_GAP: f32 = 4.0;
 const HEADER_W: f32 = 132.0;
-const INSPECTOR_W: f32 = 320.0;
+/// The widest the lane headers grow for long track names.
+const HEADER_MAX: f32 = 230.0;
+
+/// Lane headers wide enough for the longest track name, within limits.
+fn header_width(tl: &cinder_core::timeline::Timeline) -> f32 {
+    let longest = tl.shown_lanes().into_iter().map(|i| tl.lanes[i].title().chars().count()).max().unwrap_or(0);
+    // Icon, M and S chips and padding take ~84px; names run ~6.8px a letter.
+    (84.0 + longest as f32 * 6.8).clamp(HEADER_W, HEADER_MAX)
+}
+
+/// `s`, cut to `max` letters with an ellipsis when it is longer.
+pub(crate) fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
 /// Pixels within which drags snap to cuts and the playhead.
 const SNAP_PX: f32 = 8.0;
 /// Pixels from a clip edge that grab the edge instead of the clip.
@@ -104,13 +123,19 @@ pub fn view(app: &Cinder) -> El<'_> {
     let timeline_card_h = lanes_h + 40.0 + skin.sp(2.25) * 2.0 + skin.sp(1.5);
     let fixed = skin.sp(3.0) * 2.0 + 64.0 + skin.sp(2.0) * 3.0 + if e.add_open { 150.0 } else { 0.0 } + if exporting { 84.0 } else { 0.0 };
     let side = width >= 880.0;
-    let viewer_w = if side { width - INSPECTOR_W - skin.sp(2.0) } else { width } - skin.sp(2.25) * 2.0;
+    let panel_w = app.config.editor.panel_width.clamp(*cinder_core::config::EditorPrefs::PANEL_WIDTH.start(), *cinder_core::config::EditorPrefs::PANEL_WIDTH.end()).min(width * 0.5);
+    let viewer_w = if side { width - panel_w - skin.sp(2.0) } else { width } - skin.sp(2.25) * 2.0;
     let viewer_h = (app.window_height - fixed - timeline_card_h - 8.0 - skin.sp(2.25) * 2.0).clamp(160.0, viewer_w * 9.0 / 16.0);
 
     let viewer = viewer(app, viewer_h);
     let inspector = inspector(app);
     let top: El<'_> = if side {
-        row![container(viewer).width(Length::Fill), container(inspector).width(INSPECTOR_W).height(viewer_h + 56.0 + skin.sp(2.25) * 2.0)].spacing(skin.sp(2.0)).into()
+        // Between the picture and the panel: a handle to drag the panel
+        // wider or narrower.
+        let dragging = app.editor.panel_drag.is_some();
+        let grip = container(container(space::vertical().height(36)).width(4).style(skin.fill(if dragging { skin.accent } else { skin.wash(0.18) }, 2.0))).center_y(Length::Fill).center_x(skin.sp(2.0));
+        let grip = iced::widget::mouse_area(grip).on_press(ed(EdMsg::PanelGrab)).interaction(iced::mouse::Interaction::ResizingHorizontally);
+        row![container(viewer).width(Length::Fill), grip, container(inspector).width(panel_w).height(viewer_h + 56.0 + skin.sp(2.25) * 2.0)].height(Length::Shrink).into()
     } else {
         column![viewer, container(inspector).height(360)].spacing(skin.sp(2.0)).into()
     };
@@ -155,7 +180,8 @@ fn add_strip(app: &Cinder, big: bool) -> El<'_> {
             ]
             .spacing(6)
             .width(180);
-            pressable(container(tile).clip(true)).on_press(ed(EdMsg::Add(item.path.clone()))).padding(6).speed(skin.motion).style(skin.tile_i()).into()
+            let tile = pressable(container(tile).clip(true)).on_press(ed(EdMsg::Add(item.path.clone()))).padding(6).speed(skin.motion).style(skin.tile_i());
+            super::menu::with_menu(tile, super::menu::MenuTarget::EditorSource(item.path.clone()))
         })
         .collect();
     let head = row![
@@ -196,7 +222,12 @@ fn viewer(app: &Cinder, h: f32) -> El<'_> {
         }
     }
     let overlay = container(chips).padding(10).width(Length::Fill).height(Length::Fill);
-    let screen = container(stack![picture, overlay]).width(Length::Fill).height(h).clip(true).style(skin.media(skin.r_sm()));
+    let mut layers = stack![picture];
+    // The keystroke overlay, exactly as the export will burn it in.
+    if let Some(keys) = super::overlay::editor_layer(app) {
+        layers = layers.push(keys);
+    }
+    let screen = container(layers.push(overlay)).width(Length::Fill).height(h).clip(true).style(skin.media(skin.r_sm()));
 
     let playing = e.is_playing();
     let transport = row![
@@ -237,15 +268,22 @@ fn listen_control(app: &Cinder) -> El<'_> {
 fn inspector(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let e = &app.editor;
-    let tabs = segmented(skin, &[(Panel::Clip, "Clip"), (Panel::Export, "Export")], e.panel, |p| ed(EdMsg::Panel(p)));
+    let tabs = segmented(skin, &[(Panel::Clip, "Clip"), (Panel::Audio, "Audio"), (Panel::Export, "Export")], e.panel, |p| ed(EdMsg::Panel(p)));
     let body = match e.panel {
         Panel::Clip => clip_panel(app),
+        Panel::Audio => audio_panel(app),
         Panel::Export => export_panel(app),
     };
     container(
         column![
             container(tabs).width(Length::Fill),
-            scrollable(container(body).padding(iced::Padding { right: 12.0, ..Default::default() })).style(skin.scroll()).height(Length::Fill),
+            super::reveal(
+                scrollable(container(body).padding(iced::Padding { right: 12.0, ..Default::default() })).style(skin.scroll()).height(Length::Fill),
+                app.anim_progress(crate::app::Anim::EditorPanel),
+                6.0,
+                skin.surface,
+                0.0
+            ),
         ]
         .spacing(skin.sp(1.5)),
     )
@@ -264,18 +302,6 @@ fn kv<'a>(skin: Skin, k: &'a str, v: String) -> El<'a> {
     row![text(k).size(skin.type_size(Type::Label)).style(skin.muted_text()).width(Length::Fill), text(v).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium))].spacing(8).into()
 }
 
-fn nudges<'a>(skin: Skin, title: &'a str, value: String, on: fn(f64) -> EdMsg) -> El<'a> {
-    let b = |l: &'static str, by: f64| -> El<'a> { button(skin, Kind::Quiet, None, l, Some(ed(on(by))), BtnSize::Sm) };
-    column![
-        label(skin, title),
-        row![b("−1s", -1.0), b("−0.1", -0.1), container(text(value).size(skin.type_size(Type::Label)).font(skin.mono())).center_x(Length::Fill), b("+0.1", 0.1), b("+1s", 1.0)]
-            .spacing(2)
-            .align_y(Alignment::Center),
-    ]
-    .spacing(6)
-    .into()
-}
-
 fn clip_panel(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let e = &app.editor;
@@ -291,7 +317,8 @@ fn clip_panel(app: &Cinder) -> El<'_> {
                 .style(skin.muted_text()),
             divider(skin),
             overline(skin, "Shortcuts"),
-            shortcut(skin, "Space", "Play or pause"),
+            shortcut(skin, "Space / K", "Play or pause"),
+            shortcut(skin, "J / L", "Back / forward one second"),
             shortcut(skin, "S", "Split at the playhead"),
             shortcut(skin, "Q / W", "Trim start / end to the playhead"),
             shortcut(skin, "Delete", "Remove the selected clips"),
@@ -300,10 +327,11 @@ fn clip_panel(app: &Cinder) -> El<'_> {
             shortcut(skin, "Ctrl A / Esc", "Select all / none"),
             shortcut(skin, "M", "Mute or unmute the preview"),
             shortcut(skin, "Ctrl D", "Duplicate"),
-            shortcut(skin, "← →", "Step one frame"),
+            shortcut(skin, "← → or , .", "Step one frame"),
             shortcut(skin, "Shift ← →", "Jump between cuts"),
             shortcut(skin, "Ctrl Z", "Undo"),
-            shortcut(skin, "Ctrl wheel, + −", "Zoom the timeline"),
+            shortcut(skin, "Ctrl wheel, + − 0", "Zoom the timeline (0 fits it)"),
+            shortcut(skin, "Wheel, Shift wheel", "Scroll a zoomed timeline"),
             shortcut(skin, "Right-click", "Quick actions on a clip"),
         ]
         .spacing(skin.sp(1.0))
@@ -329,49 +357,41 @@ fn clip_panel(app: &Cinder) -> El<'_> {
         ]
         .spacing(8)
         .align_y(Alignment::Center);
+        use super::{group, hue};
         return column![
-            row![
-                column![
-                    text(c.name()).size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)).wrapping(text::Wrapping::None),
-                    text(format!("Video · clip {} of {}", i + 1, tl.clips.len())).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                more_button(app, MenuTarget::EditorClip(id), false),
-            ]
-            .align_y(Alignment::Center),
             column![
-                kv(skin, "Plays for", fmt_time(c.duration())),
-                kv(skin, "Source range", format!("{} – {}", fmt_tc(c.in_s), fmt_tc(c.out_s))),
-                kv(skin, "Source", format!("{}×{} · {:.0} fps · {} audio", c.width, c.height, c.fps, c.audio_tracks)),
+                text(c.name()).size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)).wrapping(text::Wrapping::None),
+                text(format!("Clip {} of {} · plays {}", i + 1, tl.clips.len(), fmt_time(c.duration()))).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
             ]
-            .spacing(4),
-            divider(skin),
-            label(skin, "Speed"),
-            speed_row,
-            fine,
-            divider(skin),
-            nudges(skin, "In point", fmt_tc(c.in_s), EdMsg::NudgeIn),
-            nudges(skin, "Out point", fmt_tc(c.out_s), EdMsg::NudgeOut),
-            divider(skin),
-            row![
-                button(skin, Kind::Secondary, Some(Icon::Scissors), "Split", Some(ed(EdMsg::Split)), BtnSize::Sm),
-                button(skin, Kind::Secondary, Some(Icon::CopyPlus), "Duplicate", Some(ed(EdMsg::Duplicate)), BtnSize::Sm),
-            ]
-            .spacing(6),
-            row![
-                tip(skin, button(skin, Kind::Quiet, Some(Icon::StepBack), "Trim start", Some(ed(EdMsg::TrimStartToPlayhead)), BtnSize::Sm), "Cut everything before the playhead", "Q"),
-                tip(skin, button(skin, Kind::Quiet, Some(Icon::StepForward), "Trim end", Some(ed(EdMsg::TrimEndToPlayhead)), BtnSize::Sm), "Cut everything after the playhead", "W"),
-            ]
-            .spacing(6),
-            row![
-                button(skin, Kind::Quiet, Some(Icon::ArrowLeftRight), "Earlier", (i > 0).then_some(ed(EdMsg::Shift(-1))), BtnSize::Sm),
-                button(skin, Kind::Quiet, None, "Later", (i + 1 < tl.clips.len()).then_some(ed(EdMsg::Shift(1))), BtnSize::Sm),
-                space::horizontal(),
-                button(skin, Kind::Danger, Some(Icon::Trash2), "Remove", Some(ed(EdMsg::Delete)), BtnSize::Sm),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
+            .spacing(2),
+            group(
+                skin,
+                Icon::Scissors,
+                hue::YELLOW,
+                "Cut",
+                column![
+                    row![
+                        tip(skin, button(skin, Kind::Secondary, Some(Icon::Scissors), "Split", Some(ed(EdMsg::Split)), BtnSize::Sm), "Cut the clip at the playhead", "S"),
+                        tip(skin, button(skin, Kind::Secondary, Some(Icon::CopyPlus), "Duplicate", Some(ed(EdMsg::Duplicate)), BtnSize::Sm), "Copy it right after itself", "Ctrl D"),
+                    ]
+                    .spacing(6),
+                    row![
+                        tip(skin, button(skin, Kind::Quiet, Some(Icon::StepBack), "Trim start", Some(ed(EdMsg::TrimStartToPlayhead)), BtnSize::Sm), "Cut everything before the playhead", "Q"),
+                        tip(skin, button(skin, Kind::Quiet, Some(Icon::StepForward), "Trim end", Some(ed(EdMsg::TrimEndToPlayhead)), BtnSize::Sm), "Cut everything after the playhead", "W"),
+                    ]
+                    .spacing(6),
+                ]
+                .spacing(6),
+            ),
+            group(skin, Icon::FastForward, hue::ORANGE, "Speed", column![speed_row, fine].spacing(skin.sp(1.0))),
+            group(
+                skin,
+                Icon::Info,
+                hue::PURPLE,
+                "Source",
+                column![kv(skin, "Used", format!("{} – {}", fmt_tc(c.in_s), fmt_tc(c.out_s))), kv(skin, "Picture", format!("{}×{} · {:.0} fps", c.width, c.height, c.fps)), kv(skin, "Sound", format!("{} tracks", c.audio_tracks))].spacing(4),
+            ),
+            row![space::horizontal(), button(skin, Kind::Danger, Some(Icon::Trash2), "Remove", Some(ed(EdMsg::Delete)), BtnSize::Sm)],
         ]
         .spacing(skin.sp(1.25))
         .into();
@@ -379,29 +399,26 @@ fn clip_panel(app: &Cinder) -> El<'_> {
 
     if let Some(m) = tl.music.iter().find(|m| m.id == id) {
         let mid = m.id;
+        use super::{group, hue};
         return column![
-            row![
-                column![
-                    text(m.name()).size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)).wrapping(text::Wrapping::None),
-                    text("Music lane").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+            column![
+                text(m.name()).size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)).wrapping(text::Wrapping::None),
+                text(format!("Music · starts at {} · plays {}", fmt_tc(m.at), fmt_time(m.duration()))).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+            ]
+            .spacing(2),
+            group(
+                skin,
+                Icon::Volume2,
+                hue::GREEN,
+                "Volume",
+                row![
+                    slider(-40.0..=12.0, m.gain_db, move |g| ed(EdMsg::MusicGain(mid, g))).step(0.5_f32).style(skin.slider()).width(Length::Fill),
+                    text(format!("{:+.1} dB", m.gain_db)).size(skin.type_size(Type::Label)).font(skin.mono()).width(70),
                 ]
-                .spacing(2)
-                .width(Length::Fill),
-                more_button(app, MenuTarget::EditorMusic(mid), false),
-            ]
-            .align_y(Alignment::Center),
-            column![kv(skin, "Starts at", fmt_tc(m.at)), kv(skin, "Length", fmt_time(m.duration())), kv(skin, "Source range", format!("{} – {}", fmt_tc(m.in_s), fmt_tc(m.out_s)))].spacing(4),
-            divider(skin),
-            nudges(skin, "Start on the timeline", fmt_tc(m.at), EdMsg::NudgeIn),
-            nudges(skin, "Out point", fmt_tc(m.out_s), EdMsg::NudgeOut),
-            label(skin, "Volume"),
-            row![
-                slider(-40.0..=12.0, m.gain_db, move |g| ed(EdMsg::MusicGain(mid, g))).step(0.5_f32).style(skin.slider()).width(Length::Fill),
-                text(format!("{:+.1} dB", m.gain_db)).size(skin.type_size(Type::Label)).font(skin.mono()).width(70),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            divider(skin),
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ),
+            text("Drag it along the music lane to move it, or its ends to trim it.").size(skin.type_size(Type::Caption)).style(skin.faint_text()),
             row![space::horizontal(), button(skin, Kind::Danger, Some(Icon::Trash2), "Remove", Some(ed(EdMsg::Delete)), BtnSize::Sm)],
         ]
         .spacing(skin.sp(1.25))
@@ -471,6 +488,134 @@ fn shortcut<'a>(skin: Skin, keys: &'a str, what: &'a str) -> El<'a> {
     .into()
 }
 
+/// The mixer: every lane's mute, solo, volume, balance and sync offset,
+/// heard at once while the preview plays.
+fn audio_panel(app: &Cinder) -> El<'_> {
+    let skin = app.skin;
+    let tl = &app.editor.timeline;
+    let mut col = column![
+        column![
+            text("Mixer").size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)),
+            text("Heard straight away while playing. Solo is only for listening.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+        ]
+        .spacing(2)
+    ]
+    .spacing(skin.sp(1.0));
+    fn well(skin: Skin, body: El<'_>) -> El<'_> {
+        container(body).padding(skin.sp(1.25)).width(Length::Fill).style(skin.well()).into()
+    }
+    if tl.lanes.is_empty() && tl.music.is_empty() {
+        return col.push(text("The clips on the timeline have no sound.").size(skin.type_size(Type::Body) - 0.5).style(skin.muted_text())).into();
+    }
+    for i in tl.shown_lanes() {
+        col = col.push(well(skin, lane_strip(skin, i, &tl.lanes[i], app.editor.renaming.as_ref().filter(|(r, _)| *r == i).map(|(_, d)| d.as_str()))));
+    }
+    // What is not shown, and why, so no track seems to have gone missing.
+    let mut notes: Vec<String> = Vec::new();
+    if tl.lanes.len() > 1 && tl.lanes[0].name == cinder_core::timeline::MASTER {
+        notes.push("Master is left out: exports rebuild it from these tracks.".into());
+    }
+    let silent: Vec<&str> = tl.lanes.iter().filter(|l| l.silent).map(|l| l.name.as_str()).collect();
+    if !silent.is_empty() {
+        notes.push(format!("Hidden, silent in every clip: {}.", silent.join(", ")));
+    }
+    for n in notes {
+        col = col.push(text(n).size(skin.type_size(Type::Caption)).style(skin.faint_text()));
+    }
+    let ml = &tl.music_lane;
+    if !tl.music.is_empty() {
+        col = col.push(well(
+            skin,
+            column![
+                strip_head(skin, Icon::Music, "Music", lane_color(skin, 3), ml.muted, ed(EdMsg::MusicMute), ml.solo, ed(EdMsg::MusicSolo), None, None, None),
+                fader(skin, "Volume", -40.0..=12.0, ml.gain_db, 0.5, format!("{:+.1} dB", ml.gain_db), |g| ed(EdMsg::MusicLaneGain(g))),
+            ]
+            .spacing(skin.sp(0.75))
+            .into(),
+        ));
+    }
+    col.into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn strip_head<'a>(skin: Skin, glyph: Icon, name: &str, tint: Color, muted: bool, mute: Message, solo: bool, solo_msg: Message, reset: Option<Message>, rename: Option<Message>, was: Option<&str>) -> El<'a> {
+    let toggle = |label: &'static str, on: bool, msg: Message, color: Color| -> El<'a> {
+        pressable(text(label).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Bold)).style(Skin::colored(if on { color } else { skin.muted })))
+            .on_press(msg)
+            .selected(on)
+            .padding([3.0, 9.0])
+            .speed(skin.motion)
+            .style(skin.chip_i())
+            .into()
+    };
+    let mut r = row![
+        container(space::horizontal().width(3)).height(16).style(skin.fill(if muted { skin.soft(skin.muted, 0.4) } else { tint }, 2.0)),
+        icon(glyph, 15.0, if muted { skin.muted } else { skin.text }),
+        {
+            let mut c = column![text(ellipsize(name, 28)).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold))].width(Length::Fill);
+            if let Some(w) = was {
+                c = c.push(text(format!("From {}", ellipsize(w, 30))).size(skin.type_size(Type::Caption) - 1.0).style(skin.faint_text()));
+            }
+            c
+        },
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if let Some(msg) = rename {
+        r = r.push(tip(skin, icon_button(skin, Icon::Pencil, Some(msg)), "Rename this track", "The file keeps its own name"));
+    }
+    if let Some(msg) = reset {
+        r = r.push(tip(skin, icon_button(skin, Icon::Undo2, Some(msg)), "Reset volume, balance and offset", ""));
+    }
+    r.push(toggle("M", muted, mute, skin.recording)).push(toggle("S", solo, solo_msg, skin.warning)).into()
+}
+
+/// A labelled slider with its value, all strips' columns lined up.
+fn fader<'a>(skin: Skin, name: &'a str, range: std::ops::RangeInclusive<f32>, value: f32, step: f32, shown: String, on: impl Fn(f32) -> Message + 'a) -> El<'a> {
+    row![
+        text(name).size(skin.type_size(Type::Caption)).style(skin.muted_text()).width(58),
+        slider(range, value, on).step(step).style(skin.slider()).width(Length::Fill),
+        text(shown).size(skin.type_size(Type::Caption)).font(skin.mono()).width(62).align_x(iced::alignment::Horizontal::Right),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn lane_strip<'a>(skin: Skin, i: usize, lane: &'a cinder_core::timeline::Lane, renaming: Option<&'a str>) -> El<'a> {
+    use cinder_core::timeline::MAX_LANE_OFFSET_MS;
+    let pan = if lane.pan.abs() < 0.01 { "Centre".to_string() } else if lane.pan < 0.0 { format!("L {:.0}", -lane.pan * 100.0) } else { format!("R {:.0}", lane.pan * 100.0) };
+    let offset = if lane.offset_ms == 0 { "In sync".to_string() } else { format!("{:+} ms", lane.offset_ms) };
+    let max = MAX_LANE_OFFSET_MS as f32;
+    let nudge = |label: &'static str, by: i32| -> El<'_> { button(skin, Kind::Quiet, None, label, Some(ed(EdMsg::LaneOffset(i, lane.offset_ms + by))), BtnSize::Sm) };
+    let head: El<'a> = match renaming {
+        Some(draft) => row![
+            iced::widget::text_input(&lane.name, draft)
+                .id(iced::widget::Id::new("lane-rename"))
+                .on_input(|v| ed(EdMsg::LaneRenameInput(v)))
+                .on_submit(ed(EdMsg::LaneRenameDone))
+                .padding([5, 9])
+                .size(skin.type_size(Type::Label))
+                .style(skin.input()),
+            button(skin, Kind::Ghost, None, "Cancel", Some(ed(EdMsg::LaneRenameCancel)), BtnSize::Sm),
+            button(skin, Kind::Primary, Some(Icon::Check), "Rename", Some(ed(EdMsg::LaneRenameDone)), BtnSize::Sm),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into(),
+        None => strip_head(skin, if lane.muted { Icon::VolumeX } else { Icon::AudioLines }, lane.title(), lane_color(skin, i), lane.muted, ed(EdMsg::LaneMute(i)), lane.solo, ed(EdMsg::LaneSolo(i)), (!lane.is_neutral()).then(|| ed(EdMsg::ResetLane(i))), Some(ed(EdMsg::LaneRename(i))), (lane.label.is_some()).then_some(lane.name.as_str())),
+    };
+    column![
+        head,
+        fader(skin, "Volume", -40.0..=12.0, lane.gain_db, 0.5, format!("{:+.1} dB", lane.gain_db), move |g| ed(EdMsg::LaneGain(i, g))),
+        fader(skin, "Balance", -1.0..=1.0, lane.pan, 0.01, pan, move |p| ed(EdMsg::LanePan(i, p))),
+        fader(skin, "Offset", -max..=max, lane.offset_ms as f32, 5.0, offset, move |v| ed(EdMsg::LaneOffset(i, v.round() as i32))),
+        row![space::horizontal().width(66), nudge("−10 ms", -10), nudge("−1 frame", -17), nudge("+1 frame", 17), nudge("+10 ms", 10)].spacing(2),
+    ]
+    .spacing(skin.sp(0.75))
+    .into()
+}
+
 fn export_panel(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let tl = &app.editor.timeline;
@@ -482,18 +627,66 @@ fn export_panel(app: &Cinder) -> El<'_> {
     let quals: Vec<(ExportQuality, &str)> = ExportQuality::ALL.iter().map(|q| (*q, q.label())).collect();
     let (w, h) = tl.output_size();
 
-    let mut col = column![
-        column![
-            kv(skin, "Output", format!("{w}×{h} · {} fps", tl.output_fps())),
-            kv(skin, "Length", fmt_time(tl.duration())),
-            kv(
-                skin,
-                "Saved in",
-                app.config.storage.clips_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Clips".into())
-            ),
-        ]
-        .spacing(4),
-        divider(skin),
+    let audio_only = x.preset == ExportPreset::AudioOnly;
+    let presets = Row::with_children(ExportPreset::ALL.iter().map(|&p| {
+        pressable(text(p.label()).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)))
+            .on_press(ed(EdMsg::Preset(p)))
+            .selected(x.preset == p)
+            .padding([5.0, 10.0])
+            .speed(skin.motion)
+            .style(skin.chip_i())
+            .into()
+    }))
+    .spacing(4)
+    .wrap();
+    let copying = render::is_stream_copy(tl);
+    let how = if audio_only {
+        format!("M4A audio · {}", fmt_time(tl.duration()))
+    } else if copying {
+        format!("{w}×{h} · copied as is, no re-encode")
+    } else {
+        format!("{w}×{h} · {} fps · {}", tl.output_fps(), x.codec.label())
+    };
+    use super::{group, hue};
+    let mut preset = column![presets, text(x.preset.description()).size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(skin.sp(0.75));
+    if x.preset == ExportPreset::Original && !copying {
+        preset = preset.push(
+            row![icon(Icon::Info, 13.0, skin.warning), text("Speed, mix or music changed, so it is encoded at high quality.").size(skin.type_size(Type::Caption)).style(Skin::colored(skin.warning))]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        );
+    }
+    let summary = column![
+        kv(skin, "Output", how),
+        kv(skin, "Length", fmt_time(tl.duration())),
+        kv(skin, "Saved in", app.config.storage.clips_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Clips".into())),
+    ]
+    .spacing(4);
+    let mut col = column![group(skin, Icon::Sparkles, hue::PURPLE, "Preset", preset), summary].spacing(skin.sp(1.25));
+
+    // Sound first: it is the part most edits change.
+    let modes: Vec<(AudioMode, &str)> = AudioMode::ALL.iter().map(|m| (*m, m.label())).collect();
+    let muted: Vec<&str> = tl.lanes.iter().filter(|l| l.muted).map(|l| l.title()).collect();
+    let mut sound_note = String::from("Levels come from the Audio tab.");
+    if !muted.is_empty() {
+        sound_note.push_str(&format!(" Muted, left out: {}.", muted.join(", ")));
+    }
+    if !tl.music.is_empty() && x.audio == AudioMode::Tracks {
+        sound_note.push_str(" Music joins the first track.");
+    }
+    let sound = column![
+        segmented(skin, &modes, x.audio, move |a| set(ExportSet::Audio(a))),
+        text(x.audio.description()).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+        pressable(text(sound_note).size(skin.type_size(Type::Caption)).style(skin.faint_text())).on_press(ed(EdMsg::Panel(Panel::Audio))).padding([2.0, 0.0]).speed(skin.motion).style(skin.ghost_i()),
+    ]
+    .spacing(skin.sp(0.75));
+    col = col.push(group(skin, Icon::AudioLines, hue::GREEN, "Sound", sound));
+    let export_btn = button(skin, Kind::Primary, Some(Icon::Download), if audio_only { "Export audio" } else { "Export" }, (app.editor.export.is_none() && !tl.clips.is_empty()).then_some(ed(EdMsg::Export)), BtnSize::Md);
+    if audio_only {
+        return col.push(export_btn).into();
+    }
+
+    let picture = column![
         label(skin, "Resolution"),
         segmented(skin, &res, x.resolution, move |r| set(ExportSet::Resolution(r))),
         label(skin, "Frame rate"),
@@ -503,33 +696,33 @@ fn export_panel(app: &Cinder) -> El<'_> {
         segmented(skin, &quals, x.quality, move |q| set(ExportSet::Quality(q))),
         label(skin, "Format"),
         segmented(skin, &[(Container::Mp4, "MP4"), (Container::Mkv, "MKV")], x.container, move |c| set(ExportSet::Container(c))),
-        divider(skin),
-        row![
-            column![
-                text("Motion blur").size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)),
-                text("Blends frames inside each output frame's shutter").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-            switch(skin, x.motion_blur.enabled, move |v| set(ExportSet::Blur(v))),
-        ]
-        .align_y(Alignment::Center),
     ]
-    .spacing(skin.sp(1.0));
+    .spacing(skin.sp(0.75));
+    col = col.push(group(skin, Icon::Monitor, hue::BLUE, "Picture", picture));
 
+    let switch_row = |title: &'static str, about: &'static str, on: bool, f: fn(bool) -> ExportSet| -> El<'_> {
+        row![
+            column![text(title).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)), text(about).size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(2).width(Length::Fill),
+            switch(skin, on, move |v| ed(EdMsg::Set(f(v)))),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    };
+    let mut effects = column![switch_row("Motion blur", "Blends frames for smooth motion", x.motion_blur.enabled, ExportSet::Blur)].spacing(skin.sp(1.0));
+    if app.editor.has_keys() {
+        effects = effects.push(switch_row("Keystroke overlay", "The keys you pressed, as laid out in Settings", x.keys, ExportSet::Keys));
+    }
     if x.motion_blur.enabled {
         let k = render::blur_factor(tl);
         let n = render::blur_frames(tl);
         let src = tl.clips.iter().map(|c| c.fps * c.speed).fold(0.0, f64::max);
         let note = match x.motion_blur.quality {
-            BlurQuality::Blend if k < 2 => format!(
-                "Your footage plays at {:.0} fps, no faster than the export, so there are no extra frames to blend. Record with the Motion blur source preset (240 fps) or switch to Interpolated.",
-                src
-            ),
-            BlurQuality::Blend => format!("Blends {n} of the {k} source frames behind each output frame."),
-            BlurQuality::Interpolated => format!("Synthesises {k} frames per output frame, then averages {n}. Several times slower to export."),
+            BlurQuality::Blend if k < 2 => format!("Footage at {:.0} fps has no extra frames to blend. Record with the Motion blur preset (240 fps), or use Interpolated.", src),
+            BlurQuality::Blend => format!("Blends {n} of the {k} frames behind each output frame."),
+            BlurQuality::Interpolated => format!("Makes {k} frames per output frame, then averages {n}. Slower."),
         };
-        col = col
+        effects = effects
             .push(label(skin, "Shutter angle"))
             .push(
                 row![
@@ -542,37 +735,13 @@ fn export_panel(app: &Cinder) -> El<'_> {
             .push(segmented(skin, &[(BlurQuality::Blend, "Blend frames"), (BlurQuality::Interpolated, "Interpolated")], x.motion_blur.quality, move |q| set(ExportSet::BlurQuality(q))))
             .push(text(note).size(skin.type_size(Type::Caption)).style(Skin::colored(if x.motion_blur.quality == BlurQuality::Blend && k < 2 { skin.warning } else { skin.muted })));
     }
-
-    col = col
-        .push(divider(skin))
-        .push(label(skin, "Audio"))
-        .push(segmented(skin, &[(AudioMode::Tracks, "Separate tracks"), (AudioMode::Mix, "One mix")], x.audio, move |a| set(ExportSet::Audio(a))));
-    for (i, lane) in tl.lanes.iter().enumerate() {
-        col = col.push(gain_row(skin, &lane.name, lane.gain_db, lane.muted, move |g| ed(EdMsg::LaneGain(i, g))));
-    }
-    if !tl.music.is_empty() {
-        col = col.push(text("Music joins the first track, or the mix.").size(skin.type_size(Type::Caption)).style(skin.muted_text()));
-    }
-    col.push(space::vertical().height(4))
-        .push(button(skin, Kind::Primary, Some(Icon::Download), "Export", (app.editor.export.is_none() && !tl.clips.is_empty()).then_some(ed(EdMsg::Export)), BtnSize::Md))
-        .into()
-}
-
-fn gain_row<'a>(skin: Skin, name: &str, gain: f32, muted: bool, on: impl Fn(f32) -> Message + 'a) -> El<'a> {
-    row![
-        text(name.to_string()).size(skin.type_size(Type::Label)).style(if muted { Skin::colored(skin.soft(skin.muted, 0.5)) } else { Skin::colored(skin.text) }).width(64),
-        slider(-30.0..=12.0, gain, on).step(0.5_f32).style(skin.slider()).width(Length::Fill),
-        text(if muted { "muted".to_string() } else { format!("{gain:+.1} dB") }).size(skin.type_size(Type::Caption)).font(skin.mono()).width(64),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center)
-    .into()
+    col.push(group(skin, Icon::WandSparkles, hue::PINK, "Effects", effects)).push(export_btn).into()
 }
 
 // ---- timeline --------------------------------------------------------------------
 
 fn lanes_height(tl: &Timeline) -> f32 {
-    RULER_H + LANE_GAP + VIDEO_H + tl.lanes.len() as f32 * (AUDIO_H + LANE_GAP) + LANE_GAP + MUSIC_H
+    RULER_H + LANE_GAP + VIDEO_H + tl.shown_lanes().len() as f32 * (AUDIO_H + LANE_GAP) + LANE_GAP + MUSIC_H + LANE_GAP + SCROLL_H
 }
 
 fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
@@ -582,6 +751,14 @@ fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
     let has_sel = e.selected_count() > 0;
     let n = e.selected_count();
     let (dup_tip, del_tip) = if n > 1 { ("Duplicate the selected clips", "Remove the selected clips") } else { ("Duplicate the selected clip", "Remove the selected clip") };
+
+    // The lanes are exactly as wide as the screen; zooming changes what
+    // they show, never their size (see `Lanes`).
+    let header_w = header_width(tl);
+    let fits = ((header_w - 84.0) / 6.8) as usize;
+    let view_w = (inner_w - header_w - skin.sp(1.0)).max(200.0);
+    e.view_w.set(view_w);
+    let max_zoom = e.max_zoom();
 
     // Editing tools, grouped: cut, then clip actions, then view controls.
     let on_clip = tl.locate(e.playhead).is_some();
@@ -600,61 +777,53 @@ fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
             .speed(skin.motion)
             .style(skin.chip_i()),
         tip(skin, icon_button(skin, Icon::ZoomOut, (e.zoom > 1.0).then_some(ed(EdMsg::Zoom(e.zoom / 1.5)))), "Zoom out", "−"),
-        slider(0.0..=1.0, (e.zoom.ln() / 40f32.ln()).clamp(0.0, 1.0), |v| ed(EdMsg::Zoom(40f32.powf(v)))).step(0.01_f32).style(skin.slider()).width(110),
-        tip(skin, icon_button(skin, Icon::ZoomIn, (e.zoom < 40.0).then_some(ed(EdMsg::Zoom(e.zoom * 1.5)))), "Zoom in", "+"),
-        button(skin, Kind::Ghost, None, "Fit", (e.zoom > 1.0).then_some(ed(EdMsg::Zoom(1.0))), BtnSize::Sm),
+        slider(0.0..=1.0, (e.zoom.ln() / max_zoom.ln().max(0.01)).clamp(0.0, 1.0), move |v| ed(EdMsg::Zoom(max_zoom.powf(v)))).step(0.005_f32).style(skin.slider()).width(110),
+        tip(skin, icon_button(skin, Icon::ZoomIn, (e.zoom < max_zoom).then_some(ed(EdMsg::Zoom(e.zoom * 1.5)))), "Zoom in", "+"),
+        tip(skin, button(skin, Kind::Ghost, None, "Fit", (e.zoom > 1.0).then_some(ed(EdMsg::Zoom(1.0))), BtnSize::Sm), "Show the whole timeline", "0"),
         tip(skin, button(skin, Kind::Ghost, None, "Clear", Some(ed(EdMsg::Clear)), BtnSize::Sm), "Remove everything from the timeline", "Ctrl Z undoes"),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
 
-    // Lane headers.
-    let head = |glyph: Icon, name: String, h: f32, mute: Option<(bool, Message)>| -> El<'_> {
+    // Lane headers, with mute and solo.
+    let chip = |label: &'static str, on: bool, msg: Message, tint: Color| -> El<'_> {
+        pressable(text(label).size(11).font(skin.weight(Weight::Bold)).style(Skin::colored(if on { tint } else { skin.muted })))
+            .on_press(msg)
+            .selected(on)
+            .padding([2.0, 6.0])
+            .speed(skin.motion)
+            .style(skin.chip_i())
+            .into()
+    };
+    let head = |glyph: Icon, name: String, h: f32, controls: Option<(bool, Message, bool, Message)>| -> El<'_> {
         let mut r = Row::new()
-            .spacing(6)
+            .spacing(4)
             .align_y(Alignment::Center)
             .push(icon(glyph, 14.0, skin.muted))
-            .push(text(name).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)).wrapping(text::Wrapping::None).width(Length::Fill));
-        if let Some((muted, msg)) = mute {
-            r = r.push(
-                pressable(text("M").size(11).font(skin.weight(Weight::Bold)))
-                    .on_press(msg)
-                    .selected(muted)
-                    .padding([2.0, 7.0])
-                    .speed(skin.motion)
-                    .style(skin.chip_i()),
-            );
+            .push(text(ellipsize(&name, fits)).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)).wrapping(text::Wrapping::None).width(Length::Fill));
+        if let Some((muted, mute, solo, solo_msg)) = controls {
+            r = r.push(tip(skin, chip("M", muted, mute, skin.recording), if muted { "Unmute" } else { "Mute" }, "In preview and export"));
+            r = r.push(tip(skin, chip("S", solo, solo_msg, skin.warning), if solo { "Stop soloing" } else { "Solo" }, "Preview only"));
         }
-        container(r).height(h).padding([0, 10]).align_y(Alignment::Center).width(Length::Fill).style(skin.well()).into()
+        container(r).height(h).padding([0, 8]).align_y(Alignment::Center).width(Length::Fill).clip(true).style(skin.well()).into()
     };
-    let mut headers = Column::new().spacing(LANE_GAP).width(HEADER_W);
+    let mut headers = Column::new().spacing(LANE_GAP).width(header_w);
     headers = headers.push(container(text(fmt_tc(e.playhead)).size(skin.type_size(Type::Caption)).font(skin.mono()).style(Skin::colored(skin.accent))).height(RULER_H).align_y(Alignment::Center).padding([0, 4]));
     headers = headers.push(head(Icon::Film, "Video".into(), VIDEO_H, None));
-    for (i, l) in tl.lanes.iter().enumerate() {
-        headers = headers.push(head(if l.muted { Icon::VolumeX } else { Icon::AudioLines }, l.name.clone(), AUDIO_H, Some((l.muted, ed(EdMsg::LaneMute(i))))));
+    for i in tl.shown_lanes() {
+        let l = &tl.lanes[i];
+        headers = headers.push(head(if l.muted { Icon::VolumeX } else { Icon::AudioLines }, l.title().to_string(), AUDIO_H, Some((l.muted, ed(EdMsg::LaneMute(i)), l.solo, ed(EdMsg::LaneSolo(i))))));
     }
     headers = headers.push(space::vertical().height(0));
-    headers = headers.push(head(Icon::Music, "Music".into(), MUSIC_H, Some((tl.music_lane.muted, ed(EdMsg::MusicMute)))));
+    let ml = &tl.music_lane;
+    headers = headers.push(head(Icon::Music, "Music".into(), MUSIC_H, Some((ml.muted, ed(EdMsg::MusicMute), ml.solo, ed(EdMsg::MusicSolo)))));
 
-    let view_w = (inner_w - HEADER_W - skin.sp(1.0)).max(200.0);
-    let total = tl.duration().max(tl.music.iter().map(|m| m.end()).fold(0.0, f64::max)).max(1.0);
-    // A little room past the end to drop music and see the last cut.
-    let pps = (view_w / (total as f32 * 1.04)) * e.zoom;
-    let canvas_w = (total as f32 * 1.04 * pps).max(view_w);
+    let pps = e.pps();
     let h = lanes_height(tl);
     let lanes = stack![
-        Canvas::new(Lanes { skin, e, layer: Layer::Base, pps }).width(canvas_w).height(h),
-        Canvas::new(Lanes { skin, e, layer: Layer::Overlay, pps }).width(canvas_w).height(h),
+        Canvas::new(Lanes { skin, e, layer: Layer::Base, pps, scroll: e.scroll }).width(view_w).height(h),
+        Canvas::new(Lanes { skin, e, layer: Layer::Overlay, pps, scroll: e.scroll }).width(view_w).height(h),
     ];
-    let lanes: El<'_> = if e.zoom > 1.0 {
-        scrollable(container(lanes).padding(iced::Padding { bottom: 8.0, ..Default::default() }))
-            .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(5).scroller_width(5)))
-            .style(skin.scroll())
-            .width(view_w)
-            .into()
-    } else {
-        lanes.into()
-    };
 
     card(skin, column![toolbar, row![headers, lanes].spacing(skin.sp(1.0))].spacing(skin.sp(1.5)))
 }
@@ -665,12 +834,17 @@ enum Layer {
     Overlay,
 }
 
+/// The timeline's lanes: one screen wide, showing `scroll` seconds onwards
+/// at `pps`. Only what is on screen is drawn, so zooming in on a long
+/// timeline costs the same as showing it whole.
 struct Lanes<'a> {
     skin: Skin,
     e: &'a EditorState,
     layer: Layer,
     /// Pixels per second.
     pps: f32,
+    /// Timeline time at the left edge.
+    scroll: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -679,6 +853,7 @@ enum Row_ {
     Video,
     Audio(usize),
     Music,
+    Scrollbar,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -690,6 +865,8 @@ enum Drag {
     TrimIn { id: u64, x0: f32, orig: f64, speed: f64 },
     TrimOut { id: u64, x0: f32, orig: f64, speed: f64, start: f64, in_s: f64 },
     Music { id: u64, grab: f64 },
+    /// Dragging the scrollbar's thumb, grabbed this far into it (seconds).
+    Thumb { grab: f64 },
 }
 
 #[derive(Default)]
@@ -705,10 +882,10 @@ impl Lanes<'_> {
         &self.e.timeline
     }
     fn x(&self, t: f64) -> f32 {
-        t as f32 * self.pps
+        ((t - self.scroll) * self.pps as f64) as f32
     }
     fn t(&self, x: f32) -> f64 {
-        (x / self.pps).max(0.0) as f64
+        (self.scroll + (x / self.pps) as f64).max(0.0)
     }
 
     fn rows(&self) -> Vec<(Row_, f32, f32)> {
@@ -717,13 +894,19 @@ impl Lanes<'_> {
         y += RULER_H + LANE_GAP;
         out.push((Row_::Video, y, VIDEO_H));
         y += VIDEO_H + LANE_GAP;
-        for k in 0..self.tl().lanes.len() {
+        for k in self.tl().shown_lanes() {
             out.push((Row_::Audio(k), y, AUDIO_H));
             y += AUDIO_H + LANE_GAP;
         }
         y += LANE_GAP;
         out.push((Row_::Music, y, MUSIC_H));
+        y += MUSIC_H + LANE_GAP;
+        out.push((Row_::Scrollbar, y, SCROLL_H));
         out
+    }
+
+    fn music_row(&self) -> (f32, f32) {
+        self.rows().into_iter().find(|r| r.0 == Row_::Music).map(|r| (r.1, r.2)).unwrap_or((0.0, MUSIC_H))
     }
 
     fn row_at(&self, y: f32) -> Option<(Row_, f32, f32)> {
@@ -732,17 +915,20 @@ impl Lanes<'_> {
 
     /// Clip spans on the video lane: (id, x0, x1, index).
     fn spans(&self) -> Vec<(u64, f32, f32, usize)> {
-        let mut t = 0.0;
-        self.tl()
-            .clips
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let a = self.x(t);
-                t += c.duration();
-                (c.id, a, self.x(t), i)
-            })
-            .collect()
+        let lay = self.e.layout();
+        self.tl().clips.iter().enumerate().map(|(i, c)| (c.id, self.x(lay[i].0), self.x(lay[i].1), i)).collect()
+    }
+
+    /// The scrollbar's thumb: (x, width) on a track `w` wide. None when the
+    /// whole timeline fits.
+    fn thumb(&self, w: f32) -> Option<(f32, f32)> {
+        if self.e.zoom <= 1.0 {
+            return None;
+        }
+        let span = self.e.span();
+        let tw = (w * (self.e.visible() / span) as f32).max(28.0).min(w);
+        let travel = (span - self.e.visible()).max(1e-9);
+        Some(((w - tw) * (self.scroll / travel) as f32, tw))
     }
 
     fn snap(&self, t: f64, skip_playhead: bool) -> f64 {
@@ -784,13 +970,24 @@ impl canvas::Program<Message> for Lanes<'_> {
         let iced::Event::Mouse(event) = event else { return None };
         let tl = self.tl();
         match event {
-            mouse::Event::WheelScrolled { delta } if state.ctrl && cursor.is_over(bounds) => {
-                let dy = match delta {
-                    mouse::ScrollDelta::Lines { y, .. } => *y,
-                    mouse::ScrollDelta::Pixels { y, .. } => *y / 40.0,
+            mouse::Event::WheelScrolled { delta } if cursor.is_over(bounds) => {
+                let (dx, dy) = match delta {
+                    mouse::ScrollDelta::Lines { x, y } => (*x * 40.0, *y * 40.0),
+                    mouse::ScrollDelta::Pixels { x, y } => (*x, *y),
                 };
-                let z = self.e.zoom * if dy > 0.0 { 1.25 } else { 0.8 };
-                Some(Action::publish(ed(EdMsg::Zoom(z))).and_capture())
+                if state.ctrl {
+                    // Zoom around the pointer, smoothly for touchpads.
+                    let p = cursor.position_in(bounds)?;
+                    let z = self.e.zoom * (1.0 + dy / 300.0).clamp(0.5, 2.0);
+                    return Some(Action::publish(ed(EdMsg::ZoomAt(z, (p.x / bounds.width) as f64))).and_capture());
+                }
+                // Sideways: a sideways swipe, Shift + wheel, or any wheel
+                // once zoomed in (the page scrolls when it all fits).
+                let by = if dx.abs() > dy.abs() { -dx } else if state.shift || self.e.zoom > 1.0 { -dy } else { return None };
+                if self.e.zoom <= 1.0 {
+                    return None;
+                }
+                Some(Action::publish(ed(EdMsg::ScrollTo(self.scroll + (by / self.pps) as f64))).and_capture())
             }
             mouse::Event::ButtonPressed(mouse::Button::Right) => {
                 let p = cursor.position_in(bounds)?;
@@ -799,11 +996,11 @@ impl canvas::Program<Message> for Lanes<'_> {
                 let target = match row {
                     Row_::Video | Row_::Audio(_) => self.spans().into_iter().find(|(_, a, b, _)| p.x >= *a && p.x <= *b).map(|(id, ..)| MenuTarget::EditorClip(id)),
                     Row_::Music => tl.music.iter().find(|m| p.x >= self.x(m.at) && p.x <= self.x(m.end())).map(|m| MenuTarget::EditorMusic(m.id)),
-                    Row_::Ruler => None,
+                    Row_::Ruler | Row_::Scrollbar => None,
                 }?;
                 let id = match target {
                     MenuTarget::EditorClip(id) | MenuTarget::EditorMusic(id) => id,
-                    MenuTarget::LibraryItem(_) => return None,
+                    MenuTarget::LibraryItem(_) | MenuTarget::EditorSource(_) | MenuTarget::Folder(_) => return None,
                 };
                 // Select it too (keeping a selection it's part of), so the
                 // inspector shows what the menu acts on.
@@ -815,6 +1012,19 @@ impl canvas::Program<Message> for Lanes<'_> {
                 let (row, _, _) = self.row_at(p.y)?;
                 let t = self.t(p.x);
                 match row {
+                    Row_::Scrollbar => {
+                        let (tx, tw) = self.thumb(bounds.width)?;
+                        let span = self.e.span();
+                        let per_px = (span - self.e.visible()) / (bounds.width - tw).max(1.0) as f64;
+                        if p.x >= tx && p.x <= tx + tw {
+                            state.drag = Some(Drag::Thumb { grab: (p.x - tx) as f64 * per_px });
+                            return Some(Action::request_redraw().and_capture());
+                        }
+                        // On the track: centre the view there.
+                        let to = (p.x - tw / 2.0) as f64 * per_px;
+                        state.drag = Some(Drag::Thumb { grab: (tw / 2.0) as f64 * per_px });
+                        Some(Action::publish(ed(EdMsg::ScrollTo(to))).and_capture())
+                    }
                     Row_::Ruler => {
                         state.drag = Some(Drag::Scrub);
                         Some(Action::publish(ed(EdMsg::Seek(t))).and_capture())
@@ -885,6 +1095,11 @@ impl canvas::Program<Message> for Lanes<'_> {
                     _ => x,
                 }) / self.pps) as f64;
                 let msg = match drag {
+                    Drag::Thumb { grab } => {
+                        let (_, tw) = self.thumb(bounds.width)?;
+                        let per_px = (self.e.span() - self.e.visible()) / (bounds.width - tw).max(1.0) as f64;
+                        EdMsg::ScrollTo(x as f64 * per_px - grab)
+                    }
                     Drag::Scrub => EdMsg::Seek(self.snap(t, true)),
                     Drag::Press { id, x0 } => {
                         if (x - x0).abs() < 5.0 || tl.clips.len() < 2 {
@@ -930,6 +1145,9 @@ impl canvas::Program<Message> for Lanes<'_> {
                     let to = if cut > from { cut - 1 } else { cut };
                     return Some(Action::publish(ed(EdMsg::MoveClip(id, to))).and_capture());
                 }
+                if matches!(drag, Drag::TrimIn { .. } | Drag::TrimOut { .. }) {
+                    return Some(Action::publish(ed(EdMsg::DragEnd)).and_capture());
+                }
                 Some(Action::request_redraw().and_capture())
             }
             mouse::Event::CursorLeft => {
@@ -945,7 +1163,7 @@ impl canvas::Program<Message> for Lanes<'_> {
             Layer::Base => {
                 // Stills and waveforms are many shapes: draw them once and
                 // reuse the picture while only the playhead moves.
-                let key = (self.e.revision, self.pps.to_bits(), bounds.width.to_bits(), self.skin.accent.r.to_bits() ^ (self.skin.dark as u32));
+                let key = (self.e.revision, self.scroll.to_bits(), self.pps.to_bits(), bounds.width.to_bits(), self.skin.accent.r.to_bits() ^ (self.skin.dark as u32));
                 if self.e.lanes_key.get() != key {
                     self.e.lanes_key.set(key);
                     self.e.lanes_cache.clear();
@@ -965,7 +1183,7 @@ impl canvas::Program<Message> for Lanes<'_> {
             return mouse::Interaction::default();
         }
         match state.drag {
-            Some(Drag::Move { .. } | Drag::Music { .. }) => return mouse::Interaction::Grabbing,
+            Some(Drag::Move { .. } | Drag::Music { .. } | Drag::Thumb { .. }) => return mouse::Interaction::Grabbing,
             Some(Drag::TrimIn { .. } | Drag::TrimOut { .. }) => return mouse::Interaction::ResizingHorizontally,
             Some(_) => return mouse::Interaction::Pointer,
             None => {}
@@ -973,6 +1191,7 @@ impl canvas::Program<Message> for Lanes<'_> {
         let Some(p) = cursor.position_in(bounds) else { return mouse::Interaction::default() };
         match self.row_at(p.y).map(|r| r.0) {
             Some(Row_::Ruler) => mouse::Interaction::Pointer,
+            Some(Row_::Scrollbar) if self.thumb(bounds.width).is_some() => mouse::Interaction::Grab,
             Some(Row_::Video) => {
                 for (_, a, b, _) in self.spans() {
                     if b - a > EDGE_PX * 3.0 && ((p.x - a).abs() <= EDGE_PX || (p.x - b).abs() <= EDGE_PX) {
@@ -1007,16 +1226,18 @@ impl Lanes<'_> {
         let tl = self.tl();
         let lane_bg = skin.wash(if skin.dark { 0.035 } else { 0.05 });
         for (row, y, h) in self.rows() {
-            if row != Row_::Ruler {
+            if !matches!(row, Row_::Ruler | Row_::Scrollbar) {
                 frame.fill(&Path::rounded_rectangle(Point::new(0.0, y), Size::new(w, h), 6.0.into()), lane_bg);
             }
         }
+        let (t_from, t_to) = (self.t(0.0), self.t(w));
 
-        // Ruler.
+        // Ruler, from the first tick on screen; frame ticks when zoomed in
+        // far enough to see single frames.
         let step = ruler_step(self.pps);
-        let mut t = 0.0;
         let label_size = (skin.font_size - 3.0).max(9.5);
-        while self.x(t) <= w {
+        let mut t = (t_from / step).floor() * step;
+        while t <= t_to {
             let x = self.x(t).round();
             frame.fill_rectangle(Point::new(x, RULER_H - 8.0), Size::new(1.0, 8.0), skin.soft(skin.muted, 0.6));
             frame.fill_text(canvas::Text {
@@ -1033,60 +1254,84 @@ impl Lanes<'_> {
             }
             t += step;
         }
+        let fps = tl.output_fps().max(1) as f64;
+        if self.pps as f64 / fps >= 8.0 {
+            let mut f = (t_from * fps).floor();
+            while f / fps <= t_to {
+                let x = self.x(f / fps).round();
+                frame.fill_rectangle(Point::new(x, RULER_H - 2.0), Size::new(1.0, 2.0), skin.soft(skin.accent, 0.5));
+                f += 1.0;
+            }
+        }
 
         let rows = self.rows();
         let video_y = rows[1].1;
-        let mut start = 0.0;
-        for c in &tl.clips {
+        let lay = self.e.layout();
+        for (ci, c) in tl.clips.iter().enumerate() {
             let d = c.duration();
-            let (x0, x1) = (self.x(start), self.x(start + d));
+            let (x0, x1) = (self.x(lay[ci].0), self.x(lay[ci].1));
+            if x1 < 0.0 || x0 > w {
+                continue; // off screen
+            }
             let cw = (x1 - x0 - 2.0).max(1.0);
             let assets = self.e.assets.get(&c.source);
+            // The part of the block on screen (with a little margin so the
+            // rounded ends stay off screen).
+            let (vx0, vx1) = (x0.max(-8.0), (x0 + 1.0 + cw).min(w + 8.0));
+            let vw = (vx1 - vx0).max(1.0);
 
             // Video block with tiled stills.
-            frame.fill(&Path::rounded_rectangle(Point::new(x0 + 1.0, video_y), Size::new(cw, VIDEO_H), 6.0.into()), skin.raised);
+            frame.fill(&Path::rounded_rectangle(Point::new(vx0 + 1.0, video_y), Size::new(vw, VIDEO_H), 6.0.into()), skin.raised);
             if let Some(a) = assets.filter(|a| !a.stills.is_empty()) {
                 let th = VIDEO_H - 6.0;
                 let tw = th * a.aspect.max(0.3);
                 let inner = (cw - 6.0).max(0.0);
                 let n = (inner / tw).ceil().max(1.0) as usize;
                 let real_w = inner / n as f32;
-                for j in 0..n {
-                    if real_w < 2.0 {
-                        break;
-                    }
-                    let mid = (j as f64 + 0.5) / n as f64 * d;
-                    if let Some(h) = a.still_at(c.source_at(mid)) {
-                        let r = Rectangle::new(Point::new(x0 + 4.0 + j as f32 * real_w, video_y + 3.0), Size::new(real_w - 0.5, th));
-                        frame.draw_image(r, canvas::Image::new(h.clone()).filter_method(iced::widget::image::FilterMethod::Linear));
+                if real_w >= 2.0 {
+                    let left = x0 + 4.0;
+                    let first = (((-left) / real_w).floor().max(0.0)) as usize;
+                    let last = ((((w - left) / real_w).ceil()).max(0.0) as usize).min(n);
+                    for j in first..last {
+                        let mid = (j as f64 + 0.5) / n as f64 * d;
+                        if let Some(h) = a.still_at(c.source_at(mid)) {
+                            let r = Rectangle::new(Point::new(left + j as f32 * real_w, video_y + 3.0), Size::new(real_w - 0.5, th));
+                            frame.draw_image(r, canvas::Image::new(h.clone()).filter_method(iced::widget::image::FilterMethod::Linear));
+                        }
                     }
                 }
             }
 
             // Audio blocks.
-            for (k, lane) in tl.lanes.iter().enumerate() {
-                let (_, y, h) = rows[2 + k];
+            for &(row, y, h) in &rows {
+                let Row_::Audio(k) = row else { continue };
+                let lane = &tl.lanes[k];
                 let has = (k as u32) < c.audio_tracks;
                 let base = if lane.muted || !has { skin.soft(skin.muted, 0.10) } else { skin.soft(lane_color(skin, k), 0.20) };
-                frame.fill(&Path::rounded_rectangle(Point::new(x0 + 1.0, y), Size::new(cw, h), 5.0.into()), base);
+                frame.fill(&Path::rounded_rectangle(Point::new(vx0 + 1.0, y), Size::new(vw, h), 5.0.into()), base);
                 if let (true, Some(wave)) = (has, assets.and_then(|a| a.waves.get(k))) {
                     let color = if lane.muted { skin.soft(skin.muted, 0.45) } else { lane_color(skin, k) };
-                    draw_wave(frame, wave, x0 + 1.0, cw, y, h, |px| c.source_at((px / self.pps) as f64), color);
+                    // The sound as the offset places it against the picture.
+                    let shift = lane.offset_ms as f64 / 1000.0 * c.speed;
+                    draw_wave(frame, wave, x0 + 1.0, cw, w, y, h, |px| c.source_at((px / self.pps) as f64) - shift, color);
                 }
             }
-            start += d;
         }
 
         // Music.
-        let (_, my, mh) = *rows.last().expect("music row");
+        let (my, mh) = self.music_row();
         for m in &tl.music {
             let (x0, x1) = (self.x(m.at), self.x(m.end()));
+            if x1 < 0.0 || x0 > w {
+                continue;
+            }
             let cw = (x1 - x0 - 2.0).max(1.0);
-            let muted = tl.music_lane.muted;
-            frame.fill(&Path::rounded_rectangle(Point::new(x0 + 1.0, my), Size::new(cw, mh), 6.0.into()), skin.soft(if muted { skin.muted } else { skin.accent_alt }, 0.18));
+            let (vx0, vx1) = (x0.max(-8.0), (x0 + 1.0 + cw).min(w + 8.0));
+            let muted = !tl.music_audible(true);
+            frame.fill(&Path::rounded_rectangle(Point::new(vx0 + 1.0, my), Size::new((vx1 - vx0).max(1.0), mh), 6.0.into()), skin.soft(if muted { skin.muted } else { skin.accent_alt }, 0.18));
             if let Some(wave) = self.e.assets.get(&m.source).and_then(|a| a.waves.first()) {
                 let color = if muted { skin.soft(skin.muted, 0.45) } else { skin.accent_alt };
-                draw_wave(frame, wave, x0 + 1.0, cw, my + 14.0, mh - 14.0, |px| m.in_s + (px / self.pps) as f64, color);
+                draw_wave(frame, wave, x0 + 1.0, cw, w, my + 14.0, mh - 14.0, |px| m.in_s + (px / self.pps) as f64, color);
             }
         }
     }
@@ -1096,12 +1341,21 @@ impl Lanes<'_> {
         let tl = self.tl();
         let rows = self.rows();
         let video_y = rows[1].1;
-        let full_h = rows.last().map(|r| r.1 + r.2).unwrap_or(0.0);
+        let (my, mh) = self.music_row();
+        let full_h = my + mh;
         let hair = skin.hairline();
 
-        for (id, a, b, i) in self.spans() {
+        for (id, a0, b, i) in self.spans() {
+            if b < -8.0 || a0 > w + 8.0 {
+                continue; // off screen
+            }
             let c = &tl.clips[i];
-            let cw = (b - a - 2.0).max(1.0);
+            // Outlines are drawn for the part on screen; names stick to the
+            // left edge while their clip scrolls past.
+            let a = a0.max(-8.0);
+            let cw = (b.min(w + 8.0) - a - 2.0).max(1.0);
+            let label_x = a0.max(0.0);
+            let label_w = (b - label_x - 2.0).max(1.0);
             let selected = self.e.is_selected(id);
             let primary = self.e.selected == Some(id);
             let moving = matches!(state.drag, Some(Drag::Move { id: m, .. }) if m == id);
@@ -1112,7 +1366,9 @@ impl Lanes<'_> {
             frame.stroke(&rect, Stroke::default().with_color(if selected { skin.accent } else { Color { a: 0.35, ..Color::BLACK } }).with_width(if selected { 2.0 } else { 1.0 }));
 
             // Name and speed, on a scrim so they read over any footage.
-            if cw > 46.0 {
+            if label_w > 46.0 {
+                let cw = label_w;
+                let a = label_x;
                 let mut label = c.name();
                 let max_chars = ((cw - 20.0) / 6.5).max(3.0) as usize;
                 if label.chars().count() > max_chars {
@@ -1143,7 +1399,7 @@ impl Lanes<'_> {
                 }
             }
             if selected && primary {
-                for x in [a + 1.0, a + cw - 4.0] {
+                for x in [a0 + 1.0, b - 5.0] {
                     frame.fill(&Path::rounded_rectangle(Point::new(x, video_y + VIDEO_H / 2.0 - 12.0), Size::new(5.0, 24.0), 2.5.into()), skin.accent);
                 }
             }
@@ -1156,10 +1412,13 @@ impl Lanes<'_> {
         }
 
         // Music labels and selection.
-        let (_, my, mh) = *rows.last().expect("music row");
         for m in &tl.music {
-            let (a, b) = (self.x(m.at), self.x(m.end()));
-            let cw = (b - a - 2.0).max(1.0);
+            let (a0, b) = (self.x(m.at), self.x(m.end()));
+            if b < -8.0 || a0 > w + 8.0 {
+                continue;
+            }
+            let a = a0.max(-8.0);
+            let cw = (b.min(w + 8.0) - a - 2.0).max(1.0);
             let selected = self.e.is_selected(m.id);
             frame.stroke(
                 &Path::rounded_rectangle(Point::new(a + 1.0, my), Size::new(cw, mh), 6.0.into()),
@@ -1168,7 +1427,7 @@ impl Lanes<'_> {
             if cw > 40.0 {
                 frame.fill_text(canvas::Text {
                     content: m.name(),
-                    position: Point::new(a + 8.0, my + 3.0),
+                    position: Point::new(a.max(0.0) + 8.0, my + 3.0),
                     color: skin.text,
                     size: 10.5.into(),
                     font: skin.weight(Weight::Medium),
@@ -1202,10 +1461,43 @@ impl Lanes<'_> {
             }
         }
 
+        // The part being trimmed away: a dim, striped ghost of the footage
+        // that will go, with how much, until the drag ends.
+        if let Some((g0, g1)) = self.e.ghost() {
+            let (gx0, gx1) = (self.x(g0), self.x(g1));
+            let top = video_y;
+            let bottom = rows.iter().filter(|r| matches!(r.0, Row_::Audio(_))).map(|r| r.1 + r.2).fold(video_y + VIDEO_H, f32::max);
+            let gw = (gx1 - gx0).max(1.0);
+            frame.fill(&Path::rounded_rectangle(Point::new(gx0, top), Size::new(gw, bottom - top), 6.0.into()), skin.soft(skin.muted, 0.10));
+            frame.stroke(
+                &Path::rounded_rectangle(Point::new(gx0 + 0.5, top + 0.5), Size::new(gw - 1.0, bottom - top - 1.0), 6.0.into()),
+                canvas::Stroke { line_dash: canvas::LineDash { segments: &[4.0, 3.0], offset: 0 }, ..canvas::Stroke::default().with_color(skin.soft(skin.muted, 0.55)).with_width(1.0) },
+            );
+            // Diagonal stripes, clipped to the ghost.
+            let mut sx = gx0 - (bottom - top);
+            while sx < gx1 {
+                let (a, b) = (Point::new(sx.max(gx0), top + (sx.max(gx0) - sx)), Point::new((sx + bottom - top).min(gx1), top + ((sx + bottom - top).min(gx1) - sx)));
+                frame.stroke(&Path::line(a, b), canvas::Stroke::default().with_color(skin.soft(skin.muted, 0.18)).with_width(1.0));
+                sx += 9.0;
+            }
+            if gw > 40.0 {
+                frame.fill_text(canvas::Text {
+                    content: format!("−{:.1}s", g1 - g0),
+                    position: Point::new(gx0 + gw / 2.0, top + VIDEO_H / 2.0),
+                    color: skin.text,
+                    size: 12.0.into(),
+                    font: skin.weight(Weight::Semibold),
+                    align_x: iced::widget::text::Alignment::Center,
+                    align_y: iced::alignment::Vertical::Center,
+                    ..canvas::Text::default()
+                });
+            }
+        }
+
         // While trimming, show exactly where the edge is.
         if let Some(Drag::TrimIn { id, .. } | Drag::TrimOut { id, .. }) = state.drag {
             let head = matches!(state.drag, Some(Drag::TrimIn { .. }));
-            let edge = if let Some((a, b)) = tl.clip_span(id) {
+            let edge = if let Some((a, b)) = tl.clips.iter().position(|c| c.id == id).map(|i| self.e.layout()[i]) {
                 Some((if head { a } else { b }, if head { tl.clips.iter().find(|c| c.id == id).map(|c| c.in_s) } else { tl.clips.iter().find(|c| c.id == id).map(|c| c.out_s) }))
             } else {
                 tl.music.iter().find(|m| m.id == id).map(|m| (if head { m.at } else { m.end() }, Some(if head { m.in_s } else { m.out_s })))
@@ -1221,18 +1513,43 @@ impl Lanes<'_> {
             }
         }
 
-        // Playhead.
+        // The timeline's scrollbar, when zoomed in.
+        let (_, sy, sh) = *rows.last().expect("scrollbar row");
+        if let Some((tx, tw)) = self.thumb(w) {
+            frame.fill(&Path::rounded_rectangle(Point::new(0.0, sy + 2.0), Size::new(w, sh - 4.0), ((sh - 4.0) / 2.0).into()), skin.wash(if skin.dark { 0.05 } else { 0.07 }));
+            let active = matches!(state.drag, Some(Drag::Thumb { .. })) || state.hover.is_some_and(|p| p.y >= sy && p.x >= tx && p.x <= tx + tw);
+            frame.fill(&Path::rounded_rectangle(Point::new(tx, sy + 1.0), Size::new(tw, sh - 2.0), ((sh - 2.0) / 2.0).into()), skin.soft(skin.muted, if active { 0.75 } else { 0.45 }));
+            // Where the playhead is along the whole timeline.
+            let span = self.e.span().max(1e-9);
+            let px = (self.e.playhead / span) as f32 * w;
+            frame.fill_rectangle(Point::new(px.round() - 0.5, sy), Size::new(2.0, sh), skin.accent);
+        }
+
+        // Playhead, or an arrow at the edge it is beyond.
         let px = self.x(self.e.playhead).round();
-        frame.fill_rectangle(Point::new(px - 0.5, 6.0), Size::new(2.0, full_h - 6.0), skin.accent);
-        let head = Path::new(|b| {
-            b.move_to(Point::new(px - 6.0, 2.0));
-            b.line_to(Point::new(px + 7.0, 2.0));
-            b.line_to(Point::new(px + 7.0, 10.0));
-            b.line_to(Point::new(px + 0.5, 16.0));
-            b.line_to(Point::new(px - 6.0, 10.0));
-            b.close();
-        });
-        frame.fill(&head, skin.accent);
+        if (-1.0..=w + 1.0).contains(&px) {
+            frame.fill_rectangle(Point::new(px - 0.5, 6.0), Size::new(2.0, full_h - 6.0), skin.accent);
+            let head = Path::new(|b| {
+                b.move_to(Point::new(px - 6.0, 2.0));
+                b.line_to(Point::new(px + 7.0, 2.0));
+                b.line_to(Point::new(px + 7.0, 10.0));
+                b.line_to(Point::new(px + 0.5, 16.0));
+                b.line_to(Point::new(px - 6.0, 10.0));
+                b.close();
+            });
+            frame.fill(&head, skin.accent);
+        } else {
+            let right = px > w;
+            let x = if right { w - 2.0 } else { 2.0 };
+            let dir = if right { 1.0 } else { -1.0 };
+            let arrow = Path::new(|b| {
+                b.move_to(Point::new(x, 9.0));
+                b.line_to(Point::new(x - dir * 8.0, 3.0));
+                b.line_to(Point::new(x - dir * 8.0, 15.0));
+                b.close();
+            });
+            frame.fill(&arrow, skin.accent);
+        }
     }
 }
 
@@ -1254,13 +1571,7 @@ fn time_badge(frame: &mut Frame, skin: Skin, x: f32, y: f32, label: &str, bg: Co
 
 /// A control with a tooltip: what it does, and its key.
 fn tip<'a>(skin: Skin, control: El<'a>, what: &'a str, key: &'a str) -> El<'a> {
-    let body = row![
-        text(what).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)),
-        container(text(key).size(skin.type_size(Type::Caption) - 0.5).font(skin.mono())).padding([1, 6]).style(skin.raised()),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-    tooltip(control, container(body).padding([6, 10]).style(skin.popover()), tooltip::Position::Top).gap(6).into()
+    super::tooltip_key(skin, control, what, key)
 }
 
 /// A little space between groups of toolbar buttons.
@@ -1268,26 +1579,34 @@ fn toolbar_gap<'a>(skin: Skin) -> El<'a> {
     container(container(space::vertical().height(18)).width(1).style(skin.fill(skin.hairline(), 0.0))).padding([0, 4]).into()
 }
 
-/// Mirrored peak bars across a block. `source_at` maps a pixel offset in
-/// the block to a source time.
+/// Mirrored peak bars across a block starting at `x0`, `w` wide, drawn
+/// only where it is on a canvas `view_w` wide. `source_at` maps a pixel
+/// offset in the block to a source time (before the start: silence).
 #[allow(clippy::too_many_arguments)]
-fn draw_wave(frame: &mut Frame, wave: &[f32], x0: f32, w: f32, y: f32, h: f32, source_at: impl Fn(f32) -> f64, color: Color) {
+fn draw_wave(frame: &mut Frame, wave: &[f32], x0: f32, w: f32, view_w: f32, y: f32, h: f32, source_at: impl Fn(f32) -> f64, color: Color) {
     if wave.is_empty() {
         return;
     }
+    const STEP: f32 = 2.5;
     let mid = y + h / 2.0;
     let half = h / 2.0 - 3.0;
+    // Bars sit on a grid anchored to the block, so they don't shimmer
+    // while scrolling.
+    let from = ((-x0).max(1.0) / STEP).floor() * STEP;
+    let to = (w - 1.0).min(view_w - x0 + STEP);
     let path = Path::new(|b| {
-        let mut px = 1.0;
-        while px < w - 1.0 {
+        let mut px = from.max(1.0);
+        while px < to {
             let t = source_at(px);
-            let i = ((t * WAVE_RATE as f64) as usize).min(wave.len() - 1);
-            let j = (i + 1).min(wave.len() - 1);
-            let v = wave[i].max(wave[j]);
-            // Loudness reads better on a gentle curve than linearly.
-            let a = (v.sqrt() * half).max(0.5);
-            b.rectangle(Point::new(x0 + px, mid - a), Size::new(1.4, a * 2.0));
-            px += 2.5;
+            if t >= 0.0 {
+                let i = ((t * WAVE_RATE as f64) as usize).min(wave.len() - 1);
+                let j = (i + 1).min(wave.len() - 1);
+                let v = wave[i].max(wave[j]);
+                // Loudness reads better on a gentle curve than linearly.
+                let a = (v.sqrt() * half).max(0.5);
+                b.rectangle(Point::new(x0 + px, mid - a), Size::new(1.4, a * 2.0));
+            }
+            px += STEP;
         }
     });
     frame.fill(&path, color);
@@ -1304,13 +1623,19 @@ fn lane_color(skin: Skin, k: usize) -> Color {
 
 /// Tick spacing that leaves at least ~90 px between labels.
 fn ruler_step(pps: f32) -> f64 {
-    [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0].into_iter().find(|&s| s as f32 * pps >= 90.0).unwrap_or(600.0)
+    [0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0].into_iter().find(|&s| s as f32 * pps >= 90.0).unwrap_or(1800.0)
 }
 
 fn fmt_ruler(t: f64, step: f64) -> String {
     let m = (t / 60.0).floor() as u64;
     let s = t - m as f64 * 60.0;
-    if step < 1.0 { format!("{m}:{s:04.1}") } else { format!("{m}:{:02}", s.round() as u64) }
+    if step < 0.1 {
+        format!("{m}:{s:05.2}")
+    } else if step < 1.0 {
+        format!("{m}:{s:04.1}")
+    } else {
+        format!("{m}:{:02}", s.round() as u64)
+    }
 }
 
 /// m:ss.ff
