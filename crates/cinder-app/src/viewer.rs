@@ -18,8 +18,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// Pictures in the popup are at most this tall (it is never full screen).
-const MAX_HEIGHT: u32 = 1080;
+/// Pictures are decoded at their own size up to 4K, like the Editor's: the
+/// GPU scales them to the popup or the screen. Scaling down on the CPU first
+/// cost sharpness (a 1440p clip went to 1080p and back up in fullscreen)
+/// and CPU time.
+const MAX_HEIGHT: u32 = 2160;
 
 #[derive(Clone)]
 pub struct Handle(Arc<player::Previewer>);
@@ -147,8 +150,18 @@ impl Viewer {
         self.play_clock = None;
     }
 
-    /// Move the playhead with the clock while playing; loop the trim range.
+    /// Show the frame due on screen and move the playhead with the clock
+    /// while playing; loop the trim range.
     pub fn tick(&mut self, now: Instant) {
+        if let (Some(token), Some(p)) = (self.playing, &self.previewer)
+            && let Some((due, frame)) = p.0.queue().take(token, player::present_by(now))
+        {
+            // The first frame starts the clock; the sound started with it.
+            if self.play_clock.is_none() {
+                self.play_clock = Some((due, frame.at));
+            }
+            self.frame = Some(frame);
+        }
         if self.playing.is_some()
             && let Some((at, t0)) = self.play_clock
         {
@@ -214,7 +227,7 @@ fn stream(max_height: u32) -> impl iced::futures::Stream<Item = ViewMsg> + use<>
     use iced::futures::SinkExt;
     iced::stream::channel(4, async move |mut out| {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<player::Output>(2);
-        let previewer = player::Previewer::spawn(max_height, 60.0, move |o| tx.blocking_send(o).is_ok());
+        let previewer = player::Previewer::spawn(max_height, 240.0, move |o| tx.blocking_send(o).is_ok());
         let _ = out.send(ViewMsg::Ready(Handle(Arc::new(previewer)))).await;
         while let Some(o) = rx.recv().await {
             if out.send(ViewMsg::Out(o)).await.is_err() {
@@ -318,14 +331,9 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
         ViewMsg::Out(o) => {
             let Some(v) = app.viewer.as_mut() else { return Task::none() };
             match o {
+                // Playback frames come through the queue (see `tick`).
                 player::Output::Frame { token, frame } => {
-                    if v.playing == Some(token) {
-                        if v.play_clock.is_none() {
-                            v.play_clock = Some((Instant::now(), frame.at));
-                            v.playhead = frame.at;
-                        }
-                        v.frame = Some(frame);
-                    } else if token == v.token && v.playing.is_none() {
+                    if token == v.token && v.playing.is_none() {
                         v.frame = Some(frame);
                     }
                 }

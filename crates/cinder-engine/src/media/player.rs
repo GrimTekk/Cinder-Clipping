@@ -15,16 +15,23 @@
 //!   (the UI drops it when the Editor tab closes).
 //! - **Latest request wins**: a new seek or play cancels unfinished work,
 //!   so dragging the playhead stays responsive.
+//! - **Shown in step with the screen**: while playing, decoded frames wait
+//!   in a [`FrameQueue`] with the moment each is due, and the UI takes the
+//!   right one each time it draws. A frame never waits for the next redraw
+//!   after arriving at a random moment, and the picture isn't rebuilt twice
+//!   per frame.
 
 use super::ffmpeg::{self, format::Pixel, software::scaling, sys as ff};
-use super::frame::{BufPool, FrameBuf, Layout, VideoFrame};
+use super::frame::{BufPool, FrameBuf, Layout, Matrix, Transfer, VideoFrame, Yuv};
 use super::video_enc::EncodeError;
 use cinder_core::timeline::Timeline;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// One clip as the player sees it.
@@ -63,7 +70,8 @@ pub enum Request {
     /// Show the exact frame at timeline time `at`.
     Show { segments: Arc<Vec<Segment>>, at: f64, token: u64 },
     /// Play from `from` in real time until the end or the next request,
-    /// with sound when `audio` is given.
+    /// with sound when `audio` is given. Frames go to the previewer's
+    /// [`FrameQueue`] rather than out as [`Output::Frame`].
     Play { segments: Arc<Vec<Segment>>, from: f64, token: u64, audio: Option<Arc<super::preview_audio::AudioPlan>> },
     /// Stop playing; keep the decoders.
     Stop,
@@ -73,6 +81,7 @@ pub enum Request {
 
 #[derive(Debug, Clone)]
 pub enum Output {
+    /// A frame asked for with [`Request::Show`].
     Frame { token: u64, frame: Arc<VideoFrame> },
     /// Playback reached the end (or was asked to stop).
     Ended { token: u64 },
@@ -81,9 +90,89 @@ pub enum Output {
     Error { token: u64, message: String },
 }
 
+/// The display's refresh rate, in millihertz, as last measured by the UI.
+static DISPLAY_MHZ: AtomicU32 = AtomicU32::new(60_000);
+
+/// Tell the players how often the screen refreshes (the UI measures it from
+/// its frame ticks). Playback converts about as many frames as can be shown.
+pub fn set_display_refresh(hz: f64) {
+    if hz.is_finite() && (20.0..=1000.0).contains(&hz) {
+        DISPLAY_MHZ.store((hz * 1000.0) as u32, AtomicOrdering::Relaxed);
+    }
+}
+
+/// Seconds between screen refreshes.
+pub fn display_interval() -> f64 {
+    1000.0 / DISPLAY_MHZ.load(AtomicOrdering::Relaxed).max(1) as f64
+}
+
+/// The moment a redraw that starts at `now` is expected to reach the screen:
+/// frames due by then are the ones to show.
+pub fn present_by(now: Instant) -> Instant {
+    now + Duration::from_secs_f64(display_interval() * 0.5)
+}
+
+/// Frames decoded ahead during playback, each with the moment it is due.
+#[derive(Default)]
+pub struct FrameQueue {
+    inner: Mutex<QueueInner>,
+}
+
+#[derive(Default)]
+struct QueueInner {
+    token: u64,
+    frames: VecDeque<(Instant, Arc<VideoFrame>)>,
+}
+
+impl FrameQueue {
+    /// The newest frame of playback `token` due by `by`, with its due time.
+    /// Older frames are dropped; later ones stay queued.
+    pub fn take(&self, token: u64, by: Instant) -> Option<(Instant, Arc<VideoFrame>)> {
+        let mut q = self.inner.lock().expect("frame queue poisoned");
+        if q.token != token {
+            return None;
+        }
+        let mut got = None;
+        while q.frames.front().is_some_and(|(due, _)| *due <= by) {
+            got = q.frames.pop_front();
+        }
+        got
+    }
+
+    fn start(&self, token: u64) {
+        let mut q = self.inner.lock().expect("frame queue poisoned");
+        q.token = token;
+        q.frames.clear();
+    }
+
+    fn clear(&self) {
+        self.inner.lock().expect("frame queue poisoned").frames.clear();
+    }
+
+    fn push(&self, due: Instant, frame: VideoFrame) {
+        self.inner.lock().expect("frame queue poisoned").frames.push_back((due, Arc::new(frame)));
+    }
+
+    /// Frames waiting, after dropping any long overdue (nobody is drawing,
+    /// say the window is hidden) so decoding never stalls on them.
+    fn waiting(&self, now: Instant) -> usize {
+        let mut q = self.inner.lock().expect("frame queue poisoned");
+        while q.frames.len() > 1 && q.frames.front().is_some_and(|(due, _)| *due + Duration::from_millis(100) < now) {
+            q.frames.pop_front();
+        }
+        q.frames.len()
+    }
+
+    /// Due time of the last frame queued.
+    fn last_due(&self) -> Option<Instant> {
+        self.inner.lock().expect("frame queue poisoned").frames.back().map(|(d, _)| *d)
+    }
+}
+
 /// Handle to the previewer thread. Dropping it ends the thread.
 pub struct Previewer {
     tx: Sender<Request>,
+    queue: Arc<FrameQueue>,
 }
 
 impl std::fmt::Debug for Previewer {
@@ -97,15 +186,22 @@ impl Previewer {
     /// (the UI went away) the thread ends and frees everything.
     pub fn spawn(max_height: u32, max_fps: f64, emit: impl FnMut(Output) -> bool + Send + 'static) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
+        let queue = Arc::new(FrameQueue::default());
+        let q = queue.clone();
         std::thread::Builder::new()
             .name("cinder-previewer".into())
-            .spawn(move || Worker::new(max_height, max_fps, emit).run(rx))
+            .spawn(move || Worker::new(max_height, max_fps, q, emit).run(rx))
             .expect("spawn previewer thread");
-        Self { tx }
+        Self { tx, queue }
     }
 
     pub fn send(&self, r: Request) {
         let _ = self.tx.send(r);
+    }
+
+    /// Where playback frames wait to be shown (see [`FrameQueue::take`]).
+    pub fn queue(&self) -> &FrameQueue {
+        &self.queue
     }
 }
 
@@ -339,12 +435,7 @@ impl Converter {
             frame
         };
         let (w, h) = (src.width(), src.height());
-        let full_range = matches!(src.color_range(), ffmpeg::color::Range::JPEG) || matches!(src.format(), Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ444P);
-        let bt709 = match src.color_space() {
-            ffmpeg::color::Space::BT709 | ffmpeg::color::Space::BT2020NCL | ffmpeg::color::Space::BT2020CL => true,
-            ffmpeg::color::Space::BT470BG | ffmpeg::color::Space::SMPTE170M => false,
-            _ => h >= 720,
-        };
+        let yuv = yuv_of(src);
         let (tw, th) = if h > self.max_height {
             let th = self.max_height & !1;
             (((w as u64 * th as u64 / h.max(1) as u64) as u32).max(2) & !1, th)
@@ -354,42 +445,53 @@ impl Converter {
         if tw == 0 || th == 0 {
             return Err(EncodeError::Other("empty frame".into()));
         }
-        let layout = Layout::Nv12 { full_range, bt709 };
         let direct = (tw, th) == (w & !1, h & !1);
         match src.format() {
-            Pixel::NV12 if direct => Ok(self.copy_nv12(src, tw, th, layout, at)),
-            Pixel::YUV420P | Pixel::YUVJ420P if direct => Ok(self.interleave_i420(src, tw, th, layout, at)),
+            Pixel::NV12 if direct => Ok(self.copy_semi_planar(src, tw, th, 1, Layout::Nv12(yuv), at)),
+            Pixel::P010LE if direct => Ok(self.copy_semi_planar(src, tw, th, 2, Layout::P010(yuv), at)),
+            Pixel::YUV420P | Pixel::YUVJ420P if direct => Ok(self.interleave_i420(src, tw, th, Layout::Nv12(yuv), at)),
+            Pixel::YUV420P10LE if direct => Ok(self.interleave_i420_10(src, tw, th, Layout::P010(yuv), at)),
             fmt => {
-                // Anything else (10-bit, 4:2:2, 4:4:4, RGB, or a size change):
-                // one swscale pass to NV12 at the target size.
+                // Anything else (4:2:2, 4:4:4, RGB, or a size change): one
+                // swscale pass at the target size, keeping 10-bit as 10-bit.
+                let deep = unsafe {
+                    let d = ff::av_pix_fmt_desc_get(fmt.into());
+                    !d.is_null() && (*d).comp[0].depth > 8
+                };
+                let (out_fmt, layout, bytes) = if deep { (Pixel::P010LE, Layout::P010(yuv), 2) } else { (Pixel::NV12, Layout::Nv12(yuv), 1) };
                 let key = (fmt, w, h, tw, th);
                 if self.scaler.as_ref().is_none_or(|(_, k)| *k != key) {
                     let flags = if th < h { scaling::Flags::AREA } else { scaling::Flags::BICUBIC };
-                    let ctx = scaling::Context::get(fmt, w, h, Pixel::NV12, tw, th, flags | scaling::Flags::ACCURATE_RND | scaling::Flags::FULL_CHR_H_INT)?;
+                    let ctx = scaling::Context::get(fmt, w, h, out_fmt, tw, th, flags | scaling::Flags::ACCURATE_RND | scaling::Flags::FULL_CHR_H_INT)?;
                     self.scaler = Some((ctx, key));
-                    self.nv12 = ffmpeg::frame::Video::new(Pixel::NV12, tw, th);
+                    self.nv12 = ffmpeg::frame::Video::new(out_fmt, tw, th);
                 }
                 let (ctx, _) = self.scaler.as_mut().expect("set above");
                 ctx.run(src, &mut self.nv12)?;
-                let nv12 = std::mem::replace(&mut self.nv12, ffmpeg::frame::Video::empty());
-                let out = self.copy_nv12(&nv12, tw, th, layout, at);
-                self.nv12 = nv12;
-                Ok(out)
+                let out = std::mem::replace(&mut self.nv12, ffmpeg::frame::Video::empty());
+                let frame = self.copy_semi_planar(&out, tw, th, bytes, layout, at);
+                self.nv12 = out;
+                Ok(frame)
             }
         }
     }
 
     fn copy_plane(&self, src: &[u8], src_stride: usize, row: usize, rows: usize) -> (FrameBuf, usize) {
         let mut out = self.pool.get(row * rows);
-        for y in 0..rows {
-            out[y * row..(y + 1) * row].copy_from_slice(&src[y * src_stride..y * src_stride + row]);
+        if src_stride == row {
+            out.copy_from_slice(&src[..row * rows]);
+        } else {
+            for y in 0..rows {
+                out[y * row..(y + 1) * row].copy_from_slice(&src[y * src_stride..y * src_stride + row]);
+            }
         }
         (out, row)
     }
 
-    fn copy_nv12(&self, f: &ffmpeg::frame::Video, w: u32, h: u32, layout: Layout, at: f64) -> VideoFrame {
-        let (y, ys) = self.copy_plane(f.data(0), f.stride(0), w as usize, h as usize);
-        let cw = w.div_ceil(2) as usize * 2;
+    /// NV12 (1 byte per sample) or P010 (2) as it is.
+    fn copy_semi_planar(&self, f: &ffmpeg::frame::Video, w: u32, h: u32, bytes: usize, layout: Layout, at: f64) -> VideoFrame {
+        let (y, ys) = self.copy_plane(f.data(0), f.stride(0), w as usize * bytes, h as usize);
+        let cw = w.div_ceil(2) as usize * 2 * bytes;
         let (uv, uvs) = self.copy_plane(f.data(1), f.stride(1), cw, h.div_ceil(2) as usize);
         VideoFrame { id: VideoFrame::next_id(), width: w, height: h, layout, planes: vec![y, uv], strides: vec![ys, uvs], at }
     }
@@ -409,6 +511,65 @@ impl Converter {
         }
         VideoFrame { id: VideoFrame::next_id(), width: w, height: h, layout, planes: vec![y, uv], strides: vec![ys, cw * 2], at }
     }
+
+    /// Planar 10-bit (values in the low bits) to P010 (high bits,
+    /// interleaved chroma), as software HEVC and AV1 decoders hand it out.
+    fn interleave_i420_10(&self, f: &ffmpeg::frame::Video, w: u32, h: u32, layout: Layout, at: f64) -> VideoFrame {
+        let up = |lo: u8, hi: u8| (u16::from_le_bytes([lo, hi]) << 6).to_le_bytes();
+        let (wb, hh) = (w as usize * 2, h as usize);
+        let mut y = self.pool.get(wb * hh);
+        let (src, ss) = (f.data(0), f.stride(0));
+        for row in 0..hh {
+            let s = &src[row * ss..row * ss + wb];
+            for (d, p) in y[row * wb..(row + 1) * wb].chunks_exact_mut(2).zip(s.chunks_exact(2)) {
+                d.copy_from_slice(&up(p[0], p[1]));
+            }
+        }
+        let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
+        let mut uv = self.pool.get(cw * 4 * ch);
+        let (u, v, us, vs) = (f.data(1), f.data(2), f.stride(1), f.stride(2));
+        for row in 0..ch {
+            let dst = &mut uv[row * cw * 4..(row + 1) * cw * 4];
+            let (ur, vr) = (&u[row * us..row * us + cw * 2], &v[row * vs..row * vs + cw * 2]);
+            for (i, px) in dst.chunks_exact_mut(4).enumerate() {
+                px[0..2].copy_from_slice(&up(ur[2 * i], ur[2 * i + 1]));
+                px[2..4].copy_from_slice(&up(vr[2 * i], vr[2 * i + 1]));
+            }
+        }
+        VideoFrame { id: VideoFrame::next_id(), width: w, height: h, layout, planes: vec![y, uv], strides: vec![wb, cw * 4], at }
+    }
+}
+
+/// The colour a decoded frame says it is in, with the usual guesses where
+/// the file doesn't say.
+fn yuv_of(f: &ffmpeg::frame::Video) -> Yuv {
+    use ffmpeg::chroma::Location;
+    use ffmpeg::color::{Primaries, Range, Space, TransferCharacteristic as Trc};
+    let jpeg = matches!(f.format(), Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ444P);
+    let transfer = match f.color_transfer_characteristic() {
+        Trc::SMPTE2084 => Transfer::Pq,
+        Trc::ARIB_STD_B67 => Transfer::Hlg,
+        _ => Transfer::Sdr,
+    };
+    let matrix = match f.color_space() {
+        Space::BT709 => Matrix::Bt709,
+        Space::BT2020NCL | Space::BT2020CL => Matrix::Bt2020,
+        Space::BT470BG | Space::SMPTE170M => Matrix::Bt601,
+        _ if transfer != Transfer::Sdr => Matrix::Bt2020,
+        _ if f.height() >= 720 => Matrix::Bt709,
+        _ => Matrix::Bt601,
+    };
+    let wide_gamut = match f.color_primaries() {
+        Primaries::BT2020 => true,
+        Primaries::Unspecified => transfer != Transfer::Sdr || matrix == Matrix::Bt2020,
+        _ => false,
+    };
+    let chroma_left = match f.chroma_location() {
+        Location::Center | Location::Top | Location::Bottom => false,
+        Location::Unspecified => !jpeg,
+        _ => true,
+    };
+    Yuv { full_range: matches!(f.color_range(), Range::JPEG) || jpeg, matrix, transfer, wide_gamut, chroma_left }
 }
 
 // ---- the worker ---------------------------------------------------------------------
@@ -416,6 +577,7 @@ impl Converter {
 struct Worker<E: FnMut(Output) -> bool> {
     emit: E,
     max_fps: f64,
+    queue: Arc<FrameQueue>,
     hw: Option<HwDevice>,
     hw_tried: bool,
     /// Files whose hardware decode failed; they use software from then on.
@@ -429,7 +591,7 @@ struct Worker<E: FnMut(Output) -> bool> {
 }
 
 /// Frames decoded ahead of the one on screen, to ride out slow frames.
-const LOOKAHEAD: usize = 3;
+const LOOKAHEAD: usize = 5;
 
 /// Stops the sound when playback ends, however it ends.
 struct SoundGuard {
@@ -450,11 +612,12 @@ impl Drop for SoundGuard {
 const OPEN_FILES: usize = 2;
 
 impl<E: FnMut(Output) -> bool> Worker<E> {
-    fn new(max_height: u32, max_fps: f64, emit: E) -> Self {
+    fn new(max_height: u32, max_fps: f64, queue: Arc<FrameQueue>, emit: E) -> Self {
         super::init();
         Self {
             emit,
             max_fps,
+            queue,
             hw: None,
             hw_tried: false,
             sw_only: Default::default(),
@@ -569,11 +732,13 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
         }
     }
 
-    /// Real-time playback. A small queue of frames is decoded ahead while
-    /// waiting for each one's due time, so a frame that is slow to decode
-    /// (a keyframe in 4K footage, say) doesn't stall the picture; frames
-    /// that would show late are dropped before conversion. Sound, when
-    /// asked for, is mixed on its own thread against the same clock.
+    /// Real-time playback. Frames are decoded a few ahead into the shared
+    /// [`FrameQueue`], each with the moment it is due, and the UI takes them
+    /// as it draws. A frame that is slow to decode (a keyframe in 4K footage,
+    /// say) is covered by the ones already queued; frames that would show
+    /// late, or more often than the screen refreshes, are dropped before
+    /// conversion. Sound, when asked for, is mixed on its own thread against
+    /// the same clock.
     fn play(
         &mut self,
         segments: Arc<Vec<Segment>>,
@@ -584,20 +749,26 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
         next: &mut Option<Request>,
     ) -> bool {
         self.forget_unused(&segments);
+        self.queue.start(token);
+        // Whatever ends playback, queued frames are not shown afterwards.
+        struct ClearOnExit(Arc<FrameQueue>);
+        impl Drop for ClearOnExit {
+            fn drop(&mut self) {
+                self.0.clear();
+            }
+        }
+        let _clear = ClearOnExit(self.queue.clone());
         // The clock starts once the first frame is ready (opening and seeking
         // a file can take a while), plus a short pre-roll so the first sound
         // is out on time too.
-        let clock = std::cell::Cell::new(Instant::now() + Duration::from_secs(3600));
+        let mut clock: Option<Instant> = None;
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut _sound = SoundGuard { cancel: cancel.clone(), out: None };
         let mut audio = audio;
-        let due = |at: f64| clock.get() + Duration::from_secs_f64((at - from).max(0.0));
-        let min_gap = 1.0 / self.max_fps.max(1.0);
+        let due = |clock: Instant, at: f64| clock + Duration::from_secs_f64((at - from).max(0.0));
         let mut seg_i = segments.iter().position(|s| s.start + s.len() > from);
         let mut positioned = false;
         let mut last_queued = f64::NEG_INFINITY;
-        let mut last_wall = Instant::now();
-        let mut ahead: std::collections::VecDeque<VideoFrame> = std::collections::VecDeque::with_capacity(LOOKAHEAD);
         let mut finished = seg_i.is_none();
 
         loop {
@@ -608,29 +779,30 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
             if next.is_some() {
                 return true;
             }
-            // Decode ahead while the head frame isn't due yet.
-            while !finished && ahead.len() < LOOKAHEAD {
-                if let Some(h) = ahead.front()
-                    && Instant::now() + Duration::from_millis(3) >= due(h.at) {
-                        break;
-                    }
+            let now = Instant::now();
+            // Keep about as many frames as the screen can show: converting
+            // more is wasted work. The gap is three quarters of a refresh, so
+            // a 125 fps clip on a 60 Hz screen keeps every other frame (a
+            // full 1/60 s gap kept every third: 42 fps) and 60 fps keeps all.
+            let min_gap = (display_interval() * 0.75).max(1.0 / self.max_fps.max(1.0));
+            if !finished && self.queue.waiting(now) < LOOKAHEAD {
                 let Some(i) = seg_i else {
                     finished = true;
-                    break;
+                    continue;
                 };
                 let seg = segments[i].clone();
                 if !positioned {
                     positioned = true;
                     let src_from = seg.in_s + (from - seg.start).max(0.0) * seg.speed;
-                    let first = ahead.is_empty() && last_queued == f64::NEG_INFINITY;
                     match self.decode_at(&seg.path, src_from, from.max(seg.start), rx, next) {
                         Ok(Some(f)) => {
+                            let c = *clock.get_or_insert_with(|| {
+                                let c = Instant::now() + Duration::from_millis(60);
+                                self.start_sound(audio.take(), &segments, from, c, &cancel, &mut _sound);
+                                c
+                            });
                             last_queued = f.at;
-                            ahead.push_back(f);
-                            if first {
-                                clock.set(Instant::now() + Duration::from_millis(60));
-                                self.start_sound(audio.take(), &segments, from, clock.get(), &cancel, &mut _sound);
-                            }
+                            self.queue.push(due(c, f.at), f);
                         }
                         Ok(None) if next.is_some() => return true,
                         Ok(None) => {}
@@ -652,47 +824,31 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
                 };
                 let at = seg.start + (src_t - seg.in_s) / seg.speed;
                 if at - last_queued < min_gap - 1e-4 {
-                    continue; // faster than the display can show
+                    continue; // faster than the screen can show
                 }
-                let now = Instant::now();
-                if now > due(at) + Duration::from_millis(40) && now.duration_since(last_wall) < Duration::from_millis(200) {
+                let Some(c) = clock else { continue };
+                if Instant::now() > due(c, at) + Duration::from_millis(20) {
                     continue; // would be late: skip it without converting
                 }
                 match self.conv.convert(&raw, at) {
                     Ok(f) => {
                         last_queued = at;
-                        ahead.push_back(f);
+                        self.queue.push(due(c, at), f);
                     }
                     Err(e) => return (self.emit)(Output::Error { token, message: e.to_string() }),
                 }
-            }
-            let Some(frame) = ahead.pop_front() else {
-                if finished {
-                    break;
-                }
-                continue;
-            };
-            // Late and something newer is ready: drop this one.
-            if Instant::now() > due(frame.at) + Duration::from_millis(40) && !ahead.is_empty() && last_wall.elapsed() < Duration::from_millis(200) {
                 continue;
             }
-            // Wait for its time in short steps, so a new request is noticed.
-            let when = due(frame.at);
-            while Instant::now() < when {
-                if next.is_none() {
-                    match rx.recv_timeout((when - Instant::now()).min(Duration::from_millis(8))) {
-                        Ok(r) => *next = Some(r),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
-                    }
-                }
-                if next.is_some() {
-                    return true;
-                }
+            // Everything decoded: done once the last frame has had its turn.
+            if finished && self.queue.last_due().is_none_or(|d| now > d + Duration::from_secs_f64(display_interval() * 2.0)) {
+                break;
             }
-            last_wall = Instant::now();
-            if !(self.emit)(Output::Frame { token, frame: Arc::new(frame) }) {
-                return false;
+            // Queue full (or done and draining): wait a little, noticing new
+            // requests at once.
+            match rx.recv_timeout(Duration::from_millis(3)) {
+                Ok(r) => *next = Some(r),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
             }
         }
         (self.emit)(Output::Ended { token })

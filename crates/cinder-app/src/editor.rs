@@ -223,6 +223,16 @@ impl EditorState {
     /// Advance the playhead with the playback clock (called every display
     /// frame while playing), and keep it in view.
     pub fn tick(&mut self, now: Instant) {
+        if let (Some(token), Some(p)) = (self.playing, &self.previewer)
+            && let Some((due, frame)) = p.0.queue().take(token, player::present_by(now))
+        {
+            // The first frame starts the clock (and the sound starts with
+            // it); later frames only change the picture.
+            if self.play_clock.is_none() {
+                self.play_clock = Some((due, frame.at));
+            }
+            self.frame = Some(frame);
+        }
         if self.playing.is_some()
             && let Some((at, t0)) = self.play_clock {
                 let t = t0 + now.saturating_duration_since(at).as_secs_f64();
@@ -661,16 +671,9 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         }
         EdMsg::Preview(out) => {
             match out {
+                // Playback frames come through the queue (see `tick`).
                 player::Output::Frame { token, frame } => {
-                    if e.playing == Some(token) {
-                        // The first frame starts the clock (and the sound
-                        // starts with it); later frames only change the picture.
-                        if e.play_clock.is_none() {
-                            e.play_clock = Some((Instant::now(), frame.at));
-                            e.playhead = frame.at;
-                        }
-                        e.frame = Some(frame);
-                    } else if token == e.token && e.playing.is_none() {
+                    if token == e.token && e.playing.is_none() {
                         e.frame = Some(frame);
                     }
                 }
@@ -1273,7 +1276,7 @@ fn previewer_stream(max_height: u32) -> impl iced::futures::Stream<Item = EdMsg>
         // Two frames in flight at most: the queue between the decoder and
         // the UI stays tiny however fast the decoder is.
         let (tx, mut rx) = tokio::sync::mpsc::channel::<player::Output>(2);
-        let previewer = player::Previewer::spawn(max_height, 60.0, move |o| tx.blocking_send(o).is_ok());
+        let previewer = player::Previewer::spawn(max_height, 240.0, move |o| tx.blocking_send(o).is_ok());
         let _ = out.send(EdMsg::PreviewerReady(PreviewerHandle(Arc::new(previewer)))).await;
         while let Some(o) = rx.recv().await {
             if out.send(EdMsg::Preview(o)).await.is_err() {

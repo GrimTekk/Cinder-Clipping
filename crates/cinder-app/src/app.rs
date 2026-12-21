@@ -573,6 +573,8 @@ pub struct Cinder {
     pub drawers: std::collections::BTreeMap<Drawer, Animation<bool>>,
     pub now: Instant,
     last_frame: Instant,
+    /// Seconds between screen refreshes, averaged over frame ticks.
+    refresh_dt: f64,
 
     pub engine: Option<EngineHandle>,
     pub status: EngineStatus,
@@ -707,6 +709,7 @@ impl Cinder {
             drawers: Default::default(),
             now,
             last_frame: now,
+            refresh_dt: 0.0,
             engine: None,
             status: EngineStatus::default(),
             meters: Vec::new(),
@@ -1142,6 +1145,12 @@ impl Cinder {
                 }
             }
             Message::Frame(now) => {
+                let raw_dt = (now - self.last_frame).as_secs_f64();
+                // Ticks come once per screen refresh; players pace to it.
+                if (0.002..0.05).contains(&raw_dt) {
+                    self.refresh_dt = if self.refresh_dt > 0.0 { self.refresh_dt * 0.95 + raw_dt * 0.05 } else { raw_dt };
+                    cinder_engine::media::player::set_display_refresh(1.0 / self.refresh_dt);
+                }
                 let dt = (now - self.last_frame).as_secs_f32().min(0.1);
                 self.last_frame = now;
                 self.now = now;

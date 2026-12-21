@@ -122,12 +122,54 @@ impl Drop for FrameBuf {
 pub enum Layout {
     /// One plane, 4 bytes per pixel, B G R then padding (alpha ignored).
     Bgrx,
-    /// Two planes: full-size luma, then half-size interleaved U/V.
-    Nv12 { full_range: bool, bt709: bool },
+    /// Two planes: full-size 8-bit luma, then half-size interleaved U/V.
+    Nv12(Yuv),
+    /// Like NV12 with 16-bit little-endian samples, the value in the top
+    /// bits (10-bit video as decoders hand it out).
+    P010(Yuv),
+}
+
+/// How a YUV frame's numbers turn into colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Yuv {
+    /// Full (0-255) rather than limited (16-235) range.
+    pub full_range: bool,
+    pub matrix: Matrix,
+    pub transfer: Transfer,
+    /// BT.2020 primaries (a wider gamut than the screen's BT.709/sRGB).
+    pub wide_gamut: bool,
+    /// Chroma samples sit on the left luma sample of each pair (MPEG-2,
+    /// H.264, HEVC and AV1 default) rather than between the two.
+    pub chroma_left: bool,
+}
+
+impl Yuv {
+    /// Standard-range BT.709 SDR with left-sited chroma: what nearly every
+    /// HD file is.
+    pub const HD: Yuv = Yuv { full_range: false, matrix: Matrix::Bt709, transfer: Transfer::Sdr, wide_gamut: false, chroma_left: true };
+}
+
+/// The YUV to RGB matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Matrix {
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
+/// How the RGB values map to light.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transfer {
+    /// Ordinary video gamma (BT.709, sRGB, BT.2020 SDR).
+    Sdr,
+    /// HDR10 (SMPTE ST 2084).
+    Pq,
+    /// Hybrid log-gamma HDR.
+    Hlg,
 }
 
 /// A frame ready to be drawn by the GPU: either straight from the screen
-/// (BGRx) or from a decoder (NV12). The UI uploads it into textures it
+/// (BGRx) or from a decoder (NV12 or P010). The UI uploads it into textures it
 /// reuses, so frames are cheap to pass around behind an `Arc`.
 pub struct VideoFrame {
     /// Unique per frame, so a renderer can skip re-uploading the same one.
@@ -135,7 +177,7 @@ pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     pub layout: Layout,
-    /// Plane 0 (BGRx or Y) and, for NV12, plane 1 (UV).
+    /// Plane 0 (BGRx or Y) and, for NV12 and P010, plane 1 (UV).
     pub planes: Vec<FrameBuf>,
     /// Bytes per row of each plane.
     pub strides: Vec<usize>,

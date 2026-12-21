@@ -94,33 +94,37 @@ fn renders_a_timeline() {
     let previewer = player::Previewer::spawn(1080, 60.0, move |o| tx.send(o).is_ok());
     let started = std::time::Instant::now();
     previewer.send(player::Request::Play { segments: segs.clone(), from: 2.5, token: 7, audio: None });
+    // Frames wait in the queue; take them as a 60 Hz screen would.
     let mut seen = Vec::new();
     loop {
-        match rx.recv_timeout(std::time::Duration::from_secs(10)).expect("previewer output") {
-            player::Output::Frame { token, frame } => {
-                assert_eq!(token, 7);
-                // Each source at its own native size (320x180 and 160x120), as NV12.
-                let (w, h) = (frame.width as usize, frame.height as usize);
-                assert!(matches!((w, h), (320, 180) | (160, 120)), "{w}x{h}");
-                assert!(matches!(frame.layout, cinder_engine::media::frame::Layout::Nv12 { .. }));
-                assert_eq!(frame.planes.len(), 2);
-                assert_eq!(frame.planes[0].len(), w * h);
-                assert_eq!(frame.planes[1].len(), w * h / 2);
-                seen.push(frame.at);
-            }
-            player::Output::Ended { token } => {
+        let now = std::time::Instant::now();
+        if let Some((_, frame)) = previewer.queue().take(7, player::present_by(now)) {
+            // Each source at its own native size (320x180 and 160x120), as NV12.
+            let (w, h) = (frame.width as usize, frame.height as usize);
+            assert!(matches!((w, h), (320, 180) | (160, 120)), "{w}x{h}");
+            assert!(matches!(frame.layout, cinder_engine::media::frame::Layout::Nv12(_)));
+            assert_eq!(frame.planes.len(), 2);
+            assert_eq!(frame.planes[0].len(), w * h);
+            assert_eq!(frame.planes[1].len(), w * h / 2);
+            seen.push(frame.at);
+        }
+        match rx.recv_timeout(std::time::Duration::from_micros(16_667)) {
+            Ok(player::Output::Ended { token }) => {
                 assert_eq!(token, 7);
                 break;
             }
-            other => panic!("unexpected {other:?}"),
+            Ok(other) => panic!("unexpected {other:?}"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(e) => panic!("{e}"),
         }
+        assert!(started.elapsed().as_secs() < 10, "playback never ended");
     }
     let took = started.elapsed().as_secs_f64();
     assert!(seen.windows(2).all(|w| w[1] > w[0]), "{seen:?}");
     assert!(seen.first().unwrap() - 2.5 < 0.1 && *seen.last().unwrap() > 3.8, "{seen:?}");
     assert!((1.2..2.5).contains(&took), "played 1.5 s in {took}");
-    // 120 fps footage at 2x is shown at the 60 fps display cap, then the
-    // 30 fps file frame by frame: well beyond the old 30 fps preview.
+    // 120 fps footage at 2x is shown at the screen's 60 Hz, then the 30 fps
+    // file frame by frame: well beyond the old 30 fps preview.
     assert!(seen.len() >= 45, "only {} frames", seen.len());
 
     // Seeking shows the exact frame, forward and back, from the open decoder.

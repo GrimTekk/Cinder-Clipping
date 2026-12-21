@@ -7,16 +7,20 @@
 //!   the previous picture stays on screen until the next one is fully
 //!   uploaded (so there is never a blank or flickering frame), and a frame
 //!   that is already uploaded is not uploaded again.
-//! - **Colour conversion on the GPU.** Decoded video arrives as NV12 (the
-//!   decoder's native layout, half the size of RGBA) and is converted with
-//!   the right matrix (BT.709 or BT.601, limited or full range) in the
-//!   shader, with bilinear filtering at display resolution. Screen captures
-//!   arrive as BGRx and are drawn as is.
+//! - **Colour conversion on the GPU.** Decoded video arrives as NV12 or
+//!   P010 (the decoder's native layouts, 8 or 10 bits, half the size of RGBA)
+//!   and is converted in the shader with the file's own range, matrix
+//!   (BT.601, BT.709, BT.2020) and chroma position. BT.2020 colour is mapped
+//!   into the screen's gamut and HDR (PQ, HLG) is tone-mapped with the same
+//!   curve as saved files. Screen captures arrive as BGRx and are drawn as is.
+//! - **Scaled like a video player.** Shrunk pictures are averaged over each
+//!   pixel's whole footprint (no shimmering HUD text); enlarged ones use
+//!   Catmull-Rom, which stays sharper than bilinear.
 //! - **Freed when hidden.** A surface's textures are released at the end of
 //!   the first frame in which it is not drawn, so a tab that isn't showing
 //!   holds no GPU memory.
 
-use cinder_engine::media::frame::{Layout, VideoFrame};
+use cinder_engine::media::frame::{Layout, Matrix, Transfer, VideoFrame, Yuv};
 use iced::mouse;
 use iced::widget::shader::{self, Viewport};
 use iced::wgpu;
@@ -80,7 +84,7 @@ struct Slot {
 
 pub struct Pipeline {
     bgrx: wgpu::RenderPipeline,
-    nv12: wgpu::RenderPipeline,
+    yuv: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// Stand-in second plane for single-plane (BGRx) frames.
@@ -92,8 +96,17 @@ pub struct Pipeline {
 const SHADER: &str = r#"
 struct Params {
     scale: vec2<f32>,
+    // Where chroma samples really sit, in chroma texture coordinates.
+    chroma_shift: vec2<f32>,
+    // Luma black and gain, chroma centre and gain, in the texture's units.
+    range: vec4<f32>,
+    // R from V, G from U, G from V, B from U.
+    coef: vec4<f32>,
     flags: u32,
-    _pad: u32,
+    // Tone-mapping shoulder: the peak in shoulder units, squared.
+    white2: f32,
+    _pad0: u32,
+    _pad1: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -117,14 +130,23 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
     return out;
 }
 
-const FULL_RANGE: u32 = 1u;
-const BT709: u32 = 2u;
 const SRGB_OUT: u32 = 4u;
+// Planes hold 16-bit samples split over two 8-bit channels (P010).
+const PACKED16: u32 = 8u;
+const PQ: u32 = 16u;
+const HLG: u32 = 32u;
+const WIDE_GAMUT: u32 = 64u;
 
 fn to_linear(c: vec3<f32>) -> vec3<f32> {
     let lo = c / 12.92;
     let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
     return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+fn to_srgb(l: vec3<f32>) -> vec3<f32> {
+    let lo = l * 12.92;
+    let hi = 1.055 * pow(l, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(hi, lo, l <= vec3<f32>(0.0031308));
 }
 
 fn finish(rgb: vec3<f32>) -> vec4<f32> {
@@ -136,47 +158,201 @@ fn finish(rgb: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(c, 1.0);
 }
 
-// Shown smaller than its size (a 4K frame in a small viewer), one bilinear
-// tap per pixel skips texels and shimmers. Average four taps spread over
-// the pixel's footprint instead; when shown at size or larger the spread is
-// zero and this is plain bilinear.
-fn spread(uv: vec2<f32>, size: vec2<f32>) -> mat2x2<f32> {
-    let dx = dpdx(uv);
-    let dy = dpdy(uv);
-    let texels = max(length(dx * size), length(dy * size));
-    let k = clamp(texels - 1.0, 0.0, 1.0);
-    return mat2x2<f32>(dx * k, dy * k);
+// ---- scaling --------------------------------------------------------------
+
+fn tap(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(t, smp, uv, 0.0);
 }
 
-fn sample4(t: texture_2d<f32>, uv: vec2<f32>, m: mat2x2<f32>) -> vec4<f32> {
-    // A rotated grid: four taps, no two on a row or column.
-    let a = m * vec2<f32>(0.125, 0.375);
-    let b = m * vec2<f32>(-0.375, 0.125);
-    return 0.25 * (textureSample(t, smp, uv + a) + textureSample(t, smp, uv - a) + textureSample(t, smp, uv + b) + textureSample(t, smp, uv - b));
+// Catmull-Rom from nine bilinear taps: sharper than bilinear when the
+// picture is enlarged, and exact at 1:1.
+fn catmull_rom(t: texture_2d<f32>, uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+    let p = uv * size;
+    let c = floor(p - 0.5) + 0.5;
+    let f = p - c;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let t0 = (c - 1.0) / size;
+    let t3 = (c + 2.0) / size;
+    let t12 = (c + w2 / w12) / size;
+    var r = (tap(t, vec2<f32>(t0.x, t0.y)) * w0.x + tap(t, vec2<f32>(t12.x, t0.y)) * w12.x + tap(t, vec2<f32>(t3.x, t0.y)) * w3.x) * w0.y;
+    r += (tap(t, vec2<f32>(t0.x, t12.y)) * w0.x + tap(t, vec2<f32>(t12.x, t12.y)) * w12.x + tap(t, vec2<f32>(t3.x, t12.y)) * w3.x) * w12.y;
+    r += (tap(t, vec2<f32>(t0.x, t3.y)) * w0.x + tap(t, vec2<f32>(t12.x, t3.y)) * w12.x + tap(t, vec2<f32>(t3.x, t3.y)) * w3.x) * w3.y;
+    return r;
+}
+
+// Lanczos-2's weight at `x` (in output pixels from the centre).
+fn cr(x: f32) -> f32 {
+    let a = abs(x);
+    if (a < 1e-4) {
+        return 1.0;
+    }
+    if (a >= 2.0) {
+        return 0.0;
+    }
+    let p = 3.14159265 * a;
+    return 2.0 * sin(p) * sin(p * 0.5) / (p * p);
+}
+
+// Shrunk: Catmull-Rom stretched to the output's pixel size, like a video
+// player's downscaler. Every texel under the kernel is reached (taps at most
+// about a texel apart, each a bilinear average), so fine detail like HUD
+// text neither shimmers nor goes soft. The tap count is capped for small
+// GPUs; past that the taps spread a little further apart.
+fn shrink(t: texture_2d<f32>, uv: vec2<f32>, size: vec2<f32>, foot: vec2<f32>) -> vec4<f32> {
+    let radius = 2.0 * foot;
+    // Mild shrinking: weigh the texels themselves. Bilinear taps would add
+    // a texel's worth of blur, which is a lot next to a small footprint.
+    if (max(radius.x, radius.y) <= 5.0) {
+        let p = uv * size - 0.5;
+        let lo = vec2<i32>(floor(p - radius)) + 1;
+        let hi = vec2<i32>(floor(p + radius));
+        let top = vec2<i32>(size) - 1;
+        var sum = vec4<f32>(0.0);
+        var total = 0.0;
+        for (var y = lo.y; y <= hi.y; y++) {
+            let wy = cr((f32(y) - p.y) / foot.y);
+            for (var x = lo.x; x <= hi.x; x++) {
+                let w = cr((f32(x) - p.x) / foot.x) * wy;
+                sum += textureLoad(t, clamp(vec2<i32>(x, y), vec2<i32>(0), top), 0) * w;
+                total += w;
+            }
+        }
+        return sum / total;
+    }
+    let n = clamp(vec2<i32>(ceil(2.0 * radius)), vec2<i32>(4), vec2<i32>(8));
+    let step = 2.0 * radius / vec2<f32>(n);
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var j = 0; j < n.y; j++) {
+        let oy = -radius.y + step.y * (f32(j) + 0.5);
+        let wy = cr(oy / foot.y);
+        for (var i = 0; i < n.x; i++) {
+            let ox = -radius.x + step.x * (f32(i) + 0.5);
+            let w = cr(ox / foot.x) * wy;
+            sum += tap(t, uv + vec2<f32>(ox, oy) / size) * w;
+            total += w;
+        }
+    }
+    return sum / total;
+}
+
+// One plane, filtered for the size it is drawn at. `d` is the screen-space
+// change of uv along x (xy) and y (zw).
+fn plane(t: texture_2d<f32>, uv: vec2<f32>, d: vec4<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(t));
+    let foot = max(abs(d.xy), abs(d.zw)) * size;
+    if (max(foot.x, foot.y) > 1.01) {
+        return shrink(t, uv, size, max(foot, vec2<f32>(1.0)));
+    }
+    return catmull_rom(t, uv, size);
+}
+
+// ---- colour -----------------------------------------------------------------
+
+fn pq_to_nits(e: vec3<f32>) -> vec3<f32> {
+    let m1 = 2610.0 / 16384.0;
+    let m2 = 2523.0 / 4096.0 * 128.0;
+    let c1 = 3424.0 / 4096.0;
+    let c2 = 2413.0 / 4096.0 * 32.0;
+    let c3 = 2392.0 / 4096.0 * 32.0;
+    let p = pow(clamp(e, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / m2));
+    return 10000.0 * pow(max(p - c1, vec3<f32>(0.0)) / (c2 - c3 * p), vec3<f32>(1.0 / m1));
+}
+
+fn hlg_to_nits(e: vec3<f32>) -> vec3<f32> {
+    let a = 0.17883277;
+    let b = 0.28466892;
+    let c = 0.55991073;
+    let x = clamp(e, vec3<f32>(0.0), vec3<f32>(1.0));
+    let scene = select(exp((x - c) / a) + b, x * x / 3.0, x <= vec3<f32>(0.5)) / 12.0;
+    // The reference 1000-nit display: system gamma 1.2 on scene luminance.
+    let ys = max(dot(scene, vec3<f32>(0.2627, 0.6780, 0.0593)), 1e-6);
+    return 1000.0 * pow(ys, 0.2) * scene;
+}
+
+fn bt2020_to_709(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(c, vec3<f32>(1.6605, -0.5876, -0.0728)),
+        dot(c, vec3<f32>(-0.1246, 1.1329, -0.0083)),
+        dot(c, vec3<f32>(-0.0182, -0.1006, 1.1187)),
+    );
+}
+
+// Light relative to SDR white (1.0 = 203 nits) to SDR: below 80 % it passes
+// unchanged, above it an extended Reinhard shoulder on the largest channel
+// takes the peak to white, keeping hues. The same curve as media::color.
+fn tone_map(l: vec3<f32>) -> vec3<f32> {
+    let knee = 0.8;
+    let c = max(l, vec3<f32>(0.0));
+    let m = max(c.r, max(c.g, c.b));
+    if (m <= knee) {
+        return c;
+    }
+    let x = (m - knee) / (1.0 - knee);
+    let s = knee + (1.0 - knee) * min(x * (1.0 + x / params.white2) / (1.0 + x), 1.0);
+    return c * (s / m);
+}
+
+fn yuv_to_rgb(y: f32, u: f32, v: f32) -> vec3<f32> {
+    let k = params.coef;
+    return vec3<f32>(y + k.x * v, y - k.y * u - k.z * v, y + k.w * u);
+}
+
+// Video RGB to the screen's (gamma-encoded BT.709 / sRGB).
+fn to_screen(rgb: vec3<f32>) -> vec3<f32> {
+    let flags = params.flags;
+    if ((flags & (PQ | HLG)) != 0u) {
+        var nits: vec3<f32>;
+        if ((flags & PQ) != 0u) {
+            nits = pq_to_nits(rgb);
+        } else {
+            nits = hlg_to_nits(rgb);
+        }
+        var l = nits / 203.0;
+        if ((flags & WIDE_GAMUT) != 0u) {
+            l = bt2020_to_709(l);
+        }
+        return to_srgb(clamp(tone_map(l), vec3<f32>(0.0), vec3<f32>(1.0)));
+    }
+    if ((flags & WIDE_GAMUT) != 0u) {
+        // BT.2020 SDR: into light, into the smaller gamut, and back.
+        let l = bt2020_to_709(pow(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.4)));
+        return pow(clamp(l, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.4));
+    }
+    return rgb;
 }
 
 @fragment
 fn fs_bgrx(in: VsOut) -> @location(0) vec4<f32> {
-    let m = spread(in.uv, vec2<f32>(textureDimensions(plane0)));
-    return finish(sample4(plane0, in.uv, m).rgb);
+    let d = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
+    return finish(plane(plane0, in.uv, d).rgb);
 }
 
 @fragment
-fn fs_nv12(in: VsOut) -> @location(0) vec4<f32> {
-    let m = spread(in.uv, vec2<f32>(textureDimensions(plane0)));
-    var y = sample4(plane0, in.uv, m).r;
-    var uv = sample4(plane1, in.uv, m).rg - vec2<f32>(0.5);
-    if ((params.flags & FULL_RANGE) == 0u) {
-        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-        uv = uv * (255.0 / 224.0);
-    }
-    var rgb: vec3<f32>;
-    if ((params.flags & BT709) != 0u) {
-        rgb = vec3<f32>(y + 1.5748 * uv.y, y - 0.1873 * uv.x - 0.4681 * uv.y, y + 1.8556 * uv.x);
+fn fs_yuv(in: VsOut) -> @location(0) vec4<f32> {
+    let d = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
+    let ys = plane(plane0, in.uv, d);
+    let cs = plane(plane1, in.uv + params.chroma_shift, d);
+    var y: f32;
+    var u: f32;
+    var v: f32;
+    if ((params.flags & PACKED16) != 0u) {
+        // Low byte, high byte: (lo * 255 + hi * 255 * 256) / 65535.
+        let k = vec2<f32>(255.0, 65280.0) / 65535.0;
+        y = dot(ys.rg, k);
+        u = dot(cs.rg, k);
+        v = dot(cs.ba, k);
     } else {
-        rgb = vec3<f32>(y + 1.402 * uv.y, y - 0.344136 * uv.x - 0.714136 * uv.y, y + 1.772 * uv.x);
+        y = ys.r;
+        u = cs.r;
+        v = cs.g;
     }
-    return finish(rgb);
+    let r = params.range;
+    return finish(to_screen(yuv_to_rgb((y - r.x) * r.y, (u - r.z) * r.w, (v - r.z) * r.w)));
 }
 "#;
 
@@ -248,7 +424,7 @@ impl shader::Pipeline for Pipeline {
         );
         Self {
             bgrx: make("fs_bgrx"),
-            nv12: make("fs_nv12"),
+            yuv: make("fs_yuv"),
             layout,
             sampler,
             blank: blank_tex.create_view(&Default::default()),
@@ -263,12 +439,88 @@ impl shader::Pipeline for Pipeline {
     }
 }
 
-/// Texture formats and sizes for each plane of a layout.
+/// Texture formats and sizes for each plane of a layout. P010's 16-bit
+/// samples go in as byte pairs (low, high) in 8-bit channels: filtering is
+/// linear, so filtering the two bytes apart and joining them in the shader
+/// is exact, and 8-bit formats need no optional GPU feature.
 fn planes_of(layout: Layout, w: u32, h: u32) -> Vec<(wgpu::TextureFormat, u32, u32, u32)> {
+    use wgpu::TextureFormat as F;
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     match layout {
-        Layout::Bgrx => vec![(wgpu::TextureFormat::Bgra8Unorm, w, h, 4)],
-        Layout::Nv12 { .. } => vec![(wgpu::TextureFormat::R8Unorm, w, h, 1), (wgpu::TextureFormat::Rg8Unorm, w.div_ceil(2), h.div_ceil(2), 2)],
+        Layout::Bgrx => vec![(F::Bgra8Unorm, w, h, 4)],
+        Layout::Nv12(_) => vec![(F::R8Unorm, w, h, 1), (F::Rg8Unorm, cw, ch, 2)],
+        Layout::P010(_) => vec![(F::Rg8Unorm, w, h, 2), (F::Rgba8Unorm, cw, ch, 4)],
     }
+}
+
+const SRGB_OUT: u32 = 4;
+const PACKED16: u32 = 8;
+const PQ: u32 = 16;
+const HLG: u32 = 32;
+const WIDE_GAMUT: u32 = 64;
+
+/// HDR highlights are rolled off towards this brightness, as in the live
+/// preview (files rarely say what they were mastered for).
+const HDR_PEAK_NITS: f32 = cinder_engine::media::color::PREVIEW_PEAK_NITS;
+
+/// The shader's parameters for one frame drawn with `scale`.
+fn params(f: &VideoFrame, scale: [f32; 2], srgb: bool) -> [u8; 64] {
+    let mut flags = if srgb { SRGB_OUT } else { 0 };
+    let (mut shift, mut range, mut coef) = ([0.0f32; 2], [0.0f32, 1.0, 0.0, 1.0], [0.0f32; 4]);
+    if let Layout::Nv12(c) | Layout::P010(c) = f.layout {
+        let deep = matches!(f.layout, Layout::P010(_));
+        if deep {
+            flags |= PACKED16;
+        }
+        flags |= match c.transfer {
+            Transfer::Sdr => 0,
+            Transfer::Pq => PQ,
+            Transfer::Hlg => HLG,
+        };
+        if c.wide_gamut {
+            flags |= WIDE_GAMUT;
+        }
+        range = yuv_range(c, deep);
+        coef = yuv_coefficients(c.matrix);
+        if c.chroma_left {
+            // The chroma sample sits on the left luma sample of its pair, a
+            // quarter of a chroma texel left of where the texture puts it.
+            shift[0] = 0.25 / f.width.div_ceil(2).max(1) as f32;
+        }
+    }
+    let sdr = cinder_engine::media::color::SDR_WHITE_NITS;
+    let white = (HDR_PEAK_NITS.max(sdr) / sdr - 0.8) / 0.2;
+    let mut b = [0u8; 64];
+    let mut put = |i: usize, v: [u8; 4]| b[i * 4..i * 4 + 4].copy_from_slice(&v);
+    for (i, v) in [scale[0], scale[1], shift[0], shift[1]].into_iter().chain(range).chain(coef).enumerate() {
+        put(i, v.to_le_bytes());
+    }
+    put(12, flags.to_le_bytes());
+    put(13, (white * white).to_le_bytes());
+    b
+}
+
+/// Luma black and gain, chroma centre and gain, in the units the shader
+/// reads samples in (8-bit: n / 255; P010: n * 64 / 65535).
+fn yuv_range(c: Yuv, deep: bool) -> [f32; 4] {
+    if deep {
+        let u = |code: f32| code * 64.0 / 65535.0;
+        if c.full_range { [0.0, 1.0 / u(1023.0), u(512.0), 1.0 / u(1023.0)] } else { [u(64.0), 1.0 / u(876.0), u(512.0), 1.0 / u(896.0)] }
+    } else {
+        let u = |code: f32| code / 255.0;
+        if c.full_range { [0.0, 1.0, u(128.0), 1.0] } else { [u(16.0), 1.0 / u(219.0), u(128.0), 1.0 / u(224.0)] }
+    }
+}
+
+/// R from V, G from U, G from V, B from U for a matrix's Kr and Kb.
+fn yuv_coefficients(m: Matrix) -> [f32; 4] {
+    let (kr, kb) = match m {
+        Matrix::Bt601 => (0.299f32, 0.114f32),
+        Matrix::Bt709 => (0.2126, 0.0722),
+        Matrix::Bt2020 => (0.2627, 0.0593),
+    };
+    let kg = 1.0 - kr - kb;
+    [2.0 * (1.0 - kr), 2.0 * kb * (1.0 - kb) / kg, 2.0 * kr * (1.0 - kr) / kg, 2.0 * (1.0 - kb)]
 }
 
 impl Pipeline {
@@ -293,7 +545,7 @@ impl Pipeline {
             let views: Vec<wgpu::TextureView> = planes.iter().map(|t| t.create_view(&Default::default())).collect();
             let uniform = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cinder video params"),
-                size: 16,
+                size: 64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -342,25 +594,15 @@ impl shader::Primitive for Primitive {
             slot.frame_id = f.id;
         }
         let scale = fit_scale(f.width, f.height, bounds);
-        let flags: u32 = match f.layout {
-            Layout::Bgrx => 0,
-            Layout::Nv12 { full_range, bt709 } => u32::from(full_range) | (u32::from(bt709) << 1),
-        } | if srgb { 4 } else { 0 };
-        let mut bytes = [0u8; 16];
-        bytes[0..4].copy_from_slice(&scale[0].to_le_bytes());
-        bytes[4..8].copy_from_slice(&scale[1].to_le_bytes());
-        bytes[8..12].copy_from_slice(&flags.to_le_bytes());
-        if slot.scale != scale || slot.frame_id == f.id {
-            queue.write_buffer(&slot.uniform, 0, &bytes);
-            slot.scale = scale;
-        }
+        queue.write_buffer(&slot.uniform, 0, &params(f, scale, srgb));
+        slot.scale = scale;
     }
 
     fn draw(&self, pipeline: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
         let Some(slot) = pipeline.slots.get(&self.which) else { return true };
         pass.set_pipeline(match slot.layout {
             Layout::Bgrx => &pipeline.bgrx,
-            Layout::Nv12 { .. } => &pipeline.nv12,
+            Layout::Nv12(_) | Layout::P010(_) => &pipeline.yuv,
         });
         pass.set_bind_group(0, &slot.bind, &[]);
         pass.draw(0..4, 0..1);
@@ -388,7 +630,7 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
             .validate(&module)
             .unwrap_or_else(|e| panic!("{e:?}"));
-        for entry in ["vs", "fs_bgrx", "fs_nv12"] {
+        for entry in ["vs", "fs_bgrx", "fs_yuv"] {
             assert!(module.entry_points.iter().any(|e| e.name == entry), "missing {entry}");
         }
     }
@@ -418,7 +660,7 @@ mod tests {
             id: 1,
             width: w,
             height: h,
-            layout: Layout::Nv12 { full_range: false, bt709: true },
+            layout: Layout::Nv12(Yuv::HD),
             planes: vec![FrameBuf::owned(vec![63; (w * h) as usize]), FrameBuf::owned([102u8, 240].repeat((w * h / 4) as usize))],
             strides: vec![w as usize, w as usize],
             at: 0.0,
@@ -432,9 +674,50 @@ mod tests {
             strides: vec![(w * 4) as usize],
             at: 0.0,
         };
+        // 10-bit (P010: 16-bit words, value in the top bits) from 10-bit codes.
+        let p010 = |id: u64, yuv: Yuv, y: u16, u: u16, v: u16| {
+            let word = |c: u16| (c << 6).to_le_bytes();
+            let (yw, uw, vw) = (word(y), word(u), word(v));
+            VideoFrame {
+                id,
+                width: w,
+                height: h,
+                layout: Layout::P010(yuv),
+                planes: vec![FrameBuf::owned(yw.repeat((w * h) as usize)), FrameBuf::owned([uw, vw].concat().repeat((w * h / 4) as usize))],
+                strides: vec![(w * 2) as usize, (w * 2) as usize],
+                at: 0.0,
+            }
+        };
+        // The same red in 10 bits: every code times four.
+        let red10 = p010(3, Yuv::HD, 63 * 4, 102 * 4, 240 * 4);
+        // Full-range BT.601 (JPEG-style): Y=124, Cb=86, Cr=182 is (200, 100, 50).
+        let full601 = VideoFrame {
+            id: 4,
+            layout: Layout::Nv12(Yuv { full_range: true, matrix: Matrix::Bt601, chroma_left: false, ..Yuv::HD }),
+            planes: vec![FrameBuf::owned(vec![124; (w * h) as usize]), FrameBuf::owned([86u8, 182].repeat((w * h / 4) as usize))],
+            ..copy(&nv12)
+        };
+        // HDR10 grey at SDR reference white (203 nits) comes out as the tone
+        // curve puts it: just under white, as in saved SDR files.
+        let pq = cinder_engine::media::color::nits_to_pq(203.0);
+        let y10 = (64.0 + pq * 876.0).round();
+        let rel = cinder_engine::media::color::pq_to_nits((y10 - 64.0) / 876.0) as f32 / 203.0;
+        let white = (1000.0f32 / 203.0 - 0.8) / 0.2;
+        let x = (rel - 0.8) / 0.2;
+        let toned = 0.8 + 0.2 * (x * (1.0 + x / (white * white)) / (1.0 + x)).min(1.0);
+        let grey = (cinder_engine::media::color::linear_to_srgb(toned as f64) * 255.0).round() as u8;
+        let hdr = p010(5, Yuv { matrix: Matrix::Bt2020, transfer: Transfer::Pq, wide_gamut: true, ..Yuv::HD }, y10 as u16, 512, 512);
         for format in [wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Rgba8Unorm] {
             let mut pipeline = Pipeline::new(&device, &queue, format);
-            for (frame, want) in [(copy(&nv12), [255u8, 0, 0]), (copy(&bgrx), [50, 200, 10])] {
+            let cases = [
+                (copy(&nv12), [255u8, 0, 0]),
+                (copy(&bgrx), [50, 200, 10]),
+                (copy(&red10), [255, 0, 0]),
+                (copy(&full601), [200, 100, 50]),
+                (copy(&hdr), [grey; 3]),
+            ];
+            for (frame, want) in cases {
+                let frame_layout = frame.layout;
                 let prim = Primitive { which: Surface::EditorViewer, frame: Arc::new(frame) };
                 let bounds = Rectangle { x: 0.0, y: 0.0, width: w as f32, height: h as f32 };
                 prim.prepare(&mut pipeline, &device, &queue, &bounds, &Viewport::with_physical_size(iced::Size::new(w, h), 1.0));
@@ -475,7 +758,7 @@ mod tests {
                 device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                 let data = buf.slice(..).get_mapped_range();
                 let px = &data[(8 * row + 8 * 4) as usize..(8 * row + 8 * 4 + 3) as usize];
-                assert!(px.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3), "{format:?}: got {px:?}, want {want:?}");
+                assert!(px.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3), "{format:?} {:?}: got {px:?}, want {want:?}", frame_layout);
                 drop(data);
                 buf.unmap();
                 // The end of a frame keeps a surface that was drawn and frees
@@ -560,8 +843,12 @@ mod tests {
 
     #[test]
     fn plane_sizes_round_up_for_odd_frames() {
-        let p = planes_of(Layout::Nv12 { full_range: false, bt709: true }, 1279, 719);
+        let p = planes_of(Layout::Nv12(Yuv::HD), 1279, 719);
         assert_eq!((p[1].1, p[1].2), (640, 360));
         assert_eq!(planes_of(Layout::Bgrx, 10, 10).len(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "video_qa.rs"]
+mod qa;
