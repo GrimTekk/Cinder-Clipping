@@ -28,7 +28,7 @@ fn a_share_copy_fits_the_limit_with_one_track() {
     let limit = 1024 * 1024;
     let mut last = 0.0;
     let t = std::time::Instant::now();
-    let bytes = share::make(&src, &out, &info, limit, &AtomicBool::new(false), |p| last = p).expect("share copy");
+    let bytes = share::make(&src, &out, &info, limit, None, &AtomicBool::new(false), |p| last = p).expect("share copy");
     eprintln!("share copy: {bytes} bytes in {:?}", t.elapsed());
     assert!(bytes <= limit, "{bytes} bytes");
     assert_eq!(last, 1.0);

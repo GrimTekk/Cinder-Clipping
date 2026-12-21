@@ -386,6 +386,61 @@ fn meta_line(item: &LibraryItem) -> String {
     parts.join(" · ")
 }
 
+/// Scrubbing a clip's stills by moving the pointer across its thumbnail.
+/// The pointer's place is kept in the canvas itself, so moving it redraws
+/// only this picture; the app hears once, to load the stills.
+struct HoverScrub {
+    path: std::path::PathBuf,
+    frames: Option<std::sync::Arc<crate::app::Filmstrip>>,
+    accent: Color,
+    radius: f32,
+}
+
+#[derive(Default)]
+struct HoverState {
+    /// Where the pointer is across the picture, 0..1.
+    at: Option<f32>,
+    asked: bool,
+}
+
+impl iced::widget::canvas::Program<Message> for HoverScrub {
+    type State = HoverState;
+
+    fn update(&self, state: &mut HoverState, event: &iced::Event, bounds: iced::Rectangle, cursor: iced::mouse::Cursor) -> Option<iced::widget::canvas::Action<Message>> {
+        use iced::widget::canvas::Action;
+        let iced::Event::Mouse(iced::mouse::Event::CursorMoved { .. } | iced::mouse::Event::CursorLeft) = event else { return None };
+        let at = cursor.position_in(bounds).map(|p| (p.x / bounds.width.max(1.0)).clamp(0.0, 0.999));
+        if at == state.at {
+            return None;
+        }
+        state.at = at;
+        if at.is_some() && self.frames.is_none() && !state.asked {
+            state.asked = true;
+            return Some(Action::publish(Message::WantFilmstrip(self.path.clone())));
+        }
+        Some(Action::request_redraw())
+    }
+
+    fn draw(&self, state: &HoverState, renderer: &iced::Renderer, _: &iced::Theme, bounds: iced::Rectangle, _: iced::mouse::Cursor) -> Vec<iced::widget::canvas::Geometry> {
+        let (Some(at), Some(strip)) = (state.at, self.frames.as_ref()) else { return Vec::new() };
+        let frames = &strip.frames;
+        let mut f = iced::widget::canvas::Frame::new(renderer, bounds.size());
+        let i = ((at * frames.len() as f32) as usize).min(frames.len() - 1);
+        let mut img = iced::advanced::image::Image::new(frames[i].clone());
+        img.border_radius = self.radius.into();
+        // Cropped to fill the card, like the thumbnail under it.
+        let (sw, sh) = (strip.width.max(1) as f32, strip.height.max(1) as f32);
+        let k = (bounds.width / sw).max(bounds.height / sh);
+        let (dw, dh) = (sw * k, sh * k);
+        f.draw_image(iced::Rectangle { x: (bounds.width - dw) / 2.0, y: (bounds.height - dh) / 2.0, width: dw, height: dh }, img);
+        // Where in the clip: a thin line along the bottom.
+        let (w, h) = (bounds.width, bounds.height);
+        f.fill_rectangle(iced::Point::new(0.0, h - 3.0), iced::Size::new(w, 3.0), Color { a: 0.35, ..Color::BLACK });
+        f.fill_rectangle(iced::Point::new(0.0, h - 3.0), iced::Size::new(w * (i + 1) as f32 / frames.len() as f32, 3.0), self.accent);
+        vec![f.into_geometry()]
+    }
+}
+
 /// A thumbnail with its badges (length, star, kind).
 pub fn thumb<'a>(app: &'a Cinder, item: &'a LibraryItem, height: f32, radius: f32) -> El<'a> {
     let skin = app.skin;
@@ -394,6 +449,13 @@ pub fn thumb<'a>(app: &'a Cinder, item: &'a LibraryItem, height: f32, radius: f3
     let media: El<'a> = match sharp.or_else(|| app.thumbs.get(&item.path)) {
         Some(h) => image(h.clone()).content_fit(ContentFit::Cover).width(Length::Fill).height(Length::Fill).into(),
         None => container(icon(if item.is_video() { Icon::Film } else { Icon::Image }, 22.0, skin.soft(skin.muted, 0.5))).center(Length::Fill).into(),
+    };
+    // Moving the pointer across a clip scrubs through it.
+    let media: El<'a> = if item.is_video() && height >= 100.0 {
+        let frames = app.filmstrips.get(&item.path).cloned();
+        stack![media, iced::widget::Canvas::new(HoverScrub { path: item.path.clone(), frames, accent: skin.accent, radius }).width(Length::Fill).height(Length::Fill)].into()
+    } else {
+        media
     };
     let framed = container(media).width(Length::Fill).height(height).clip(true).style(skin.media(radius));
 

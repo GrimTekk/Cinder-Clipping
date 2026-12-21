@@ -495,6 +495,62 @@ pub fn still(item: &LibraryItem, height: u32) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, rgba))
 }
 
+/// Stills for scrubbing a clip's card: about one a second (keyframes come
+/// every second), 6 to 24 of them.
+pub fn filmstrip_count(item: &LibraryItem) -> usize {
+    item.duration.map_or(20, |d| d.round().clamp(6.0, 24.0) as usize)
+}
+
+/// Columns in a cached filmstrip sheet.
+const STRIP_COLS: u32 = 6;
+
+fn filmstrip_cache_path(item: &LibraryItem, count: usize) -> PathBuf {
+    thumb_cache_path(item, THUMB_H).with_extension(format!("strip{count}.jpg"))
+}
+
+/// A clip's scrubbing stills, `(width, height, one RGBA buffer per still)`,
+/// from the cache (one JPEG sheet, a few hundred KB) or freshly made.
+pub fn filmstrip(item: &LibraryItem) -> Option<(u32, u32, Vec<Vec<u8>>)> {
+    let count = filmstrip_count(item);
+    let cache = filmstrip_cache_path(item, count);
+    if let Ok(img) = image::open(&cache) {
+        let sheet = img.to_rgba8();
+        let rows = (count as u32).div_ceil(STRIP_COLS);
+        let (w, h) = (sheet.width() / STRIP_COLS, sheet.height() / rows.max(1));
+        if w > 0 && h > 0 {
+            let frames = (0..count as u32).map(|i| image::imageops::crop_imm(&sheet, (i % STRIP_COLS) * w, (i / STRIP_COLS) * h, w, h).to_image().into_raw()).collect();
+            return Some((w, h, frames));
+        }
+    }
+    let stills = cinder_engine::media::thumbs::filmstrip(&item.path, count, THUMB_H).ok().filter(|s| !s.is_empty())?;
+    let (w, h) = (stills[0].width, stills[0].height);
+    let rows = (stills.len() as u32).div_ceil(STRIP_COLS);
+    let mut sheet = image::RgbImage::new(w * STRIP_COLS, h * rows);
+    for (i, s) in stills.iter().enumerate() {
+        if let Some(img) = image::RgbaImage::from_raw(s.width, s.height, s.rgba.clone()) {
+            let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+            image::imageops::replace(&mut sheet, &rgb, ((i as u32 % STRIP_COLS) * w) as i64, ((i as u32 / STRIP_COLS) * h) as i64);
+        }
+    }
+    if let Some(dir) = cache.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(file) = std::fs::File::create(&cache) {
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), 82);
+        if enc.encode_image(&sheet).is_err() {
+            let _ = std::fs::remove_file(&cache);
+        }
+    }
+    Some((w, h, stills.into_iter().map(|s| s.rgba).collect()))
+}
+
+/// Make a clip's scrubbing stills ahead of time, if not cached yet.
+pub fn prepare_filmstrip(item: &LibraryItem) {
+    if !filmstrip_cache_path(item, filmstrip_count(item)).exists() {
+        let _ = filmstrip(item);
+    }
+}
+
 fn legacy_stars_path() -> PathBuf {
     Config::config_dir().join("stars.json")
 }
@@ -794,6 +850,28 @@ mod tests {
             height: 0,
             audio_tracks: 0,
         }
+    }
+
+    /// Scrubbing stills, made then read back from the cache:
+    /// `CINDER_QA_CLIP=… cargo test --release filmstrip_cache -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn filmstrip_cache() {
+        let Some(p) = std::env::var_os("CINDER_QA_CLIP") else { return };
+        let mut it = item(p.to_str().unwrap());
+        let meta = std::fs::metadata(&it.path).unwrap();
+        (it.bytes, it.modified, it.kind) = (meta.len(), meta.modified().unwrap(), MediaKind::Clip);
+        it.duration = Some(cinder_engine::media::thumbs::info(&it.path).unwrap().duration);
+        let _ = std::fs::remove_file(filmstrip_cache_path(&it, filmstrip_count(&it)));
+        let t = std::time::Instant::now();
+        let (w, h, made) = filmstrip(&it).unwrap();
+        let cold = t.elapsed();
+        let t = std::time::Instant::now();
+        let (w2, h2, cached) = filmstrip(&it).unwrap();
+        let warm = t.elapsed();
+        let kb = std::fs::metadata(filmstrip_cache_path(&it, filmstrip_count(&it))).unwrap().len() / 1024;
+        eprintln!("{} stills {w}x{h}: made in {cold:?}, from cache in {warm:?} ({kb} KB)", made.len());
+        assert_eq!((w, h, made.len()), (w2, h2, cached.len()));
     }
 
     #[test]

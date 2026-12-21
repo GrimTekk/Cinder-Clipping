@@ -447,6 +447,9 @@ pub enum Message {
     DeleteFolder(String),
     TrashItem(PathBuf),
     ThumbReady(PathBuf, Option<iced::widget::image::Handle>),
+    /// The pointer is over a clip's card: load its stills for scrubbing.
+    WantFilmstrip(PathBuf),
+    FilmstripReady(PathBuf, Option<Filmstrip>),
     /// Home's large still of the newest clip.
     PosterReady(PathBuf, Option<iced::widget::image::Handle>),
     Probed(PathBuf, Option<cinder_engine::media::thumbs::MediaInfo>),
@@ -660,7 +663,14 @@ pub struct Cinder {
     pub folder_looks: HashMap<String, library::FolderLook>,
     pub thumbs: HashMap<PathBuf, iced::widget::image::Handle>,
     thumbs_pending: HashSet<PathBuf>,
+    /// Stills across recently hovered clips, for scrubbing on their cards
+    /// (the newest few only; each is a few MB of textures).
+    pub filmstrips: HashMap<PathBuf, Arc<Filmstrip>>,
+    filmstrip_order: std::collections::VecDeque<PathBuf>,
+    filmstrips_pending: HashSet<PathBuf>,
     probes_pending: HashSet<PathBuf>,
+    /// Clips whose scrubbing stills were made (or are being made) ahead.
+    strips_prepared: HashSet<PathBuf>,
     pub editor: crate::editor::EditorState,
     pub converting: std::collections::BTreeSet<PathBuf>,
     pub ipc_socket: Option<Result<PathBuf, String>>,
@@ -762,7 +772,11 @@ impl Cinder {
             folder_looks: HashMap::new(),
             thumbs: HashMap::new(),
             thumbs_pending: HashSet::new(),
+            filmstrips: HashMap::new(),
+            filmstrip_order: Default::default(),
+            filmstrips_pending: HashSet::new(),
             probes_pending: HashSet::new(),
+            strips_prepared: HashSet::new(),
             editor: Default::default(),
             converting: Default::default(),
             ipc_socket: None,
@@ -918,6 +932,29 @@ impl Cinder {
                     },
                     move |info| Message::Probed(path.clone(), info),
                 ));
+            }
+        }
+        tasks.push(self.prepare_strips());
+        Task::batch(tasks)
+    }
+
+    /// Scrubbing stills for the newest clips, made in the background once
+    /// (they're cached on disk), so hovering them is instant.
+    fn prepare_strips(&mut self) -> Task<Message> {
+        let mut newest: Vec<&LibraryItem> = self.library.iter().filter(|i| i.is_video()).collect();
+        newest.sort_by_key(|i| std::cmp::Reverse(i.modified));
+        let mut tasks = Vec::new();
+        // Only once the length is known: it sets how many stills.
+        for item in newest.into_iter().take(8).filter(|i| i.duration.is_some()) {
+            if self.strips_prepared.insert(item.path.clone()) {
+                let it = item.clone();
+                tasks.push(
+                    Task::future(async move {
+                        let _permit = WORK_SLOTS.acquire().await;
+                        let _ = tokio::task::spawn_blocking(move || library::prepare_filmstrip(&it)).await;
+                    })
+                    .discard(),
+                );
             }
         }
         Task::batch(tasks)
@@ -1313,6 +1350,7 @@ impl Cinder {
                     self.marked.retain(|p| lib.iter().any(|i| &i.path == p));
                     self.drop_missing_from_editor();
                     self.thumbs.retain(|p, _| snap_contains(&self.library, p));
+                    self.filmstrips.retain(|p, _| snap_contains(&self.library, p));
                     if !snap.removed.is_empty() {
                         let body = format!("Removed {} old capture(s) to stay within your storage rules. Favourites are kept.", snap.removed.len());
                         self.toast(ToastKind::Info, "Storage cleaned up", &body, None);
@@ -1721,6 +1759,34 @@ impl Cinder {
                     self.poster = Some((path, h));
                 }
             }
+            Message::WantFilmstrip(path) => {
+                let Some(item) = self.library.iter().find(|i| i.path == path && i.is_video()) else { return Task::none() };
+                if self.filmstrips.contains_key(&path) || !self.filmstrips_pending.insert(path.clone()) {
+                    return Task::none();
+                }
+                let it = item.clone();
+                return Task::perform(blocking(move || library::filmstrip(&it).ok_or_else(|| "no stills".to_string())), move |r| {
+                    let strip = r.ok().map(|(width, height, frames)| Filmstrip {
+                        width,
+                        height,
+                        frames: frames.into_iter().map(|rgba| iced::widget::image::Handle::from_rgba(width, height, rgba)).collect(),
+                    });
+                    Message::FilmstripReady(path.clone(), strip)
+                });
+            }
+            Message::FilmstripReady(path, frames) => {
+                self.filmstrips_pending.remove(&path);
+                if let Some(strip) = frames {
+                    self.filmstrips.insert(path.clone(), Arc::new(strip));
+                    self.filmstrip_order.retain(|p| p != &path);
+                    self.filmstrip_order.push_back(path);
+                    while self.filmstrip_order.len() > 6 {
+                        if let Some(old) = self.filmstrip_order.pop_front() {
+                            self.filmstrips.remove(&old);
+                        }
+                    }
+                }
+            }
             Message::ThumbReady(path, handle) => {
                 self.thumbs_pending.remove(&path);
                 if let Some(h) = handle {
@@ -1734,6 +1800,7 @@ impl Cinder {
                     item.height = info.height;
                     item.audio_tracks = info.audio_tracks;
                 }
+                return self.prepare_strips();
             }
             Message::ToggleStar(path) => {
                 let starred = !self.library.iter().any(|i| i.path == path && i.starred);
@@ -2835,6 +2902,14 @@ fn snap_contains(items: &[LibraryItem], p: &std::path::Path) -> bool {
 }
 
 /// Limits background thumbnail and probe work to two files at a time.
+/// Stills spread across a clip, for scrubbing on its card.
+#[derive(Debug, Clone)]
+pub struct Filmstrip {
+    pub width: u32,
+    pub height: u32,
+    pub frames: Vec<iced::widget::image::Handle>,
+}
+
 static WORK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 fn library_task(f: impl FnOnce(&mut rusqlite::Connection) -> Result<LibrarySnapshot, String> + Send + 'static) -> Task<Message> {

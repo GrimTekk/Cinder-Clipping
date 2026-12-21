@@ -3,20 +3,24 @@
 //!
 //! It has a decoder of its own (the Editor's player, given a one-clip
 //! timeline), which exists only while the popup is open.
+//!
+//! The seek bar shows the clip's loudness so loud moments stand out, and a
+//! file with separate tracks can have each muted or soloed: heard at once,
+//! drawn in the seek bar, and kept in a copy made for Discord.
 
 use crate::app::{blocking, Cinder, Message, ToastKind};
 use crate::library::{self, LibraryItem};
 use cinder_core::cleanup::MediaKind;
-use cinder_core::timeline::Timeline;
+use cinder_core::timeline::{hides_when_silent, is_master, mix_lanes_of, shown_lanes_of, Timeline};
 use cinder_engine::media::frame::VideoFrame;
-use cinder_engine::media::preview_audio::{AudioPlan, LiveMix};
+use cinder_engine::media::preview_audio::{AudioPlan, LiveMix, MixParams};
 use cinder_engine::media::thumbs::MediaInfo;
-use cinder_engine::media::{mux, player, share};
+use cinder_engine::media::{mux, player, share, thumbs};
 use iced::time::Instant;
 use iced::{Subscription, Task};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Pictures are decoded at their own size up to 4K, like the Editor's: the
 /// GPU scales them to the popup or the screen. Scaling down on the CPU first
@@ -72,6 +76,39 @@ pub struct Viewer {
     then: Option<Pane>,
     /// The picture fills the screen, with the controls along the bottom.
     pub fullscreen: bool,
+    /// Loudness of each audio track (linear RMS per slice), once read.
+    levels: Option<Levels>,
+    /// What the seek bar draws: the loudness of the tracks being heard,
+    /// 0..1 per slice.
+    pub wave: Option<Arc<Vec<f32>>>,
+}
+
+/// Per audio track, its loudness per slice of the clip.
+pub type Levels = Arc<Vec<Vec<f32>>>;
+
+/// Below this RMS level (-80 dB) a track counts as silent.
+const SILENT: f32 = 1e-4;
+
+/// The loudness of recently opened clips, so stepping back and forth
+/// doesn't read files again.
+static LEVELS: Mutex<Vec<(PathBuf, std::time::SystemTime, Levels)>> = Mutex::new(Vec::new());
+const LEVELS_KEPT: usize = 16;
+
+fn cached_levels(path: &std::path::Path) -> Option<Levels> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let cache = LEVELS.lock().ok()?;
+    cache.iter().find(|(p, m, _)| p == path && *m == modified).map(|(_, _, l)| l.clone())
+}
+
+fn remember_levels(path: &std::path::Path, levels: Levels) {
+    let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else { return };
+    if let Ok(mut cache) = LEVELS.lock() {
+        cache.retain(|(p, _, _)| p != path);
+        cache.push((path.to_path_buf(), modified, levels));
+        if cache.len() > LEVELS_KEPT {
+            cache.remove(0);
+        }
+    }
 }
 
 /// What the popup can open straight onto.
@@ -101,7 +138,79 @@ impl Viewer {
             details: false,
             then: None,
             fullscreen: false,
+            levels: None,
+            wave: None,
         }
+    }
+
+    /// The tracks the popup offers to mute and solo: the separate tracks
+    /// of a file that has more than one (Master is their mix, so it isn't
+    /// offered).
+    pub fn track_lanes(&self) -> Vec<usize> {
+        let shown = shown_lanes_of(&self.tl.lanes);
+        if shown.len() < 2 { Vec::new() } else { shown }
+    }
+
+    pub fn lane(&self, k: usize) -> Option<&cinder_core::timeline::Lane> {
+        self.tl.lanes.get(k)
+    }
+
+    /// Whether lane `k` is being heard (not muted, and soloed if any is).
+    pub fn lane_heard(&self, k: usize) -> bool {
+        mix_lanes_of(&self.tl.lanes, true).contains(&k)
+    }
+
+    /// Whether the track had any sound at all (unknown until read: yes).
+    pub fn lane_has_sound(&self, k: usize) -> bool {
+        self.levels.as_ref().and_then(|l| l.get(k)).is_none_or(|v| v.iter().any(|&x| x > SILENT))
+    }
+
+    /// Whether a track is muted or soloed: the sound differs from the file's.
+    pub fn custom_mix(&self) -> bool {
+        self.tl.lanes.iter().any(|l| l.muted || l.solo)
+    }
+
+    /// The audio tracks a chat copy keeps, when not all of them.
+    pub fn picked_tracks(&self) -> Option<Vec<usize>> {
+        self.custom_mix().then(|| mix_lanes_of(&self.tl.lanes, true))
+    }
+
+    /// Names of the tracks being heard, for the share pane.
+    pub fn heard_names(&self) -> Vec<String> {
+        mix_lanes_of(&self.tl.lanes, true).into_iter().filter_map(|k| self.tl.lanes.get(k)).map(|l| l.title().to_string()).collect()
+    }
+
+    /// Apply mutes and solos to the sound and the seek bar.
+    fn mix_changed(&mut self) {
+        self.live.set(MixParams::of(&self.tl));
+        self.wave = self.heard_wave();
+    }
+
+    /// The loudness of what is heard: the Master track while every track
+    /// plays (it is their mix), else the heard tracks added up.
+    fn heard_wave(&self) -> Option<Arc<Vec<f32>>> {
+        let levels = self.levels.as_ref()?;
+        let lanes = &self.tl.lanes;
+        let n = levels.first()?.len();
+        let master = (0..lanes.len()).find(|&i| is_master(lanes, i));
+        let tracks: Vec<&Vec<f32>> = match master {
+            Some(m) if !self.custom_mix() => levels.get(m).into_iter().collect(),
+            _ => mix_lanes_of(lanes, true).into_iter().filter_map(|k| levels.get(k)).collect(),
+        };
+        // Unrelated sounds add up in power.
+        Some(Arc::new((0..n).map(|i| thumbs::level_height(tracks.iter().map(|v| v.get(i).copied().unwrap_or(0.0).powi(2)).sum::<f32>().sqrt())).collect()))
+    }
+
+    /// The loudness has been read: hide app tracks that never made a sound
+    /// and draw the seek bar.
+    fn set_levels(&mut self, levels: Levels) {
+        for (k, lane) in self.tl.lanes.iter_mut().enumerate() {
+            if hides_when_silent(&lane.name) && levels.get(k).is_some_and(|v| v.iter().all(|&x| x <= SILENT)) {
+                lane.silent = true;
+            }
+        }
+        self.levels = Some(levels);
+        self.mix_changed();
     }
 
     pub fn duration(&self) -> f64 {
@@ -194,6 +303,14 @@ pub enum ViewMsg {
     TogglePlay,
     Seek(f64),
     Details(bool),
+    /// The loudness of the clip's tracks has been read.
+    Levels(PathBuf, Result<Levels, String>),
+    /// Mute or unmute one audio track.
+    TrackMute(usize),
+    /// Hear only this track (again to hear all).
+    TrackSolo(usize),
+    /// Hear every track again.
+    TracksReset,
     TrimOpen,
     TrimClose,
     TrimRange(f64, f64),
@@ -306,17 +423,33 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
                 Ok(info) => {
                     v.tl = Timeline::default();
                     if info.width > 0 {
-                        let id = v.tl.add_clip(path, info.duration, info.width, info.height, info.fps, info.audio_tracks);
+                        let id = v.tl.add_clip(path.clone(), info.duration, info.width, info.height, info.fps, info.audio_tracks);
                         v.tl.set_audio_names(id, info.audio_titles.clone());
                     }
+                    // The seek bar's loudness: remembered, or read in the
+                    // background (a fraction of a second for a clip).
+                    let load = match (info.audio_tracks, cached_levels(&path)) {
+                        (0, _) => Task::none(),
+                        (_, Some(l)) => {
+                            v.set_levels(l);
+                            Task::none()
+                        }
+                        _ => {
+                            // About 1500 slices whatever the length; at most 50 a second.
+                            let per_second = (1500.0 / info.duration.max(1.0)).clamp(1.0, 50.0) as u32;
+                            let p = path.clone();
+                            Task::perform(blocking(move || thumbs::loudness(&p, per_second).map(Arc::new).map_err(|e| e.to_string())), move |r| msg(ViewMsg::Levels(path.clone(), r)))
+                        }
+                    };
                     v.info = Some(info);
                     v.show(0.0);
                     match v.then.take() {
-                        Some(Pane::Trim) => return update(app, ViewMsg::TrimOpen),
-                        Some(Pane::Share) => return update(app, ViewMsg::ShareOpen),
+                        Some(Pane::Trim) => return Task::batch([load, update(app, ViewMsg::TrimOpen)]),
+                        Some(Pane::Share) => return Task::batch([load, update(app, ViewMsg::ShareOpen)]),
                         Some(Pane::Play) => v.play(0.0),
                         None => {}
                     }
+                    return load;
                 }
                 Err(e) => app.toast(ToastKind::Error, "Could not read this file", &e, None),
             }
@@ -369,6 +502,45 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
                 } else {
                     v.show(t);
                 }
+            }
+        }
+        ViewMsg::Levels(path, res) => match res {
+            Ok(levels) => {
+                remember_levels(&path, levels.clone());
+                if let Some(v) = app.viewer.as_mut().filter(|v| v.path == path) {
+                    v.set_levels(levels);
+                }
+            }
+            // The seek bar just stays plain.
+            Err(e) => tracing::info!("no loudness for {}: {e}", path.display()),
+        },
+        ViewMsg::TrackMute(k) => {
+            if let Some(v) = app.viewer.as_mut()
+                && let Some(lane) = v.tl.lanes.get_mut(k)
+            {
+                lane.muted = !lane.muted;
+                v.mix_changed();
+            }
+        }
+        ViewMsg::TrackSolo(k) => {
+            if let Some(v) = app.viewer.as_mut()
+                && k < v.tl.lanes.len()
+            {
+                // One soloed track at a time: soloing another moves it.
+                let on = !v.tl.lanes[k].solo;
+                for (i, lane) in v.tl.lanes.iter_mut().enumerate() {
+                    lane.solo = on && i == k;
+                }
+                v.mix_changed();
+            }
+        }
+        ViewMsg::TracksReset => {
+            if let Some(v) = app.viewer.as_mut() {
+                for lane in &mut v.tl.lanes {
+                    lane.muted = false;
+                    lane.solo = false;
+                }
+                v.mix_changed();
             }
         }
         ViewMsg::Details(on) => {
@@ -476,7 +648,7 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
             let Some(info) = v.info.clone() else { return Task::none() };
             v.stop();
             v.trim = None;
-            if share::fits_already(&v.path, &info, limit) {
+            if !v.custom_mix() && share::fits_already(&v.path, &info, limit) {
                 let bytes = std::fs::metadata(&v.path).map(|m| m.len()).unwrap_or(0);
                 v.share = Some(Share::Ready { path: v.path.clone(), bytes });
             } else {
@@ -491,13 +663,16 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
             let cancel = Arc::new(AtomicBool::new(false));
             v.share = Some(Share::Working { progress: 0.0, cancel: cancel.clone() });
             let src = v.path.clone();
+            let picked = v.picked_tracks();
+            // A copy with only some tracks never replaces the original.
+            let replace = replace && picked.is_none();
             let (tx, rx) = tokio::sync::mpsc::channel::<Message>(8);
             std::thread::Builder::new()
                 .name("cinder-share".into())
                 .spawn(move || {
                     let out = library::sibling_path(&src, Some("share"), "mp4");
                     let mut last = -1.0;
-                    let res = share::make(&src, &out, &info, limit, &cancel, |p| {
+                    let res = share::make(&src, &out, &info, limit, picked.as_deref(), &cancel, |p| {
                         if p - last >= 0.01 || p >= 1.0 {
                             last = p;
                             let _ = tx.try_send(msg(ViewMsg::ShareProgress(p)));
@@ -577,4 +752,45 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
 pub fn kind_of(app: &Cinder) -> Option<MediaKind> {
     let v = app.viewer.as_ref()?;
     app.library.iter().find(|i| i.path == v.path).map(|i| i.kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A clip with Master, Game, Mic and Discord tracks and known loudness.
+    fn viewer() -> Viewer {
+        let mut v = Viewer::new(PathBuf::from("/v/clip.mkv"));
+        let id = v.tl.add_clip(v.path.clone(), 2.0, 1920, 1080, 60.0, 4);
+        v.tl.set_audio_names(id, ["Master", "Game", "Mic", "Discord"].map(String::from).to_vec());
+        // Master is the mix; Discord never made a sound.
+        v.set_levels(Arc::new(vec![vec![0.5, 0.5], vec![0.4, 0.0], vec![0.0, 0.3], vec![0.0, 0.0]]));
+        v
+    }
+
+    #[test]
+    fn seek_bar_follows_what_is_heard() {
+        let mut v = viewer();
+        // Everything heard: the Master track as it is.
+        assert_eq!(v.wave.as_deref().unwrap(), &[thumbs::level_height(0.5); 2]);
+        assert_eq!(v.picked_tracks(), None, "an unchanged mix shares as it is");
+        // Game muted: only the mic is left.
+        v.tl.lanes[1].muted = true;
+        v.mix_changed();
+        assert_eq!(v.wave.as_deref().unwrap(), &[0.0, thumbs::level_height(0.3)]);
+        assert_eq!(v.picked_tracks(), Some(vec![2]));
+        assert!(!v.lane_heard(1) && v.lane_heard(2));
+        // Soloing a track hears only it.
+        v.tl.lanes[2].solo = true;
+        v.mix_changed();
+        assert_eq!(v.picked_tracks(), Some(vec![2]));
+        assert_eq!(v.heard_names(), ["Mic"]);
+    }
+
+    #[test]
+    fn silent_app_tracks_are_not_offered() {
+        let v = viewer();
+        assert_eq!(v.track_lanes(), vec![1, 2], "Master and the silent Discord track are left out");
+        assert!(v.lane_has_sound(1) && !v.lane_has_sound(3));
+    }
 }

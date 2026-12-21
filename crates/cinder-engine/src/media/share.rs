@@ -80,9 +80,21 @@ pub fn fits_already(path: &Path, info: &MediaInfo, max_bytes: u64) -> bool {
     bytes <= max_bytes && info.video_codec == "h264" && info.audio_tracks <= 1 && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
 }
 
-/// Which audio to keep: the Master track when there is one (it is every
-/// track mixed), the only track, or every track mixed down.
-fn audio_args(info: &MediaInfo) -> Vec<String> {
+/// Which audio to keep: the tracks picked (audio stream numbers, mixed
+/// into one), else the Master track when there is one (it is every track
+/// mixed), the only track, or every track mixed down.
+fn audio_args(info: &MediaInfo, picked: Option<&[usize]>) -> Vec<String> {
+    if let Some(picked) = picked {
+        let picked: Vec<usize> = picked.iter().copied().filter(|&i| i < info.audio_tracks as usize).collect();
+        return match picked.as_slice() {
+            [] => vec!["-an".into()],
+            [one] => vec!["-map".into(), format!("0:a:{one}")],
+            many => {
+                let ins: String = many.iter().map(|i| format!("[0:a:{i}]")).collect();
+                vec!["-filter_complex".into(), format!("{ins}amix=inputs={}:normalize=0:duration=longest[aout]", many.len()), "-map".into(), "[aout]".into()]
+            }
+        };
+    }
     match (info.audio_tracks, info.audio_titles.iter().position(|t| t.eq_ignore_ascii_case("master"))) {
         (0, _) => vec!["-an".into()],
         (_, Some(i)) => vec!["-map".into(), format!("0:a:{i}")],
@@ -97,24 +109,24 @@ fn audio_args(info: &MediaInfo) -> Vec<String> {
 /// Make the copy. `progress` gets 0..1. On the graphics card when it can
 /// (decode, scale and encode all there: several times faster than the CPU),
 /// otherwise two passes on the CPU. Retries a little smaller if a result is
-/// over the limit.
-pub fn make(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, cancel: &AtomicBool, mut progress: impl FnMut(f32)) -> Result<u64, String> {
+/// over the limit. `audio` picks which tracks to keep (see `audio_args`).
+pub fn make(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio: Option<&[usize]>, cancel: &AtomicBool, mut progress: impl FnMut(f32)) -> Result<u64, String> {
     let fit = plan(info.duration, info.height, info.fps, max_bytes);
     if std::env::var_os("CINDER_SHARE_CPU").is_none() && std::path::Path::new(&super::video_enc::vaapi_device()).exists() {
-        match make_gpu(input, output, info, max_bytes, fit, cancel, &mut progress) {
+        match make_gpu(input, output, info, max_bytes, audio, fit, cancel, &mut progress) {
             Ok(bytes) => return Ok(bytes),
             Err(e) if e == "Cancelled" => return Err(e),
             Err(e) => tracing::info!("share copy on the GPU failed ({e}); using the CPU"),
         }
     }
-    make_cpu(input, output, info, max_bytes, fit, cancel, &mut progress)
+    make_cpu(input, output, info, max_bytes, audio, fit, cancel, &mut progress)
 }
 
 /// Hardware encoders overshoot a little: aim under the budget.
 const GPU_AIM: f64 = 0.93;
 
 #[allow(clippy::too_many_arguments)]
-fn make_gpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, mut fit: Fit, cancel: &AtomicBool, progress: &mut impl FnMut(f32)) -> Result<u64, String> {
+fn make_gpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio: Option<&[usize]>, mut fit: Fit, cancel: &AtomicBool, progress: &mut impl FnMut(f32)) -> Result<u64, String> {
     fit.video_kbps = (fit.video_kbps as f64 * GPU_AIM) as u32;
     let dev = super::video_enc::vaapi_device();
     for attempt in 0..3 {
@@ -122,7 +134,7 @@ fn make_gpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, mut f
         let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-y", "-hwaccel", "vaapi", "-hwaccel_device", &dev, "-hwaccel_output_format", "vaapi", "-i"].map(String::from).to_vec();
         a.push(input.display().to_string());
         a.extend(["-map", "0:v:0"].map(String::from));
-        a.extend(audio_args(info));
+        a.extend(audio_args(info, audio));
         a.extend(
             [
                 "-vf",
@@ -166,7 +178,7 @@ fn make_gpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, mut f
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_cpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, mut fit: Fit, cancel: &AtomicBool, progress: &mut impl FnMut(f32)) -> Result<u64, String> {
+fn make_cpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio: Option<&[usize]>, mut fit: Fit, cancel: &AtomicBool, progress: &mut impl FnMut(f32)) -> Result<u64, String> {
     let log_base: PathBuf = std::env::temp_dir().join(format!("cinder-share-{}", std::process::id()));
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
@@ -182,7 +194,7 @@ fn make_cpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, mut f
             let v = fit.video_kbps;
             let mut a: Vec<String> = vec!["-hide_banner".into(), "-nostdin".into(), "-y".into(), "-i".into(), input.display().to_string(), "-map".into(), "0:v:0".into()];
             if pass == 2 {
-                a.extend(audio_args(info));
+                a.extend(audio_args(info, audio));
             }
             a.extend(
                 [
@@ -290,9 +302,13 @@ mod tests {
     #[test]
     fn audio_prefers_the_master_track() {
         let info = |titles: &[&str]| MediaInfo { audio_tracks: titles.len() as u32, audio_titles: titles.iter().map(|s| s.to_string()).collect(), ..Default::default() };
-        assert_eq!(audio_args(&info(&["Game", "Master", "Mic"])), vec!["-map", "0:a:1"]);
-        assert_eq!(audio_args(&info(&["Game"])), vec!["-map", "0:a:0"]);
-        assert!(audio_args(&info(&["Game", "Mic"]))[1].contains("amix=inputs=2"));
-        assert_eq!(audio_args(&info(&[])), vec!["-an"]);
+        assert_eq!(audio_args(&info(&["Game", "Master", "Mic"]), None), vec!["-map", "0:a:1"]);
+        assert_eq!(audio_args(&info(&["Game"]), None), vec!["-map", "0:a:0"]);
+        assert!(audio_args(&info(&["Game", "Mic"]), None)[1].contains("amix=inputs=2"));
+        assert_eq!(audio_args(&info(&[]), None), vec!["-an"]);
+        // Picked tracks win: one is mapped, several mixed, none is silence.
+        assert_eq!(audio_args(&info(&["Master", "Game", "Mic"]), Some(&[1])), vec!["-map", "0:a:1"]);
+        assert!(audio_args(&info(&["Master", "Game", "Mic"]), Some(&[1, 2]))[1].starts_with("[0:a:1][0:a:2]amix=inputs=2"));
+        assert_eq!(audio_args(&info(&["Master", "Game"]), Some(&[])), vec!["-an"]);
     }
 }

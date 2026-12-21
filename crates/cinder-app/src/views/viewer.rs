@@ -1,5 +1,6 @@
-//! The clip popup: the picture with a seeker, the clip's actions, and the
-//! quick trim and chat-copy panes that take the actions' place.
+//! The clip popup: the picture with a seeker (drawn as the clip's loudness),
+//! the audio tracks to mute or solo, the clip's actions, and the quick trim
+//! and chat-copy panes that take the actions' place.
 
 use super::{button, icon, icon_button, El, Kind, Size};
 use crate::app::{Cinder, Message};
@@ -13,6 +14,7 @@ use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Path};
 use iced::widget::{column, container, image, opaque, row, scrollable, space, stack, text, Row};
 use iced::{Alignment, Color, ContentFit, Length, Point, Rectangle, Renderer, Size as Sz, Theme};
+use std::sync::Arc;
 
 fn msg(m: ViewMsg) -> Message {
     Message::View(m)
@@ -65,7 +67,10 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
     .spacing(4)
     .align_y(Alignment::Center);
 
-    let body = column![header, picture(app, v, pic_h), seeker(app, v)].spacing(skin.sp(1.25));
+    let mut body = column![header, picture(app, v, pic_h), seeker(app, v)].spacing(skin.sp(1.25));
+    if let Some(t) = tracks(app, v) {
+        body = body.push(t);
+    }
     let pane: El<'_> = match (&v.trim, &v.share) {
         (Some(t), _) => trim_pane(app, v, *t),
         (None, Some(s)) => share_pane(app, v, s),
@@ -119,7 +124,13 @@ fn seeker<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
     if !v.is_video() {
         return space::vertical().height(0).into();
     }
-    let bar = Canvas::new(Scrub { skin, dur: d, at: v.playhead, range: v.trim.map(|t| (t.a, t.b)) }).width(Length::Fill).height(if v.trim.is_some() { 30 } else { 18 });
+    let h = match (v.wave.is_some(), v.trim.is_some()) {
+        (true, true) => 44,
+        (true, false) => 38,
+        (false, true) => 30,
+        (false, false) => 18,
+    };
+    let bar = Canvas::new(Scrub { skin, dur: d, at: v.playhead, range: v.trim.map(|t| (t.a, t.b)), wave: v.wave.clone(), rest: skin.wash(0.22) }).width(Length::Fill).height(h);
     let play = icon_button(skin, if v.playing.is_some() { Icon::Pause } else { Icon::Play }, Some(msg(ViewMsg::TogglePlay)));
     row![
         play,
@@ -161,7 +172,7 @@ fn fullscreen<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
     .padding([14, 22])
     .width(Length::Fill)
     .style(scrim(0.45));
-    let bar = Canvas::new(Scrub { skin, dur: d, at: v.playhead, range: None }).width(Length::Fill).height(22);
+    let bar = Canvas::new(Scrub { skin, dur: d, at: v.playhead, range: None, wave: v.wave.clone(), rest: Color { a: 0.32, ..Color::WHITE } }).width(Length::Fill).height(if v.wave.is_some() { 44 } else { 22 });
     let play = container(icon(if v.playing.is_some() { Icon::Pause } else { Icon::Play }, 20.0, skin.on_accent)).center_x(44).center_y(44).style(skin.fill(skin.accent, 22.0));
     let bottom = container(
         row![
@@ -180,6 +191,52 @@ fn fullscreen<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
     let controls = column![top, space::vertical(), bottom].width(Length::Fill).height(Length::Fill);
     let screen = stack![picture, controls];
     opaque(container(screen).width(Length::Fill).height(Length::Fill).style(scrim(1.0)))
+}
+
+/// The clip's separate audio tracks: click one to mute it, the headphones
+/// to hear it alone. Only for files with more than one track.
+fn tracks<'a>(app: &'a Cinder, v: &'a Viewer) -> Option<El<'a>> {
+    let skin = app.skin;
+    let lanes = v.track_lanes();
+    if lanes.is_empty() || !v.is_video() {
+        return None;
+    }
+    let mut r = Row::new().spacing(6).align_y(Alignment::Center);
+    r = r.push(text("Tracks").size(skin.type_size(Type::Caption)).style(skin.muted_text()).width(56));
+    for k in lanes {
+        let Some(lane) = v.lane(k) else { continue };
+        let heard = v.lane_heard(k);
+        let sound = v.lane_has_sound(k);
+        let tint = if heard { skin.text } else { skin.muted };
+        let label = text(lane.title().to_string()).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).style(Skin::colored(if sound { tint } else { skin.soft(tint, 0.55) }));
+        let mute = pressable(
+            container(row![icon(if heard { Icon::AudioLines } else { Icon::VolumeX }, 15.0, if heard { skin.accent } else { skin.muted }), label].spacing(7).align_y(Alignment::Center))
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+        )
+        .on_press(msg(ViewMsg::TrackMute(k)))
+        .selected(heard)
+        .padding([0.0, 10.0])
+        .height(32)
+        .speed(skin.motion)
+        .style(skin.chip_i());
+        let what = match (lane.muted, sound) {
+            (true, _) => "Muted. Click to hear it",
+            (false, false) => "No sound in this clip",
+            (false, true) => "Click to mute",
+        };
+        let solo = pressable(container(icon(Icon::Headphones, 14.0, if lane.solo { skin.accent } else { skin.muted })).center_x(28).center_y(32))
+            .on_press(msg(ViewMsg::TrackSolo(k)))
+            .selected(lane.solo)
+            .padding(0.0)
+            .speed(skin.motion)
+            .style(skin.chip_i());
+        r = r.push(row![super::tooltip_key(skin, mute.into(), what, ""), super::tooltip_key(skin, solo.into(), if lane.solo { "Hear every track" } else { "Hear only this" }, "")].spacing(2));
+    }
+    if v.custom_mix() {
+        r = r.push(space::horizontal()).push(button(skin, Kind::Ghost, Some(Icon::Undo2), "Hear all", Some(msg(ViewMsg::TracksReset)), Size::Sm));
+    }
+    Some(scrollable(r).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(4).scroller_width(4))).style(skin.scroll()).into())
 }
 
 /// What can be done with the clip, and (on request) its details.
@@ -309,8 +366,25 @@ fn share_pane<'a>(app: &'a Cinder, v: &'a Viewer, s: &'a Share) -> El<'a> {
                 Quality::Low => (skin.warning, " Trimming it shorter keeps more detail.".to_string()),
                 Quality::Poor => (skin.recording, " It's long for this size: trim it first for a clip worth watching.".to_string()),
             };
+            let why = if bytes > *limit_mb as u64 * 1024 * 1024 {
+                format!("This clip is {}, over your {limit_mb} MB limit, so Cinder makes a smaller copy.", crate::library::human_bytes(bytes))
+            } else {
+                "Cinder makes a copy with only the tracks you're hearing.".to_string()
+            };
+            let sound: El<'a> = if v.custom_mix() {
+                let names = v.heard_names();
+                let line = if names.is_empty() { "Sound: none (every track is muted)".to_string() } else { format!("Sound: {}", names.join(", ")) };
+                row![icon(Icon::AudioLines, 14.0, skin.muted), text(line).size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(8).align_y(Alignment::Center).into()
+            } else {
+                space::vertical().height(0).into()
+            };
+            let replace: El<'a> = if v.custom_mix() {
+                space::horizontal().width(0).into()
+            } else {
+                button(skin, Kind::Secondary, None, "Replace original", Some(msg(ViewMsg::ShareMake(true))), Size::Md)
+            };
             column![
-                head(format!("This clip is {}, over your {limit_mb} MB limit, so Cinder makes a smaller copy.", crate::library::human_bytes(bytes))),
+                head(why),
                 row![
                     super::status_dot(skin, color, 8.0),
                     text(format!("{}p · {} fps · {}", fit.height, fit.fps, fit.quality.label())).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)),
@@ -318,10 +392,11 @@ fn share_pane<'a>(app: &'a Cinder, v: &'a Viewer, s: &'a Share) -> El<'a> {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
+                sound,
                 row![
                     space::horizontal(),
                     button(skin, Kind::Ghost, None, "Cancel", Some(msg(ViewMsg::ShareClose)), Size::Md),
-                    button(skin, Kind::Secondary, None, "Replace original", Some(msg(ViewMsg::ShareMake(true))), Size::Md),
+                    replace,
                     button(skin, Kind::Primary, Some(Icon::Check), "Save as new clip", Some(msg(ViewMsg::ShareMake(false))), Size::Md),
                 ]
                 .spacing(8),
@@ -382,6 +457,10 @@ struct Scrub {
     at: f64,
     /// The trim range, with handles, while trimming.
     range: Option<(f64, f64)>,
+    /// Loudness, 0..1 per slice of the clip, drawn as bars.
+    wave: Option<Arc<Vec<f32>>>,
+    /// Colour of the bars not played yet (or outside the trim range).
+    rest: Color,
 }
 
 #[derive(Default)]
@@ -440,6 +519,31 @@ impl canvas::Program<Message> for Scrub {
         let skin = self.skin;
         let mut f = Frame::new(renderer, bounds.size());
         let (w, h) = (bounds.width, bounds.height);
+        if let Some(wave) = self.wave.as_deref().filter(|w| !w.is_empty()) {
+            // Loudness bars: played (or kept) in the accent, the rest dim.
+            let lit = |x: f32| match self.range {
+                Some((a, b)) => x >= self.x(a, w) && x <= self.x(b, w),
+                None => x <= self.x(self.at, w),
+            };
+            let inset = if self.range.is_some() { HANDLE_W / 2.0 } else { 0.0 };
+            draw_wave(&mut f, wave, inset, w - 2.0 * inset, h, |x| if lit(x + inset) { skin.accent } else { self.rest });
+            let px = self.x(self.at, w);
+            match self.range {
+                Some((a, b)) => {
+                    for x in [self.x(a, w), self.x(b, w)] {
+                        let hx = (x - HANDLE_W / 2.0).clamp(0.0, w - HANDLE_W);
+                        f.fill(&Path::rounded_rectangle(Point::new(hx, 1.0), Sz::new(HANDLE_W, h - 2.0), 4.0.into()), skin.accent);
+                        f.fill(&Path::rounded_rectangle(Point::new(hx + HANDLE_W / 2.0 - 1.0, h * 0.3), Sz::new(2.0, h * 0.4), 1.0.into()), skin.on_accent);
+                    }
+                    f.fill_rectangle(Point::new(px - 1.0, 0.0), Sz::new(2.0, h), skin.text);
+                }
+                None => {
+                    f.fill_rectangle(Point::new(px - 1.0, 0.0), Sz::new(2.0, h), skin.text);
+                    f.fill(&Path::circle(Point::new(px.clamp(5.0, w - 5.0), 5.0), 5.0), skin.text);
+                }
+            }
+            return vec![f.into_geometry()];
+        }
         let track_h = 6.0;
         let y = (h - track_h) / 2.0;
         f.fill(&Path::rounded_rectangle(Point::new(0.0, y), Sz::new(w, track_h), (track_h / 2.0).into()), skin.wash(0.12));
@@ -475,6 +579,24 @@ impl canvas::Program<Message> for Scrub {
             return mouse::Interaction::ResizingHorizontally;
         }
         if cursor.is_over(bounds) { mouse::Interaction::Pointer } else { mouse::Interaction::default() }
+    }
+}
+
+/// Loudness as rounded bars, mirrored about the middle, `x0` to `x0 + w`.
+/// Each bar shows the loudest slice under it, so short peaks stay visible.
+fn draw_wave(f: &mut Frame, wave: &[f32], x0: f32, w: f32, h: f32, color: impl Fn(f32) -> Color) {
+    const BAR: f32 = 2.0;
+    const GAP: f32 = 1.5;
+    let n = ((w + GAP) / (BAR + GAP)).floor().max(1.0) as usize;
+    let len = wave.len();
+    let mid = h / 2.0;
+    for i in 0..n {
+        let a = i * len / n;
+        let b = ((i + 1) * len / n).max(a + 1).min(len);
+        let v = wave[a.min(len - 1)..b].iter().cloned().fold(0.0f32, f32::max);
+        let bh = (v * (h - 4.0)).max(2.0);
+        let x = x0 + i as f32 * (BAR + GAP);
+        f.fill(&Path::rounded_rectangle(Point::new(x, mid - bh / 2.0), Sz::new(BAR, bh), (BAR / 2.0).into()), color(x));
     }
 }
 

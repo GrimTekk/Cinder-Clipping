@@ -171,6 +171,89 @@ pub fn waveform(path: &Path, track: usize, per_second: u32) -> Result<Vec<f32>, 
     Ok(peaks)
 }
 
+/// Loudness of every audio stream, in one pass over the file: the RMS level
+/// (0.0 to 1.0, linear) of each `1 / per_second` slice of each stream, all
+/// channels and every sample counted. RMS rather than peak follows how loud
+/// a moment sounds; game audio peaks near full scale almost everywhere.
+pub fn loudness(path: &Path, per_second: u32) -> Result<Vec<Vec<f32>>, EncodeError> {
+    use ffmpeg::format::Sample;
+    super::init();
+    let mut ictx = ffmpeg::format::input(path)?;
+    let duration = (ictx.duration().max(0) as f64) / 1e6;
+    let per_second = per_second.max(1) as f64;
+    let bins = ((duration * per_second).ceil() as usize).clamp(1, 200_000);
+    struct Track {
+        index: usize,
+        tb: f64,
+        decoder: ffmpeg::decoder::Audio,
+        sums: Vec<f64>,
+        counts: Vec<u32>,
+    }
+    let mut tracks: Vec<Track> = Vec::new();
+    for s in ictx.streams().filter(|s| s.parameters().medium() == ffmpeg::media::Type::Audio) {
+        let decoder = ffmpeg::codec::context::Context::from_parameters(s.parameters())?.decoder().audio()?;
+        tracks.push(Track { index: s.index(), tb: f64::from(s.time_base()), decoder, sums: vec![0.0; bins], counts: vec![0; bins] });
+    }
+    let mut frame = ffmpeg::frame::Audio::empty();
+    let take = |t: &mut Track, frame: &ffmpeg::frame::Audio| {
+        let rate = frame.rate().max(1) as f64;
+        let n = frame.samples();
+        if n == 0 {
+            return;
+        }
+        let start = frame.pts().map(|p| p as f64 * t.tb).unwrap_or(0.0).max(0.0);
+        let planar = frame.is_planar();
+        let channels = frame.channels().max(1) as usize;
+        let (planes, per_plane) = if planar { (channels, n) } else { (1, n * channels) };
+        let frames_per_value = if planar { 1 } else { channels };
+        for p in 0..planes {
+            let data = frame.data(p);
+            let value = |i: usize| -> f32 {
+                match frame.format() {
+                    Sample::F32(_) => data.get(i * 4..i * 4 + 4).map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0.0),
+                    Sample::I16(_) => data.get(i * 2..i * 2 + 2).map(|b| i16::from_ne_bytes([b[0], b[1]]) as f32 / 32768.0).unwrap_or(0.0),
+                    Sample::I32(_) => data.get(i * 4..i * 4 + 4).map(|b| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2147483648.0).unwrap_or(0.0),
+                    Sample::F64(_) => data.get(i * 8..i * 8 + 8).map(|b| f64::from_ne_bytes(b.try_into().unwrap()) as f32).unwrap_or(0.0),
+                    _ => 0.0,
+                }
+            };
+            for i in 0..per_plane {
+                let b = ((start + (i / frames_per_value) as f64 / rate) * per_second) as usize;
+                if let (Some(s), Some(c)) = (t.sums.get_mut(b), t.counts.get_mut(b)) {
+                    let v = value(i) as f64;
+                    *s += v * v;
+                    *c += 1;
+                }
+            }
+        }
+    };
+    for (s, packet) in ictx.packets() {
+        let Some(t) = tracks.iter_mut().find(|t| t.index == s.index()) else { continue };
+        if t.decoder.send_packet(&packet).is_err() {
+            continue;
+        }
+        while t.decoder.receive_frame(&mut frame).is_ok() {
+            take(t, &frame);
+        }
+    }
+    for t in &mut tracks {
+        let _ = t.decoder.send_eof();
+        while t.decoder.receive_frame(&mut frame).is_ok() {
+            take(t, &frame);
+        }
+    }
+    Ok(tracks.into_iter().map(|t| t.sums.iter().zip(&t.counts).map(|(s, c)| if *c == 0 { 0.0 } else { (s / *c as f64).sqrt().min(1.0) as f32 }).collect()).collect())
+}
+
+/// RMS levels to a 0..1 height that shows loud moments: decibels from
+/// -48 dB (silence) to 0 dB.
+pub fn level_height(rms: f32) -> f32 {
+    if rms <= 0.0 {
+        return 0.0;
+    }
+    ((20.0 * rms.log10() + 48.0) / 48.0).clamp(0.0, 1.0)
+}
+
 /// One still from a quarter of the way in, where game footage is usually
 /// past any loading screen.
 pub fn poster(path: &Path, height: u32) -> Result<Thumb, EncodeError> {
@@ -220,4 +303,43 @@ pub fn info(path: &Path) -> Result<MediaInfo, EncodeError> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn level_heights_span_quiet_to_loud() {
+        assert_eq!(level_height(0.0), 0.0);
+        assert_eq!(level_height(1.0), 1.0);
+        assert!((level_height(10f32.powf(-24.0 / 20.0)) - 0.5).abs() < 1e-3, "-24 dB is half way");
+        assert_eq!(level_height(1e-6), 0.0);
+    }
+
+    /// Timing on a real clip: `CINDER_QA_CLIP=… cargo test --release loudness_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn loudness_timing() {
+        let Some(p) = std::env::var_os("CINDER_QA_CLIP") else { return };
+        let t = std::time::Instant::now();
+        let l = loudness(Path::new(&p), 20).unwrap();
+        eprintln!("{} tracks, {} bins each, in {:?}", l.len(), l.first().map_or(0, |v| v.len()), t.elapsed());
+        for (k, v) in l.iter().enumerate() {
+            let loud = v.iter().cloned().fold(0.0f32, f32::max);
+            eprintln!("track {k}: loudest {:.1} dB", 20.0 * loud.max(1e-9).log10());
+        }
+    }
+
+    /// Hover-scrub stills on a real clip: `CINDER_QA_CLIP=… cargo test --release filmstrip_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn filmstrip_timing() {
+        let Some(p) = std::env::var_os("CINDER_QA_CLIP") else { return };
+        let t = std::time::Instant::now();
+        let strip = filmstrip(Path::new(&p), 24, 216).unwrap();
+        let mut at: Vec<f64> = strip.iter().map(|s| s.at).collect();
+        at.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+        eprintln!("{} stills ({} distinct) of {}x{} in {:?}", strip.len(), at.len(), strip[0].width, strip[0].height, t.elapsed());
+    }
 }
