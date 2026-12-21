@@ -268,9 +268,9 @@ fn key_capture_layer(app: &Cinder) -> Option<El<'_>> {
         None => (held, true),
     };
     let prompt = if k.combo.is_some() {
-        "Press Enter or Save to keep it, or press other keys to try again."
+        "Press Enter to keep it, or try other keys."
     } else if keys.is_empty() {
-        "Press the keys you want, together. Hold Ctrl, Alt, Shift or Super, then press a key."
+        "Hold Ctrl, Alt, Shift or Super, then press a key."
     } else {
         "Now press the key that goes with them."
     };
@@ -338,7 +338,7 @@ fn close_question(app: &Cinder, id: iced::window::Id) -> El<'_> {
             row![container(icon(Icon::Power, 18.0, skin.accent)).padding(9).style(skin.fill(skin.soft(skin.accent, 0.14), 20.0)), text("Close Cinder?").size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading))]
                 .spacing(12)
                 .align_y(Alignment::Center),
-            text("In the tray, the replay buffer keeps going and shortcuts keep working. Quitting stops capture until you open Cinder again.").size(skin.type_size(Type::Body) - 0.5).style(skin.muted_text()),
+            text("In the tray, Cinder keeps capturing and your shortcuts still work. Quitting stops capture.").size(skin.type_size(Type::Body) - 0.5).style(skin.muted_text()),
             remember,
             row![
                 space::horizontal(),
@@ -369,7 +369,7 @@ fn confirm_layer(app: &Cinder) -> Option<El<'_>> {
         Confirm::ResetAndRunSetup => (
             Icon::Sparkles,
             "Start setup over?".into(),
-            "Every setting goes back to its default first: quality, buffer and clip lengths, audio, shortcuts, games, storage and appearance. Your clips, recordings and screenshots are not touched.".into(),
+            "All settings go back to their defaults. Your clips, recordings and screenshots are kept.".into(),
             "Reset and start setup",
             "Cancel",
             Message::ResetAndRunSetup,
@@ -386,7 +386,7 @@ fn confirm_layer(app: &Cinder) -> Option<El<'_>> {
         Confirm::Close(id) => return Some(close_question(app, id)),
         Confirm::DeleteFolder(name) => {
             danger = true;
-            (Icon::Trash2, format!("Delete \"{name}\"?"), "Only the folder goes; the captures in it stay in your library.".into(), "Delete folder", "Keep it", Message::DeleteFolderConfirmed(name))
+            (Icon::Trash2, format!("Delete \"{name}\"?"), "The captures inside stay in your library.".into(), "Delete folder", "Keep it", Message::DeleteFolderConfirmed(name))
         }
     };
     let tint = if danger { skin.recording } else { skin.accent };
@@ -502,7 +502,7 @@ pub fn screen_sizes(app: &Cinder) -> String {
 
 /// Discord's upload limits, as a three-way choice.
 pub fn share_size<'a>(skin: Skin, mb: u32) -> El<'a> {
-    segmented(skin, &[(10u32, "10 MB · Free"), (50, "50 MB · Nitro Basic"), (500, "500 MB · Nitro")], mb, |v| crate::app::edit(move |c| c.storage.share_limit_mb = v))
+    segmented(skin, &[(20u32, "20 MB · Free"), (50, "50 MB · Nitro Basic"), (500, "500 MB · Nitro")], mb, |v| crate::app::edit(move |c| c.storage.share_limit_mb = v))
 }
 
 /// A themed section: a coloured icon and a title over its contents, on a

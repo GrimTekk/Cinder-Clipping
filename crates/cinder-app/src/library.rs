@@ -74,15 +74,22 @@ impl LibraryItem {
         matches!(self.kind, MediaKind::Clip | MediaKind::Session)
     }
 
+    /// Every word of `q` is found in the title, file name, game, folder
+    /// (the Library folder or the one on disk), tags or notes.
     pub fn matches_search(&self, q: &str) -> bool {
-        let q = q.trim().to_lowercase();
-        if q.is_empty() {
+        let q = q.to_lowercase();
+        let words: Vec<&str> = q.split_whitespace().collect();
+        if words.is_empty() {
             return true;
         }
-        [self.name.as_str(), self.title.as_str(), self.game.as_str(), self.notes.as_str()]
-            .iter()
-            .any(|f| f.to_lowercase().contains(&q))
-            || self.tags.iter().any(|t| t.to_lowercase().contains(&q))
+        let disk_folder = self.path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+        let mut hay = [self.name.as_str(), self.title.as_str(), self.game.as_str(), self.notes.as_str(), self.folder.as_deref().unwrap_or(""), disk_folder].join("\n");
+        for t in &self.tags {
+            hay.push('\n');
+            hay.push_str(t);
+        }
+        let hay = hay.to_lowercase();
+        words.iter().all(|w| hay.contains(w))
     }
 }
 
@@ -805,6 +812,13 @@ mod tests {
         assert!(i.matches_search("apex legends"));
         assert!(i.matches_search("CLUTCH"));
         assert!(!i.matches_search("valorant"));
+        // Folders count, and every word must match somewhere.
+        let mut f = item("/v/Deep Rock/Boss fight.mkv");
+        f.folder = Some("Highlights".into());
+        assert!(f.matches_search("highlights"));
+        assert!(f.matches_search("deep rock boss"));
+        assert!(!f.matches_search("boss valorant"));
+        assert!(f.matches_search("   "));
         assert_eq!(split_tags(" a, b ,,a"), vec!["a", "b", "a"]);
     }
 

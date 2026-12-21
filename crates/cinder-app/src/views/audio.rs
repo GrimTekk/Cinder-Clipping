@@ -82,7 +82,7 @@ pub fn view(app: &Cinder) -> El<'_> {
         text(if !a.mic_enabled {
             "Turn the microphone on to see its level."
         } else if gate_on {
-            "This bar is your microphone as it comes in. Sound in the shaded part is silenced; raise the gate until keyboard and fan noise stay inside it while your voice goes past it."
+            "Your mic, live. Anything in the shaded part is muted: raise it until typing and fan noise stay inside, but your voice still goes past."
         } else {
             "Turn the gate on to silence the mic between words."
         })
@@ -102,7 +102,7 @@ pub fn view(app: &Cinder) -> El<'_> {
             container(
                 row![
                     icon(Icon::CircleAlert, 15.0, skin.warning),
-                    text("This input comes from an effects app (like Easy Effects), so it reaches Cinder only after that app's processing delay, and the bar lags your voice. Pick your microphone itself under Input for no delay; Cinder's own noise suppression can stand in for the effects.")
+                    text("This input goes through an effects app (like Easy Effects), so it lags a little. Pick your actual mic under Input to avoid the delay; Cinder's noise suppression can replace the effects.")
                         .size(skin.type_size(Type::Caption)),
                 ]
                 .spacing(10)
@@ -118,8 +118,8 @@ pub fn view(app: &Cinder) -> El<'_> {
     let (choices, selected) = mic_choices(app);
     let device_hint = match &app.inputs {
         None => "Looking for inputs…",
-        Some(Err(_)) => "Could not list the inputs, so the system default is used. Try Refresh.",
-        Some(Ok(_)) => "Only this input is recorded, and only on the Mic track. If it is unplugged, the system default stands in.",
+        Some(Err(_)) => "Couldn't list your inputs, so the system default is used. Try Refresh.",
+        Some(Ok(_)) => "Recorded on the Mic track. If it's unplugged, the system default is used.",
     };
     let device = row![
         super::dropdown::pick(skin, &choices, Some(selected), |c: MicChoice| edit(move |cfg| cfg.audio.mic_device = c.name.clone())),
@@ -130,11 +130,11 @@ pub fn view(app: &Cinder) -> El<'_> {
 
     let mic = column![
         setting(skin, "Input device", device_hint, device),
-        setting(skin, "Mono", "Puts the mic in both ears. For mics that only fill the left or right channel.", switch(skin, a.mic_mono, |v| edit(move |c| c.audio.mic_mono = v))),
+        setting(skin, "Mono", "For mics that only come through on one side.", switch(skin, a.mic_mono, |v| edit(move |c| c.audio.mic_mono = v))),
         setting(
             skin,
             "Noise suppression",
-            "Removes fans, keyboard and background hum. Built in (RNNoise), nothing to install.",
+            "Removes fan, keyboard and background noise.",
             switch(skin, a.mic_noise_suppression, |v| edit(move |c| c.audio.mic_noise_suppression = v)),
         ),
         setting(
@@ -195,11 +195,11 @@ pub fn view(app: &Cinder) -> El<'_> {
     .align_y(Alignment::Center);
 
     let mix = column![
-        super::setting_block(skin, "Desktop and mic balance", "How loud your desktop sound (Game and the app tracks) and your mic are in the Master track. The separate tracks keep their full level.", balance),
+        super::setting_block(skin, "Desktop and mic balance", "Desktop vs. mic volume in the Master track. Separate tracks aren't affected.", balance),
         super::setting_block(
             skin,
             "Audio sync offset",
-            "Moves every audio track against the video in saved files. Positive plays the sound later, negative earlier. Applies to new clips and recordings.",
+            "Shifts audio against video in new captures. Positive delays the sound, negative plays it earlier.",
             sync
         ),
     ]
@@ -207,7 +207,7 @@ pub fn view(app: &Cinder) -> El<'_> {
 
     let titles = &app.status.audio_tracks;
     let live = match titles.len() {
-        0 => "Not capturing right now".to_string(),
+        0 => "Not capturing".to_string(),
         1 => "Recording 1 track".to_string(),
         n => format!("Recording {n} tracks"),
     };
@@ -217,7 +217,7 @@ pub fn view(app: &Cinder) -> El<'_> {
             container(
                 row![
                     icon(Icon::Clock, 16.0, skin.warning),
-                    text("Your changes start with the next recording. This one keeps its tracks, so nothing moves halfway through.").size(skin.type_size(Type::Label)),
+                    text("Changes apply from the next recording.").size(skin.type_size(Type::Label)),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
@@ -275,7 +275,7 @@ fn tracks(app: &Cinder) -> El<'_> {
         app,
         (Icon::Layers, hue::PURPLE),
         "Master".into(),
-        "Everything below, mixed, for players that only play one track".into(),
+        "Everything mixed, for players that only play one track".into(),
         a.master_enabled,
         switch(skin, a.master_enabled, |v| edit(move |c| c.audio.master_enabled = v)),
     ));
@@ -291,9 +291,9 @@ fn tracks(app: &Cinder) -> El<'_> {
         }
     }
     let about = match games.len() {
-        0 => "Detected and added games. None is making sound right now.".to_string(),
-        1 => "Sound from your game".to_string(),
-        n => format!("Sound from {n} games"),
+        0 => "No games playing sound".to_string(),
+        1 => "1 game playing".to_string(),
+        n => format!("{n} games playing"),
     };
     col = col.push(super::divider(skin)).push(track_row(app, (Icon::Gamepad2, hue::GREEN), "Game".into(), about, true, space::horizontal().width(0).into()));
     for (g, muted) in games {
@@ -371,7 +371,7 @@ fn tracks(app: &Cinder) -> El<'_> {
 
     let add = button(skin, Kind::Secondary, Some(Icon::Plus), "Add an app", Some(Message::OpenAppPicker(PickerTarget::AppTrack)), Size::Sm);
     col = col.push(super::divider(skin)).push(
-        row![add, text("Chat, music or anything else: each app gets a track of its own, so it can be turned down or cut later.").size(skin.type_size(Type::Caption)).style(skin.muted_text())]
+        row![add, text("Each app here gets its own track, so you can turn it down or cut it later.").size(skin.type_size(Type::Caption)).style(skin.muted_text())]
             .spacing(12)
             .align_y(Alignment::Center),
     );
@@ -412,7 +412,7 @@ fn not_recorded(app: &Cinder) -> Option<El<'_>> {
             .align_y(Alignment::Center),
         );
     }
-    Some(panel(skin, Icon::EyeOff, hue::ORANGE, "Playing, not recorded", "These apps are making sound but aren't a game or on a track.", None, col))
+    Some(panel(skin, Icon::EyeOff, hue::ORANGE, "Playing, not recorded", "Not a game and not on a track, so they're left out.", None, col))
 }
 
 #[allow(dead_code)]

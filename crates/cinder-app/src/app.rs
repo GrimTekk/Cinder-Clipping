@@ -1305,7 +1305,7 @@ impl Cinder {
                     self.drop_missing_from_editor();
                     self.thumbs.retain(|p, _| snap_contains(&self.library, p));
                     if !snap.removed.is_empty() {
-                        let body = format!("{} file(s) removed by your storage rules. Starred captures are never removed.", snap.removed.len());
+                        let body = format!("Removed {} old capture(s) to stay within your storage rules. Favourites are kept.", snap.removed.len());
                         self.toast(ToastKind::Info, "Storage cleaned up", &body, None);
                     }
                     if let Some(shortfall) = snap.cleanup {
@@ -1616,7 +1616,7 @@ impl Cinder {
                                 for item in self.library.iter_mut().filter(|i| paths.contains(&i.path)) {
                                     item.starred = true;
                                 }
-                                self.toast(ToastKind::Info, "Added to Favourites", &if n == 1 { "Starred".to_string() } else { format!("{n} captures starred") }, None);
+                                self.toast(ToastKind::Info, "Added to Favourites", &if n == 1 { "1 capture".to_string() } else { format!("{n} captures") }, None);
                                 return self.library_op(move |db| {
                                     for p in &paths {
                                         library::set_starred(db, p, true).map_err(|e| e.to_string())?;
@@ -2501,6 +2501,12 @@ impl Cinder {
                 _ => None,
             }),
         ];
+        // Age rules ("remove clips after 30 days") also have to fire while
+        // Cinder sits in the tray for days without saving anything.
+        let rules = &self.config.storage.cleanup;
+        if rules.delete_clips_older_than_days.is_some() || rules.delete_sessions_older_than_days.is_some() {
+            subs.push(iced::time::every(std::time::Duration::from_secs(6 * 3600)).map(|_| Message::RefreshLibrary));
+        }
         // The Editor's decoder thread exists only while the Editor is on
         // screen; leaving the tab ends it and frees its memory.
         if self.tab == Tab::Editor && self.window.is_some() {
@@ -2852,7 +2858,7 @@ pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> +
 /// What to tell the user when starred captures keep storage over the limit.
 pub fn storage_warning_text(sf: &cinder_core::cleanup::Shortfall) -> String {
     format!(
-        "Still {} over the limit: the rest is {} starred capture{} ({}), and starred captures are never removed. Unstar some, raise the limit, or free space yourself.",
+        "Still {} over the limit because of {} favourite{} ({}), which are never removed. Remove some from Favourites or raise the limit.",
         library::human_bytes(sf.over_by),
         sf.starred,
         if sf.starred == 1 { "" } else { "s" },

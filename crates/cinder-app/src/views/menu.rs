@@ -99,7 +99,7 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
             }
             v.push(item(Icon::Info, "Details", Message::SelectItem(Some(path.clone()))));
             v.push(item(Icon::Pencil, "Rename…", Message::StartRename(path.clone())));
-            v.push(item(Icon::Star, if it.starred { "Remove star" } else { "Star" }, Message::ToggleStar(path.clone())));
+            v.push(item(Icon::Star, if it.starred { "Remove from Favourites" } else { "Add to Favourites" }, Message::ToggleStar(path.clone())));
             v.push(Entry::Separator);
             v.push(item(Icon::FolderOpen, "Show in folder", Message::Reveal(path.clone())));
             v.push(item(Icon::CopyPlus, "Copy file path", Message::CopyPath(path.clone())));

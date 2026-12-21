@@ -1,4 +1,4 @@
-//! Copies that fit a size limit, for chat apps (Discord's free 10/20 MB,
+//! Copies that fit a size limit, for chat apps (Discord's free 20 MB,
 //! Nitro's 50 or 500 MB): one H.264 + AAC MP4, every track mixed into one
 //! (chat apps play only the first), picture size and frame rate chosen so
 //! the bits left per pixel still look clean, encoded in two passes so the

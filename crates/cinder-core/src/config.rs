@@ -591,7 +591,7 @@ pub struct Storage {
     /// Put clips and recordings in a folder per game (inside the Clips and
     /// Sessions folders). Captures with no game stay at the top.
     pub per_game_folders: bool,
-    /// The size limit for chat copies, in MB: 10 (Discord free), 50 (Nitro
+    /// The size limit for chat copies, in MB: 20 (Discord free), 50 (Nitro
     /// Basic) or 500 (Nitro).
     pub share_limit_mb: u32,
     pub cleanup: CleanupRules,
@@ -622,7 +622,7 @@ impl Default for Storage {
             projects_dir: root.join("Projects"),
             filename_template: crate::template::DEFAULT_TEMPLATE.into(),
             per_game_folders: true,
-            share_limit_mb: 10,
+            share_limit_mb: 20,
             cleanup: CleanupRules::default(),
         }
     }
@@ -723,6 +723,11 @@ impl Config {
                 if c.storage.filename_template == crate::template::OLD_DEFAULT_TEMPLATE {
                     c.storage.filename_template = crate::template::DEFAULT_TEMPLATE.into();
                 }
+                // Discord's free limit went from 10 MB to 20 MB; 10 was only
+                // ever the free choice, so it follows.
+                if c.storage.share_limit_mb == 10 {
+                    c.storage.share_limit_mb = 20;
+                }
                 Ok(c)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -761,6 +766,19 @@ mod tests {
         let c: Config = toml::from_str("[capture]\nreplay_seconds = 300\n").unwrap();
         assert_eq!(c.capture.replay_seconds, 300);
         assert_eq!(c.capture.container, Container::Mkv);
+    }
+
+    #[test]
+    fn old_discord_free_limit_moves_to_20_mb() {
+        let dir = std::env::temp_dir().join(format!("cinder-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[storage]\nshare_limit_mb = 10\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap().storage.share_limit_mb, 20);
+        std::fs::write(&path, "[storage]\nshare_limit_mb = 50\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap().storage.share_limit_mb, 50, "Nitro choices are kept");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(Config::default().storage.share_limit_mb, 20);
     }
 
     #[test]

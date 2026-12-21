@@ -122,7 +122,7 @@ fn clips(app: &Cinder) -> El<'_> {
                 column![
                     icon(Icon::History, 20.0, skin.muted),
                     text(if rest.is_empty() { "Your next clips line up here" } else { "More clips line up here" }).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)),
-                    text("The newest is always the big one; the three before it sit beside it.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+                    text("Your latest capture, with the three before it.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
                 ]
                 .spacing(6)
                 .align_x(Alignment::Center),

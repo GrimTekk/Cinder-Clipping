@@ -76,16 +76,16 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
     let step = app.wizard?.min(STEPS - 1);
     let skin = app.skin;
     let (glyph, tint, title, blurb, body) = match step {
-        0 => (Icon::Sparkles, super::hue::ORANGE, "Welcome to Cinder", "Cinder keeps the last moments of your screen in a replay buffer, so you can save a clip after something great happens. A few choices and you're set.", welcome(app)),
-        1 => (Icon::Palette, super::hue::PURPLE, "Make it yours", "Pick a theme and an accent colour. Everything here can be changed later under Settings › Appearance.", look(app)),
-        2 => (Icon::Monitor, super::hue::BLUE, "What to capture", "Everything on your monitor, or only your games. Your desktop asks once which screen to share; Cinder remembers the answer.", screen(app)),
-        3 => (Icon::Gauge, super::hue::GREEN, "Video quality", "Higher settings look better but ask more of your PC while you play. Light is easiest on it; Settings › Capture has the fine-tuning.", quality(app)),
-        4 => (Icon::History, super::hue::GREEN, "Buffer length", "How far back Cinder can reach when you save. Longer buffers use more memory, shown live below.", buffer(app)),
-        5 => (Icon::Scissors, super::hue::YELLOW, "Clip length", "How much one press of Save clip keeps. It can be shorter than the buffer.", clip(app)),
-        6 => (Icon::Mic, super::hue::BLUE, "Microphone", "Your voice gets a track of its own, so it can be turned down or cut later. Talk and watch the meter.", mic(app)),
-        7 => (Icon::AudioLines, super::hue::GREEN, "Audio tracks", "Games share the Game track. Chat, music and other apps each get their own, and only apps you list are recorded.", tracks(app)),
-        8 => (Icon::Keyboard, super::hue::ORANGE, "Shortcuts", "Shortcuts work while you play. Press Change and then the keys you want, together.", keys(app)),
-        _ => (Icon::CircleCheck, super::hue::GREEN, "All set", "Cinder runs in the tray and keeps the buffer going while the window is closed.", done(app)),
+        0 => (Icon::Sparkles, super::hue::ORANGE, "Welcome to Cinder", "Cinder keeps the last few minutes of your screen, so you can save a clip after something great happens. A few quick choices and you're set.", welcome(app)),
+        1 => (Icon::Palette, super::hue::PURPLE, "Make it yours", "Pick a theme and an accent colour. You can change these later.", look(app)),
+        2 => (Icon::Monitor, super::hue::BLUE, "What to capture", "Your whole screen, or only your games. Your desktop will ask once which screen to share.", screen(app)),
+        3 => (Icon::Gauge, super::hue::GREEN, "Video quality", "Higher looks better but costs more performance in game. Light is easiest on your PC.", quality(app)),
+        4 => (Icon::History, super::hue::GREEN, "Buffer length", "How far back you can save. Longer uses more memory.", buffer(app)),
+        5 => (Icon::Scissors, super::hue::YELLOW, "Clip length", "How much each Save clip keeps.", clip(app)),
+        6 => (Icon::Mic, super::hue::BLUE, "Microphone", "Your voice gets its own track. Say something and watch the meter.", mic(app)),
+        7 => (Icon::AudioLines, super::hue::GREEN, "Audio tracks", "Games go on the Game track. Apps you list get their own track; other apps aren't recorded.", tracks(app)),
+        8 => (Icon::Keyboard, super::hue::ORANGE, "Shortcuts", "These work in game. Click Change, then press your keys.", keys(app)),
+        _ => (Icon::CircleCheck, super::hue::GREEN, "All set", "Cinder keeps running in the tray when you close the window.", done(app)),
     };
 
     // The step list: done ones ticked, this one lit, the rest waiting.
@@ -218,7 +218,7 @@ fn tracks(app: &Cinder) -> El<'_> {
         .into()
     };
     let mut items: Vec<El<'_>> = vec![
-        line(Icon::Gamepad2, super::hue::PURPLE, "Game".into(), "Every game Cinder finds, mixed; each can be muted on the Audio page.", space::horizontal().width(0).into()),
+        line(Icon::Gamepad2, super::hue::PURPLE, "Game".into(), "All detected games, mixed. Mute any of them on the Audio page.", space::horizontal().width(0).into()),
         line(Icon::Mic, super::hue::BLUE, "Mic".into(), if a.mic_enabled { "Your microphone" } else { "Off: switch it on in the last step" }, space::horizontal().width(0).into()),
     ];
     for entry in a.app_track_list() {
@@ -234,8 +234,8 @@ fn tracks(app: &Cinder) -> El<'_> {
     column![
         rows(skin, vec![setting(skin, "Separate tracks for apps", "Off: only the game and your mic are recorded.", switch(skin, a.app_tracks_enabled, |v| edit(move |c| c.audio.app_tracks_enabled = v)))]),
         container(Column::with_children(items).spacing(skin.sp(1.5))).padding(skin.sp(2.0)).width(Length::Fill).style(skin.well()),
-        row![add, text("Pick from what is playing or installed, and say whether it gets a track or is a game.").size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(12).align_y(Alignment::Center),
-        note(skin, Icon::Info, "Sound from apps that are not a game and have no track is left out, so a video in your browser never ends up in a clip.".into()),
+        row![add, text("Pick from running or installed apps.").size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(12).align_y(Alignment::Center),
+        note(skin, Icon::Info, "Other apps aren't recorded, so a browser video never ends up in a clip.".into()),
     ]
     .spacing(skin.sp(1.5))
     .into()
@@ -261,9 +261,9 @@ fn welcome(app: &Cinder) -> El<'_> {
         .into()
     };
     column![
-        point(Icon::History, "Replay buffer", "Press a key to save what just happened, up to the last 30 minutes."),
-        point(Icon::CircleDot, "Recordings", "Start and stop by hand, or record whole game sessions automatically."),
-        point(Icon::Scissors, "Quick edits", "Trim, cut and stitch clips in the Editor, with each audio track separate."),
+        point(Icon::History, "Replay buffer", "Press a key to save what just happened."),
+        point(Icon::CircleDot, "Recordings", "Record by hand, or whole game sessions automatically."),
+        point(Icon::Scissors, "Quick edits", "Trim, cut and join clips, with every audio track separate."),
     ]
     .spacing(skin.sp(1.75))
     .into()
@@ -322,7 +322,7 @@ fn screen(app: &Cinder) -> El<'_> {
     let cap = &app.config.capture;
     let modes = row![
         tile(skin, Icon::Monitor, "Everything on my monitor", "Desktop, apps and games: whatever is on screen.".into(), !cap.games_only, edit(|c| c.capture.games_only = false)),
-        tile(skin, Icon::Gamepad2, "Only games", "Buffers only while a game is in front; your desktop is never kept.".into(), cap.games_only, edit(|c| c.capture.games_only = true)),
+        tile(skin, Icon::Gamepad2, "Only games", "Only captures while a game is in focus.".into(), cap.games_only, edit(|c| c.capture.games_only = true)),
     ]
     .spacing(skin.sp(1.0));
     column![
@@ -333,21 +333,21 @@ fn screen(app: &Cinder) -> El<'_> {
                 setting(
                     skin,
                     "Screen",
-                    "Pick the monitor your games run on; it keeps working when games restart.",
+                    "Pick the monitor you play on.",
                     row![status_dot(skin, color, 8.0), text(format!("{state}{res}")).size(skin.type_size(Type::Label)), button(skin, Kind::Secondary, Some(Icon::Monitor), "Choose…", Some(Message::ReselectScreen), Size::Sm)]
                         .spacing(10)
                         .align_y(Alignment::Center),
                 ),
-                setting(skin, "A folder for each game", "Saved clips are sorted into folders named after the game.", switch(skin, app.config.storage.per_game_folders, |v| edit(move |c| c.storage.per_game_folders = v))),
+                setting(skin, "A folder for each game", "Sorts clips into a folder per game.", switch(skin, app.config.storage.per_game_folders, |v| edit(move |c| c.storage.per_game_folders = v))),
             ],
         ),
         note(
             skin,
             Icon::Info,
             if cap.games_only {
-                "Steam, Proton, Lutris, Heroic and Flatpak games are found on their own. Add others in Settings > Games.".into()
+                "Steam, Proton, Lutris, Heroic and Flatpak games are found automatically. Add others in Settings › Games.".into()
             } else {
-                "To keep an app out of your clips (a password manager, say), add it to Never record these apps in Settings > Capture.".into()
+                "To keep an app (like a password manager) out of clips, add it under Settings › Capture › Never record.".into()
             }
         ),
     ]
@@ -396,7 +396,7 @@ fn quality(app: &Cinder) -> El<'_> {
     let mut items = vec![setting(
         skin,
         "10-bit colour",
-        "Smoother gradients with HEVC or AV1. Needs a GPU that encodes 10-bit HEVC (most from 2016 on).",
+        "Smoother gradients. Needs a GPU from about 2016 or newer.",
         switch(skin, ten, |v| custom(move |prof| {
             let mut c = Capture { custom: prof.clone(), preset: Preset::Custom, ..Default::default() };
             set_ten_bit(&mut c, v);
@@ -407,7 +407,7 @@ fn quality(app: &Cinder) -> El<'_> {
         items.push(setting(
             skin,
             "HDR",
-            "Auto keeps HDR screens in HDR and everything else in SDR.",
+            "Auto records HDR only when your screen is in HDR.",
             pick(skin, &HdrMode::ALL[..], Some(p.hdr), |m| custom(move |prof| prof.hdr = m)),
         ));
     }
@@ -438,7 +438,7 @@ fn buffer(app: &Cinder) -> El<'_> {
                 setting(
                     skin,
                     "Spill to disk",
-                    "Past the memory limit, older footage moves to your cache folder instead of being dropped.",
+                    "Older footage moves to disk instead of being lost when memory is full.",
                     switch(skin, cap.replay_spill_to_disk, |v| edit(move |c| c.capture.replay_spill_to_disk = v)),
                 ),
             ],
@@ -459,7 +459,7 @@ fn clip(app: &Cinder) -> El<'_> {
     let mut items = vec![setting(
         skin,
         "Clear the buffer after saving",
-        "Each clip starts where the last one ended, so clips never repeat footage.",
+        "Each clip starts where the last one ended, so nothing repeats.",
         switch(skin, cap.clear_after_save, |v| edit(move |c| c.capture.clear_after_save = v)),
     )];
     if cap.clip_seconds.is_some_and(|s| s < buf) {
@@ -474,7 +474,7 @@ fn clip(app: &Cinder) -> El<'_> {
     items.push(setting(
         skin,
         "A quick 15-second key",
-        "Alt+Shift+F10 saves just the last 15 seconds, for quick reactions. More keys in Settings > Hotkeys.",
+        "Alt+Shift+F10 saves just the last 15 seconds. Add more in Settings › Hotkeys.",
         switch(skin, quick15, |v| {
             edit(move |c| {
                 c.hotkeys.extra_clips.retain(|k| k.seconds != 15);
@@ -523,7 +523,7 @@ fn mic(app: &Cinder) -> El<'_> {
     let mut items = vec![setting(skin, "Record my microphone", "On its own track in every file, and in the Master mix.", switch(skin, a.mic_enabled, |v| edit(move |c| c.audio.mic_enabled = v)))];
     if a.mic_enabled {
         items.push(setting(skin, "Input", hint, device));
-        items.push(setting(skin, "Mono", "Puts a one-channel mic in both ears instead of only the left.", switch(skin, a.mic_mono, |v| edit(move |c| c.audio.mic_mono = v))));
+        items.push(setting(skin, "Mono", "For mics that only come through on one side.", switch(skin, a.mic_mono, |v| edit(move |c| c.audio.mic_mono = v))));
         items.push(setting(skin, "Noise suppression", "Removes keyboard clatter and fans.", switch(skin, a.mic_noise_suppression, |v| edit(move |c| c.audio.mic_noise_suppression = v))));
         items.push(super::meter(skin, "Level", &app.mic_meter, true));
         let (d, m) = a.balance_gains();
@@ -543,7 +543,7 @@ fn mic(app: &Cinder) -> El<'_> {
             ),
         ));
     }
-    column![rows(skin, items), note(skin, Icon::Info, "Noise suppression is built in; there is nothing to install.".into())].spacing(skin.sp(1.5)).into()
+    column![rows(skin, items), note(skin, Icon::Info, "Removes fan, keyboard and background noise.".into())].spacing(skin.sp(1.5)).into()
 }
 
 fn keys(app: &Cinder) -> El<'_> {
@@ -563,7 +563,7 @@ fn keys(app: &Cinder) -> El<'_> {
     )]
     .spacing(skin.sp(1.5));
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        col = col.push(note(skin, Icon::Keyboard, "On Wayland your desktop asks once to allow these shortcuts. Allow them so they work inside games.".into()));
+        col = col.push(note(skin, Icon::Keyboard, "Your desktop will ask once to allow these. Allow them so they work in games.".into()));
     }
     let fb = &app.config.feedback;
     let mut feedback = vec![setting(skin, "Play a sound when a clip is saved", "So you know it worked without leaving the game.", switch(skin, fb.sound, |v| edit(move |c| c.feedback.sound = v)))];
@@ -572,7 +572,7 @@ fn keys(app: &Cinder) -> El<'_> {
     }
     feedback.push(setting(skin, "Desktop notifications", "", pick(skin, &NotifyWhen::ALL[..], Some(fb.notify), |v| edit(move |c| c.feedback.notify = v))));
     col = col.push(super::overline(skin, "When something is saved")).push(rows(skin, feedback));
-    col = col.push(note(skin, Icon::Info, "More keys, like ones that save only the last 15 or 30 seconds, are in Settings > Hotkeys.".into()));
+    col = col.push(note(skin, Icon::Info, "Add keys for shorter clips in Settings › Hotkeys.".into()));
     col.into()
 }
 
@@ -614,9 +614,9 @@ fn done(app: &Cinder) -> El<'_> {
         skin,
         vec![
             setting(skin, "Discord upload limit", "Share fits clips to it. Pick your plan.", super::share_size(skin, app.config.storage.share_limit_mb)),
-            setting(skin, "Start when you log in", "The replay buffer is ready from the moment you sit down.", switch(skin, app.config.general.start_on_login, |v| edit(move |c| c.general.start_on_login = v))),
+            setting(skin, "Start when you log in", "Ready to clip as soon as you log in.", switch(skin, app.config.general.start_on_login, |v| edit(move |c| c.general.start_on_login = v))),
         ],
     );
-    let extras: Vec<El<'_>> = vec![summary.into(), share, note(skin, Icon::Bell, "Everything here can be changed later in Settings; Run setup again there starts over from the defaults.".into())];
+    let extras: Vec<El<'_>> = vec![summary.into(), share, note(skin, Icon::Bell, "You can change all of this later in Settings.".into())];
     column![hero, Column::with_children(extras).spacing(skin.sp(1.0))].spacing(skin.sp(2.0)).into()
 }

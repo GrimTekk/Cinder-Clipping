@@ -19,7 +19,7 @@ use iced::{Alignment, Border, Color, ContentFit, Length, Shadow};
 pub fn view(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let totals = Totals::of(&app.library);
-    let search = text_input("Search titles, games, tags", &app.library_search)
+    let search = text_input("Search titles, games, folders", &app.library_search)
         .id(super::SEARCH_INPUT)
         .on_input(Message::LibrarySearch)
         .padding([9, 12])
@@ -64,7 +64,7 @@ pub fn view(app: &Cinder) -> El<'_> {
     } else if items.is_empty() {
         match (&app.library_folder, app.library_filter) {
             (Some(_), _) => empty_state(skin, Icon::Folder, "This folder is empty", "Drag captures onto it in the sidebar, or pick it under Folder in a capture's details.", None),
-            (None, LibraryFilter::Starred) => empty_state(skin, Icon::Star, "No favourites yet", "Star a capture, or drag it onto Favourites, to keep it here. Favourites are never cleaned up.", None),
+            (None, LibraryFilter::Starred) => empty_state(skin, Icon::Star, "No favourites yet", "Drag a capture here or add it from its menu. Favourites are never cleaned up.", None),
             _ if !app.library_search.trim().is_empty() => empty_state(skin, Icon::Search, "No matches", "Try another word, or another tab.", None),
             (None, LibraryFilter::Sessions) => empty_state(skin, Icon::Video, "No sessions yet", "Recordings you start and stop yourself land here.", None),
             (None, LibraryFilter::Screenshots) => empty_state(skin, Icon::Image, "No screenshots yet", "Take one with the Screenshot shortcut.", None),
@@ -110,7 +110,7 @@ fn bulk_bar(app: &Cinder) -> El<'_> {
         ]
         .spacing(1),
         space::horizontal(),
-        button(skin, Kind::Quiet, Some(Icon::Star), if all_starred { "Unstar" } else { "Star" }, Some(Message::BulkStar(!all_starred)), Size::Sm),
+        button(skin, Kind::Quiet, Some(Icon::Star), if all_starred { "Remove from Favourites" } else { "Add to Favourites" }, Some(Message::BulkStar(!all_starred)), Size::Sm),
         super::dropdown::dropdown(skin, "Move to folder", folder_opts.into_iter().map(|f| { let m = Message::BulkFolder((f != "No folder").then(|| f.clone())); (f, m) }).collect(), None),
         button(skin, Kind::Quiet, Some(Icon::Film), "Add to Editor", (videos > 0).then_some(Message::BulkToEditor), Size::Sm),
         button(skin, Kind::Danger, Some(Icon::Trash2), "Move to trash", Some(Message::BulkTrash), Size::Sm),

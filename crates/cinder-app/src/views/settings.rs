@@ -184,7 +184,7 @@ fn general(app: &Cinder) -> El<'_> {
             skin,
             vec![
                 setting(skin, "Start hidden in the tray", "Capture still runs; open it from the tray.", switch(skin, g.start_minimized, |v| edit(move |c| c.general.start_minimized = v))),
-                setting(skin, "Start when you log in", "Cinder opens with your desktop, so the replay buffer is always ready.", switch(skin, g.start_on_login, |v| edit(move |c| c.general.start_on_login = v))),
+                setting(skin, "Start when you log in", "So you're always ready to clip.", switch(skin, g.start_on_login, |v| edit(move |c| c.general.start_on_login = v))),
                 setting(
                     skin,
                     "Closing the window",
@@ -196,7 +196,7 @@ fn general(app: &Cinder) -> El<'_> {
                         |v| edit(move |c| c.general.on_close = v),
                     ),
                 ),
-                setting(skin, "First-run setup", "Puts every setting back to its default and starts setup.", button(skin, Kind::Secondary, Some(Icon::Sparkles), "Run setup again…", Some(Message::RunSetup), Size::Sm)),
+                setting(skin, "First-run setup", "Resets all settings and runs setup again.", button(skin, Kind::Secondary, Some(Icon::Sparkles), "Run setup again…", Some(Message::RunSetup), Size::Sm)),
             ],
         ),
     );
@@ -218,9 +218,9 @@ fn general(app: &Cinder) -> El<'_> {
             skin,
             vec![
                 setting(skin, "Play a sound", "So you know a clip saved without leaving the game.", switch(skin, fb.sound, |v| edit(move |c| c.feedback.sound = v))),
-                setting(skin, "Sound", "OGG, Opus, WAV, MP3 or FLAC; the first 4 seconds play. Cinder keeps its own copy.", sound_controls),
+                setting(skin, "Sound", "OGG, Opus, WAV, MP3 or FLAC. Up to 4 seconds.", sound_controls),
                 setting(skin, "Volume", "", slide(skin, 0.0..=1.0, fb.sound_volume, 0.05, format!("{:.0}%", fb.sound_volume * 100.0), |v| edit(move |c| c.feedback.sound_volume = v))),
-                setting(skin, "Desktop notifications", "For saved clips and recordings. Click one to open the file.", pick(skin, &NotifyWhen::ALL[..], Some(fb.notify), |v| edit(move |c| c.feedback.notify = v))),
+                setting(skin, "Desktop notifications", "Click it to open the clip.", pick(skin, &NotifyWhen::ALL[..], Some(fb.notify), |v| edit(move |c| c.feedback.notify = v))),
             ],
         ),
     );
@@ -238,7 +238,7 @@ fn general(app: &Cinder) -> El<'_> {
         rows(
             skin,
             vec![
-                setting(skin, "Check for updates", "Once a day at most, from GitHub. Nothing is installed by itself.", switch(skin, up.check, |v| edit(move |c| c.updates.check = v))),
+                setting(skin, "Check for updates", "Checks GitHub once a day. Nothing installs without asking.", switch(skin, up.check, |v| edit(move |c| c.updates.check = v))),
                 setting(
                     skin,
                     "Status",
@@ -429,11 +429,11 @@ fn capture(app: &Cinder) -> El<'_> {
     let presets = grid;
 
     let replay_hint = match (over_ram, cap.replay_spill_to_disk) {
-        (true, true) => "Bigger than your memory limit: the oldest part lives on disk until it is needed.",
-        (true, false) => "Bigger than your memory limit, and spilling is off: the buffer will be shorter than this.",
+        (true, true) => "Larger than your memory limit, so the oldest part is kept on disk.",
+        (true, false) => "Larger than your memory limit, and disk overflow is off, so you'll get less than this.",
         _ => "",
     };
-    let ram_hint = if cap.replay_spill_to_disk { "The newest footage stays in RAM; older footage spills to disk." } else { "Footage past this is dropped." };
+    let ram_hint = if cap.replay_spill_to_disk { "Newest footage stays in memory; older footage moves to disk." } else { "Footage past this is dropped." };
     let (screen_color, screen_text) = match app.status.capture {
         cinder_engine::CaptureState::Live => (skin.success, "Sharing your screen"),
         cinder_engine::CaptureState::Paused => (skin.muted, "Shared, paused while nothing is recording"),
@@ -475,7 +475,7 @@ fn capture(app: &Cinder) -> El<'_> {
                     }),
                 ),
                 buffer_estimate(app),
-                setting(skin, "Clip length", "How much Save clip saves. Extra clip keys under Hotkeys save their own lengths.", clip_length(app)),
+                setting(skin, "Clip length", "How much each Save clip keeps.", clip_length(app)),
                 setting(
                     skin,
                     "Clear the buffer after saving",
@@ -503,7 +503,7 @@ fn capture(app: &Cinder) -> El<'_> {
                 super::setting_block(
                     skin,
                     "Never record these apps",
-                    "While one is in front, capture pauses and its sound is left out.",
+                    "Capture pauses while one of these is in focus.",
                     blocklist(app),
                 ),
                 setting(
@@ -546,7 +546,7 @@ fn capture(app: &Cinder) -> El<'_> {
     let mut compat_rows = vec![setting(
         skin,
         "Capture method",
-        "On the graphics card is smoothest. Copy frames if capture shows glitches or a black screen.",
+        "GPU is smoothest. Switch to Copy frames if you see glitches or a black screen.",
         segmented(skin, &[(true, "On the graphics card"), (false, "Copy frames")], cap.gpu_capture, |v| edit(move |c| c.capture.gpu_capture = v)),
     )];
     if gpus.len() > 1 || cap.gpu_device.is_some() {
@@ -689,7 +689,7 @@ fn encoder_pro<'a>(app: &'a Cinder, p: &EncoderProfile) -> El<'a> {
             setting(
                 skin,
                 "HDR",
-                "HDR10 needs 10-bit HEVC or AV1. Auto follows the screen when your desktop marks it as HDR; HDR screens are tone-mapped when saving SDR.",
+                "HDR needs 10-bit HEVC or AV1. Auto follows your screen.",
                 segmented(skin, &[(HdrMode::Off, "Off"), (HdrMode::Auto, "Auto"), (HdrMode::On, "Always")], p.hdr, |v| {
                     custom(move |p| {
                         p.hdr = v;
@@ -703,7 +703,7 @@ fn encoder_pro<'a>(app: &'a Cinder, p: &EncoderProfile) -> El<'a> {
                     })
                 }),
             ),
-            setting(skin, "HDR peak brightness (nits)", "Brightest highlight: written into HDR files, and where HDR screens are tone-mapped from.", custom_num(skin, p.hdr_peak_nits, |p, v| p.hdr_peak_nits = v)),
+            setting(skin, "HDR peak brightness (nits)", "Your screen's peak brightness. Used for HDR files and HDR-to-SDR conversion.", custom_num(skin, p.hdr_peak_nits, |p, v| p.hdr_peak_nits = v)),
         ],
     );
     let extra = group(
@@ -752,7 +752,7 @@ fn hotkeys(app: &Cinder) -> El<'_> {
                 let valid = value.trim().is_empty() || Combo::parse(value).is_some();
                 // What the desktop actually bound, when it says.
                 let bound = bound_for(*action);
-                let hint: &str = if !valid { "Not a key combination Cinder understands, e.g. Alt+F10 or Ctrl+Shift+S." } else { "" };
+                let hint: &str = if !valid { "Not a valid shortcut. Try something like Alt+F10." } else { "" };
                 let mut right = Row::new().spacing(12).align_y(Alignment::Center);
                 if *action == Action::SaveClip {
                     right = right.push(text(clip_note.clone()).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
@@ -795,9 +795,9 @@ fn hotkeys(app: &Cinder) -> El<'_> {
             }))));
             let mut col = column![r].spacing(4);
             let note = if !valid {
-                Some("Not a key combination Cinder understands, e.g. Ctrl+F10.".to_string())
+                Some("Not a valid shortcut. Try something like Ctrl+F10.".to_string())
             } else if dup {
-                Some("Another key already saves this length, so this one is off.".to_string())
+                Some("Another key already saves this length.".to_string())
             } else if k.seconds > app.config.capture.replay_seconds {
                 Some(format!("Longer than the buffer ({}); saves the whole buffer.", fmt_duration(Duration::from_secs(app.config.capture.replay_seconds as u64))))
             } else {
@@ -823,7 +823,7 @@ fn hotkeys(app: &Cinder) -> El<'_> {
         Size::Sm,
     );
     let extra_body: El<'_> = if extra_rows.is_empty() {
-        text("Keys that save a shorter clip than Save clip, e.g. Ctrl+F10 for the last 15 seconds and Shift+F10 for the last minute.").size(skin.type_size(Type::Caption)).style(skin.muted_text()).into()
+        text("Extra keys that save a different length, like the last 15 seconds.").size(skin.type_size(Type::Caption)).style(skin.muted_text()).into()
     } else {
         rows(skin, extra_rows)
     };
@@ -861,9 +861,9 @@ fn hotkeys(app: &Cinder) -> El<'_> {
     }
     let working = st.working();
     let summary: El<'_> = if working {
-        row![icon(Icon::CircleCheck, 16.0, skin.success), text("Shortcuts work everywhere, including over fullscreen games.").size(skin.type_size(Type::Label))].spacing(8).align_y(Alignment::Center).into()
+        row![icon(Icon::CircleCheck, 16.0, skin.success), text("Shortcuts work everywhere, even in fullscreen games.").size(skin.type_size(Type::Label))].spacing(8).align_y(Alignment::Center).into()
     } else {
-        row![icon(Icon::CircleAlert, 16.0, skin.warning), text("Shortcuts only work while Cinder's window is focused. See below for how to make them global.").size(skin.type_size(Type::Label))]
+        row![icon(Icon::CircleAlert, 16.0, skin.warning), text("Shortcuts only work while Cinder is focused. See below to make them work everywhere.").size(skin.type_size(Type::Label))]
             .spacing(8)
             .align_y(Alignment::Center)
             .into()
@@ -872,9 +872,9 @@ fn hotkeys(app: &Cinder) -> El<'_> {
         summary,
         setting(skin, "How shortcuts are caught", "Automatic picks the best method this desktop offers.", pick(skin, &HotkeyBackend::ALL[..], Some(h.backend), |v| edit(move |c| c.hotkeys.backend = v))),
         divider(skin),
-        state_row(skin, "Desktop shortcuts portal", "The standard way on Wayland desktops (KDE, GNOME, Hyprland and others).", &st.portal),
+        state_row(skin, "Desktop shortcuts portal", "The standard way on Wayland (KDE, GNOME, Hyprland…).", &st.portal),
         state_row(skin, "X11 key grabs", "Used on X11 sessions.", &st.x11),
-        state_row(skin, "Keyboard devices", "Reads the keyboard directly, so it works on any desktop and over fullscreen games.", &st.evdev),
+        state_row(skin, "Keyboard devices", "Reads the keyboard directly. Works on any desktop.", &st.evdev),
     ]
     .spacing(skin.sp(1.5));
     for bad in &st.invalid {
@@ -898,7 +898,7 @@ fn hotkeys(app: &Cinder) -> El<'_> {
         snippet.push_str(&format!("bind = {mods}, {key}, exec, cinder-ctl {action}\n"));
     }
     let pro = column![
-        text("Every action is also a command, so any desktop's own keyboard settings (GNOME, KDE, Sway, i3, Hyprland…) can run it.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+        text("Every action is also a command you can bind in your desktop's keyboard settings.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
         container(text(snippet).font(skin.mono()).size(skin.type_size(Type::Caption))).padding(skin.sp(1.5)).width(Length::Fill).style(skin.well()),
     ]
     .spacing(skin.sp(1.0));
@@ -908,7 +908,7 @@ fn hotkeys(app: &Cinder) -> El<'_> {
             skin,
             "Global shortcuts",
             None,
-            column![list, text("They do exactly what the buttons in Cinder do, and also work while Cinder's window is focused.").size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(skin.sp(2.0)),
+            column![list, text("Same as the buttons in Cinder.").size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(skin.sp(2.0)),
         ),
         extra,
         section(skin, "Status", status),
@@ -1023,18 +1023,18 @@ fn storage(app: &Cinder) -> El<'_> {
     let rules = rows(
         skin,
         vec![
-            row![icon(Icon::Star, 14.0, skin.accent), text("Starred captures are never removed automatically, whatever these rules say.").size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(8).align_y(Alignment::Center).into(),
-            setting(skin, "Limit total storage", "Removes the oldest unstarred sessions first, then clips, then screenshots.", switch(skin, r.max_total_gb.is_some(), |v| edit(move |c| c.storage.cleanup.max_total_gb = v.then_some(200.0)))),
+            row![icon(Icon::Star, 14.0, skin.accent), text("Favourites are never removed.").size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(8).align_y(Alignment::Center).into(),
+            setting(skin, "Limit total storage", "Removes the oldest sessions first, then clips, then screenshots.", switch(skin, r.max_total_gb.is_some(), |v| edit(move |c| c.storage.cleanup.max_total_gb = v.then_some(200.0)))),
             setting(skin, "Storage limit", "", slide(skin, 10.0..=2000.0, r.max_total_gb.unwrap_or(200.0) as f32, 10.0, format!("{:.0} GB", r.max_total_gb.unwrap_or(200.0)), |v| edit(move |c| if c.storage.cleanup.max_total_gb.is_some() {
                 c.storage.cleanup.max_total_gb = Some(((v / 10.0).round() * 10.0) as f64)
             }))),
-            setting(skin, "Remove sessions after", "Number of days. Starred ones are kept.", row![switch(skin, r.delete_sessions_older_than_days.is_some(), |v| edit(move |c| c.storage.cleanup.delete_sessions_older_than_days = v.then_some(30))), num(skin, r.delete_sessions_older_than_days.unwrap_or(30), |c, v: u32| if c.storage.cleanup.delete_sessions_older_than_days.is_some() {
+            setting(skin, "Remove sessions after", "In days.", row![switch(skin, r.delete_sessions_older_than_days.is_some(), |v| edit(move |c| c.storage.cleanup.delete_sessions_older_than_days = v.then_some(30))), num(skin, r.delete_sessions_older_than_days.unwrap_or(30), |c, v: u32| if c.storage.cleanup.delete_sessions_older_than_days.is_some() {
                 c.storage.cleanup.delete_sessions_older_than_days = Some(v.max(1))
             })].spacing(12).align_y(Alignment::Center)),
-            setting(skin, "Remove clips after", "Number of days. Starred ones are kept.", row![switch(skin, r.delete_clips_older_than_days.is_some(), |v| edit(move |c| c.storage.cleanup.delete_clips_older_than_days = v.then_some(90))), num(skin, r.delete_clips_older_than_days.unwrap_or(90), |c, v: u32| if c.storage.cleanup.delete_clips_older_than_days.is_some() {
+            setting(skin, "Remove clips after", "In days.", row![switch(skin, r.delete_clips_older_than_days.is_some(), |v| edit(move |c| c.storage.cleanup.delete_clips_older_than_days = v.then_some(90))), num(skin, r.delete_clips_older_than_days.unwrap_or(90), |c, v: u32| if c.storage.cleanup.delete_clips_older_than_days.is_some() {
                 c.storage.cleanup.delete_clips_older_than_days = Some(v.max(1))
             })].spacing(12).align_y(Alignment::Center)),
-            setting(skin, "Delete buffer files on exit", "Removes buffer footage spilled to disk when Cinder closes. Off leaves it in your cache folder.", switch(skin, r.clear_temp_on_exit, |v| edit(move |c| c.storage.cleanup.clear_temp_on_exit = v))),
+            setting(skin, "Delete buffer files on exit", "Clears buffer footage saved to disk when Cinder closes.", switch(skin, r.clear_temp_on_exit, |v| edit(move |c| c.storage.cleanup.clear_temp_on_exit = v))),
             setting(skin, "Move to trash instead of deleting", "So anything removed can still be restored.", switch(skin, r.use_trash, |v| edit(move |c| c.storage.cleanup.use_trash = v))),
         ],
     );
@@ -1219,13 +1219,13 @@ fn games(app: &Cinder) -> El<'_> {
                 setting(
                     skin,
                     "Only capture games",
-                    "Buffer and record only while a game is in front; the desktop and other apps are never kept. Works even with automatic detection off, using your games below.",
+                    "Only capture while a game is in focus. Uses your games below, even with detection off.",
                     switch(skin, app.config.capture.games_only, |v| edit(move |c| c.capture.games_only = v)),
                 ),
                 setting(
                     skin,
                     "Recognise installed games",
-                    "Steam (native and Proton), Wine, Lutris, Heroic and Bottles games, plus anything installed as a game, including Flatpak and Snap ones like Sober.",
+                    "Steam, Proton, Wine, Lutris, Heroic, Bottles, Flatpak and Snap games.",
                     switch(skin, g.detect_launchers, |v| edit(move |c| c.games.detect_launchers = v)),
                 ),
                 setting(skin, "When a game starts", "Per-game rules override this.", segmented(skin, &actions, g.default_action, |a| edit(move |c| c.games.default_action = a))),
@@ -1302,7 +1302,7 @@ fn games(app: &Cinder) -> El<'_> {
         .collect();
     let add = button(skin, Kind::Ghost, Some(Icon::Plus), "Add by name", Some(edit(|c| c.games.rules.push(GameRule { name: "New game".into(), matcher: String::new(), action: GameAction::AutoRecord }))), Size::Sm);
     let rules_body: El<'_> = if rule_rows.is_empty() {
-        text("No rules yet. Rules decide per game whether to record whole sessions, keep only the buffer, or ignore it.").size(skin.type_size(Type::Caption)).style(skin.muted_text()).into()
+        text("No rules yet. Choose per game whether to record sessions, only buffer, or ignore it.").size(skin.type_size(Type::Caption)).style(skin.muted_text()).into()
     } else {
         rows(skin, rule_rows)
     };
@@ -1312,7 +1312,7 @@ fn games(app: &Cinder) -> El<'_> {
         "Add a game",
         None,
         column![
-            text("For games Cinder doesn't spot on its own. Pick it from what's running or what's installed (Flatpak and Snap included), or point at its program file.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+            text("For games Cinder doesn't find on its own. Pick from running or installed apps, or choose its program.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
             row![
                 button(skin, Kind::Primary, Some(Icon::AppWindow), "Choose an app…", Some(Message::OpenAppPicker(crate::app::PickerTarget::Game)), Size::Md),
                 button(skin, Kind::Secondary, Some(Icon::FolderOpen), "Browse for a program…", Some(Message::PickGameExecutable), Size::Md),
@@ -1373,11 +1373,11 @@ fn appearance(app: &Cinder) -> El<'_> {
                 setting(skin, "Border strength", "", slide(skin, 0.0..=2.0, a.border_strength, 0.1, format!("{:.0}%", a.border_strength * 100.0), |v| edit(move |c| c.appearance.border_strength = v))),
                 setting(skin, "Sidebar position", "", segmented(skin, &[(false, "Left"), (true, "Right")], a.sidebar_right, |v| edit(move |c| c.appearance.sidebar_right = v))),
                 setting(skin, "Animation speed", "", slide(skin, 0.25..=2.0, a.animation_speed, 0.05, format!("{:.2}×", 1.0 / a.animation_speed), |v| edit(move |c| c.appearance.animation_speed = v))),
-                setting(skin, "Reduce motion", "Turns animations off; things appear and disappear at once.", switch(skin, a.reduce_motion, |v| edit(move |c| c.appearance.reduce_motion = v))),
+                setting(skin, "Reduce motion", "Turns off animations.", switch(skin, a.reduce_motion, |v| edit(move |c| c.appearance.reduce_motion = v))),
                 setting(
                     skin,
                     "Reduced effects",
-                    "For slower machines and for comfort: no shadows, glows or see-through layers, and animations kept to a minimum.",
+                    "No shadows, glows or transparency, and fewer animations. Good for slower PCs.",
                     switch(skin, a.reduced_effects, |v| edit(move |c| c.appearance.reduced_effects = v)),
                 ),
                 setting(skin, "Notification position", "", pick(skin, &Corner::ALL[..], Some(a.toast_corner), |v| edit(move |c| c.appearance.toast_corner = v))),
@@ -1465,9 +1465,9 @@ pub fn app_picker_layer(app: &Cinder) -> Option<El<'_>> {
                 .collect();
             if shown.is_empty() {
                 let hint = match picker.source {
-                    PickerSource::Playing if q.is_empty() => "Nothing is playing sound right now. Play something in the app, or look under Running now or Installed.",
+                    PickerSource::Playing if q.is_empty() => "Nothing is playing sound. Play something, or check Running now or Installed.",
                     PickerSource::Playing => "Nothing playing matches. Try Running now or Installed.",
-                    PickerSource::Running => "Nothing matches. Start the app first, or look under Installed.",
+                    PickerSource::Running => "No matches. Start the app first, or check Installed.",
                     PickerSource::Installed => "Nothing matches. Try Running now.",
                 };
                 container(text(hint).size(skin.type_size(Type::Body)).style(skin.muted_text())).padding(skin.sp(3.0)).center_x(Length::Fill).into()
