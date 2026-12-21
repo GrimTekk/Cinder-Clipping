@@ -186,6 +186,8 @@ pub enum Event {
     },
     RecordingSaved { path: PathBuf, duration: Duration, bytes: u64, auto_session: bool, game: Option<String>, started: std::time::SystemTime },
     ScreenshotSaved { path: PathBuf, copied_to_clipboard: bool },
+    /// A capture left unfinished by a crash was saved at the next start.
+    Recovered { path: PathBuf, duration: Duration, bytes: u64, session: bool, clip: bool, game: Option<String>, started: std::time::SystemTime },
     GameDetected(Option<String>),
     /// The screen-share portal issued a token; save it so the picker is
     /// skipped next time. `None` forgets it (the user chose a new screen).

@@ -18,6 +18,7 @@ pub mod live_preview;
 pub mod gpu;
 pub mod media;
 pub mod protocol;
+pub mod recovery;
 pub mod ring;
 pub mod screenshot;
 pub mod source;
@@ -47,11 +48,30 @@ impl EngineHandle {
     }
 }
 
-/// Start the engine. Events arrive on the returned receiver.
+/// Start the engine. Events arrive on the returned receiver. Files left
+/// unfinished by a crash are recovered in the background first (see
+/// [`recovery`]).
 pub fn spawn(config: cinder_core::Config, backend: Backend) -> (EngineHandle, mpsc::UnboundedReceiver<Event>) {
     let (evt_tx, evt_rx) = mpsc::unbounded_channel();
+    recovery::recover_all_in_background(evt_tx.clone());
     let tx = engine::start(config, backend, evt_tx);
+    let _ = ENGINE_TX.set(std::sync::Mutex::new(tx.clone()));
     (EngineHandle { tx }, evt_rx)
+}
+
+static ENGINE_TX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<engine::EngineMsg>>> = std::sync::OnceLock::new();
+
+/// Stop the engine and wait (up to `timeout`) until the recording in
+/// progress and every file being written are finished, so quitting, logging
+/// out or shutting down never cuts a file short. True if all finished.
+pub fn shutdown_and_wait(timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    if let Some(tx) = ENGINE_TX.get() {
+        let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(engine::EngineMsg::Cmd(Command::Shutdown));
+    }
+    let engine_done = engine::wait_until_stopped(deadline.saturating_duration_since(std::time::Instant::now()));
+    let writes_done = media::mux::wait_for_writes(deadline.saturating_duration_since(std::time::Instant::now()));
+    engine_done && writes_done
 }
 pub use games::audio_aliases;
 

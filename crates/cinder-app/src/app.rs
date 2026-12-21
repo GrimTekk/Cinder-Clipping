@@ -2534,6 +2534,15 @@ impl Cinder {
                 }
                 return Task::batch([self.index_capture(path, game), self.refresh_library()]);
             }
+            Event::Recovered { path, duration, session, clip, game, .. } => {
+                let what = if clip { "clip" } else if session { "session" } else { "recording" };
+                let title = format!("Recovered a {what}");
+                let body = format!("Cinder stopped while saving it. {} was kept.", fmt_duration(duration));
+                self.toast(ToastKind::Recording, &title, &body, Some(path.clone()));
+                // Shown even with save notifications off: it's news.
+                crate::notify::send(title, format!("{}\n{body}", library::file_name(&path)), Some(path.clone()));
+                return Task::batch([self.index_capture(path, game), self.refresh_library()]);
+            }
             Event::ScreenshotSaved { path, copied_to_clipboard } => {
                 let body = if copied_to_clipboard { "Copied to clipboard" } else { "Saved" };
                 self.toast(ToastKind::Screenshot, "Screenshot", body, Some(path));

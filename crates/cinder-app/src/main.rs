@@ -20,6 +20,37 @@ mod widgets;
 
 use app::Cinder;
 
+/// How long quitting waits for a recording or clip still being written.
+const FINISH_WRITES: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Logging out, shutting down or Ctrl C in a terminal finish the recording
+/// in progress properly instead of cutting it off. The signals are blocked
+/// on every thread (threads inherit the mask, so this runs before any is
+/// started) and taken by one that waits for them.
+fn finish_on_signals() {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        if libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("cinder-signals".into()).spawn(move || {
+            let mut sig: libc::c_int = 0;
+            if libc::sigwait(&set, &mut sig) == 0 {
+                tracing::info!("signal {sig}: finishing files and quitting");
+                // Session managers give a few seconds before forcing; a
+                // recording cut off even so is recovered at the next start.
+                cinder_engine::shutdown_and_wait(std::time::Duration::from_secs(8));
+                ipc::cleanup();
+                std::process::exit(0);
+            }
+        });
+    }
+}
+
 fn main() -> iced::Result {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wgpu=warn,naga=warn".into()))
@@ -34,6 +65,8 @@ fn main() -> iced::Result {
         }
         _ => {}
     }
+
+    finish_on_signals();
 
     // Single instance: a second launch just brings the first one forward.
     if ipc::hand_off_to_running_instance() {
@@ -52,6 +85,11 @@ fn main() -> iced::Result {
         .subscription(Cinder::subscription)
         .antialiasing(true)
         .run();
+    // The window is gone; the recording in progress and any clip still
+    // being written are finished before the process ends.
+    if !cinder_engine::shutdown_and_wait(FINISH_WRITES) {
+        tracing::warn!("quit before every file was finished; the next start recovers them");
+    }
     ipc::cleanup();
     result
 }

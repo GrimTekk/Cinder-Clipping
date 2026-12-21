@@ -1,11 +1,98 @@
 //! Muxing encoded packets into MKV or MP4 by stream copy.
+//!
+//! Files are written under a `.part` name (which the Library ignores) and
+//! renamed into place once complete, so a crash never leaves a broken file
+//! that looks finished. Recordings are also written to survive one: see
+//! [`Muxer::create_recording`] and `crate::recovery`.
 
 use super::{ffmpeg, StreamInfo, StreamKind, TIME_BASE_US};
 use ffmpeg::Rescale;
 use super::video_enc::EncodeError;
 use crate::ring::Packet;
 use cinder_core::config::Container;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Where a file is written until it is complete: `clip.mkv.part`.
+pub fn part_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".part");
+    PathBuf::from(s)
+}
+
+/// Files still being written or finished off the engine thread (clips,
+/// MP4 recordings being finalised), so quitting can wait for them.
+static IN_FLIGHT: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Held while a file is being written; quitting waits for all of them.
+pub struct InFlight(());
+
+impl InFlight {
+    pub fn start() -> Self {
+        *IN_FLIGHT.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        InFlight(())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut n = IN_FLIGHT.0.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+        IN_FLIGHT.1.notify_all();
+    }
+}
+
+/// Wait until no file is being written, or `timeout` passes. True if done.
+pub fn wait_for_writes(timeout: Duration) -> bool {
+    let n = IN_FLIGHT.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (n, _) = IN_FLIGHT.1.wait_timeout_while(n, timeout, |n| *n > 0).unwrap_or_else(|e| e.into_inner());
+    *n == 0
+}
+
+/// Pushes a recording's data to the disk every couple of seconds, so a power
+/// cut or kernel crash loses only the last moments (the system would
+/// otherwise hold up to half a minute in memory).
+struct Syncer {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+const SYNC_EVERY: Duration = Duration::from_secs(2);
+
+/// How often a recording's buffered data is handed to the system: what a
+/// crash of Cinder itself can lose (a crash of the whole computer can lose
+/// up to `SYNC_EVERY` more).
+const FLUSH_EVERY: Duration = Duration::from_millis(500);
+
+impl Syncer {
+    fn start(path: &Path) -> Option<Self> {
+        let file = std::fs::File::open(path).ok()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("cinder-sync".into())
+            .spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    std::thread::park_timeout(SYNC_EVERY);
+                    let _ = file.sync_data();
+                }
+            })
+            .ok()?;
+        Some(Self { stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for Syncer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
+    }
+}
 
 pub struct Muxer {
     out: ffmpeg::format::context::Output,
@@ -22,6 +109,10 @@ pub struct Muxer {
     kinds: Vec<StreamKind>,
     has_video: bool,
     last_dts: Vec<Option<i64>>,
+    /// A recording: buffered data goes to the file every half second and to
+    /// the disk every two (see [`Muxer::create_recording`]).
+    durable: Option<(Instant, Syncer)>,
+    path: PathBuf,
 }
 
 unsafe impl Send for Muxer {}
@@ -35,6 +126,20 @@ pub fn format_name(c: Container) -> &'static str {
 
 impl Muxer {
     pub fn create(path: &Path, container: Container, streams: &[(u8, StreamInfo)]) -> Result<Self, EncodeError> {
+        Self::open(path, container, streams, false)
+    }
+
+    /// A recording that survives a crash: Matroska, or fragmented MP4, both
+    /// readable without the index written at the end. What the muxer holds
+    /// is written out every half second (closing the cluster or fragment)
+    /// and synced to the disk every two.
+    pub fn create_recording(path: &Path, container: Container, streams: &[(u8, StreamInfo)]) -> Result<Self, EncodeError> {
+        let mut m = Self::open(path, container, streams, true)?;
+        m.durable = Syncer::start(path).map(|s| (Instant::now(), s));
+        Ok(m)
+    }
+
+    fn open(path: &Path, container: Container, streams: &[(u8, StreamInfo)], durable: bool) -> Result<Self, EncodeError> {
         super::init();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| EncodeError::Other(format!("{}: {e}", dir.display())))?;
@@ -61,15 +166,19 @@ impl Muxer {
         meta.set("encoder", cinder_core::brand::APP_DISPLAY_NAME);
         out.set_metadata(meta);
         let mut opts = ffmpeg::Dictionary::new();
-        if container == Container::Mp4 {
+        match (container, durable) {
             // Moov at the front so the file plays while streaming / in browsers.
-            opts.set("movflags", "+faststart");
+            (Container::Mp4, false) => opts.set("movflags", "+faststart"),
+            // Readable without the index written at the end.
+            (Container::Mp4, true) => opts.set("movflags", "+frag_keyframe+empty_moov+default_base_moof"),
+            (Container::Mkv, true) => opts.set("cluster_time_limit", "500"),
+            (Container::Mkv, false) => {}
         }
         out.write_header_with(opts)?;
         let time_bases = out.streams().map(|s| s.time_base()).collect();
         let kinds: Vec<StreamKind> = streams.iter().map(|(_, s)| s.kind).collect();
         let has_video = kinds.contains(&StreamKind::Video);
-        Ok(Self { out, time_bases, index_of, base_us: None, offset_us: 0, audio_offset_us: 0, kinds, has_video, last_dts: vec![None; streams.len()] })
+        Ok(Self { out, time_bases, index_of, base_us: None, offset_us: 0, audio_offset_us: 0, kinds, has_video, last_dts: vec![None; streams.len()], durable: None, path: path.to_path_buf() })
     }
 
     /// Set the audio sync offset (before the first write).
@@ -111,6 +220,22 @@ impl Muxer {
         }
         pkt.rescale_ts(TIME_BASE_US, tb);
         pkt.write_interleaved(&mut self.out)?;
+        if let Some((last, _)) = self.durable.as_mut()
+            && last.elapsed() >= FLUSH_EVERY
+        {
+            *last = Instant::now();
+            unsafe {
+                // Ask the muxer for what it holds (Matroska keeps the open
+                // cluster in memory; fragmented MP4 the open fragment), then
+                // hand the bytes to the system.
+                let ctx = self.out.as_mut_ptr();
+                ffmpeg::ffi::av_write_frame(ctx, std::ptr::null_mut());
+                let pb = (*ctx).pb;
+                if !pb.is_null() {
+                    ffmpeg::ffi::avio_flush(pb);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -126,12 +251,27 @@ impl Muxer {
 
     pub fn finish(mut self) -> Result<(), EncodeError> {
         self.out.write_trailer()?;
+        // On the disk before it is renamed into place.
+        self.durable = None;
+        if let Ok(f) = std::fs::File::open(&self.path) {
+            let _ = f.sync_all();
+        }
         Ok(())
     }
 }
 
 /// Write a whole clip in one go, with the audio moved by `audio_offset_us`.
+/// It appears at `path` only once complete.
 pub fn write_clip(path: &Path, container: Container, streams: &[(u8, StreamInfo)], packets: &[Packet], audio_offset_us: i64) -> Result<(), EncodeError> {
+    let part = part_path(path);
+    let res = write_clip_to(&part, container, streams, packets, audio_offset_us).and_then(|()| std::fs::rename(&part, path).map_err(|e| EncodeError::Other(format!("{}: {e}", path.display()))));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    res
+}
+
+fn write_clip_to(path: &Path, container: Container, streams: &[(u8, StreamInfo)], packets: &[Packet], audio_offset_us: i64) -> Result<(), EncodeError> {
     let mut m = Muxer::create(path, container, streams)?.with_audio_offset(audio_offset_us);
     // Audio packets that (after the offset) precede the first video keyframe
     // would start the file with sound over a black frame; skip them.
@@ -204,7 +344,25 @@ pub fn trim(input: &Path, output: &Path, start: f64, end: f64) -> Result<(), Enc
     copy_range(input, output, fmt, false, Some((start, end)))
 }
 
+/// Stream-copy into `output`, which appears only once complete. The copy
+/// is written as `output.copy.part`: never `output.part`, which may be the
+/// very file being read (recovering a recording copies `x.mkv.part` to
+/// `x.mkv`).
 fn copy_range(input: &Path, output: &Path, format: &str, first_audio_only: bool, range: Option<(f64, f64)>) -> Result<(), EncodeError> {
+    let mut part = output.as_os_str().to_owned();
+    part.push(".copy.part");
+    let part = PathBuf::from(part);
+    if part == input {
+        return Err(EncodeError::Other(format!("{} can't be copied onto itself", input.display())));
+    }
+    let res = copy_range_to(input, &part, format, first_audio_only, range).and_then(|()| std::fs::rename(&part, output).map_err(|e| EncodeError::Other(format!("{}: {e}", output.display()))));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    res
+}
+
+fn copy_range_to(input: &Path, output: &Path, format: &str, first_audio_only: bool, range: Option<(f64, f64)>) -> Result<(), EncodeError> {
     super::init();
     let mut ictx = ffmpeg::format::input(input)?;
     let mut octx = ffmpeg::format::output_as(output, format)?;

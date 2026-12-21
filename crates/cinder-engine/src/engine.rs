@@ -192,7 +192,10 @@ struct PendingShot {
 
 struct Recorder {
     muxer: Muxer,
+    /// The finished file's name; it is written as its `.part` until then.
     path: PathBuf,
+    /// The recovery note, removed once the file is finished.
+    ticket: crate::recovery::Ticket,
     started: Instant,
     paused_total: Duration,
     paused_at: Option<Instant>,
@@ -275,12 +278,32 @@ pub struct Engine {
     delayed: VecDeque<(i64, Packet)>,
 }
 
+/// Whether the engine thread is running.
+static RUNNING: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+/// Wait until the engine thread has finished (or `timeout`). True if it has.
+pub fn wait_until_stopped(timeout: Duration) -> bool {
+    let running = RUNNING.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (running, _) = RUNNING.1.wait_timeout_while(running, timeout, |r| *r).unwrap_or_else(|e| e.into_inner());
+    !*running
+}
+
 pub fn start(config: Config, backend: Backend, events: UnboundedSender<Event>) -> Sender<EngineMsg> {
     let (tx, rx) = mpsc::channel();
     let tx2 = tx.clone();
+    *RUNNING.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
     std::thread::Builder::new()
         .name("cinder-engine".into())
         .spawn(move || {
+            // Marks the engine stopped however the thread ends.
+            struct Stopped;
+            impl Drop for Stopped {
+                fn drop(&mut self) {
+                    *RUNNING.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                    RUNNING.1.notify_all();
+                }
+            }
+            let _stopped = Stopped;
             crate::media::init();
             let mut e = Engine::new(config, backend, events, tx2);
             e.restart_detector();
@@ -1219,16 +1242,24 @@ impl Engine {
         let convert = self.config.capture.auto_convert_mp4 && container == Container::Mkv;
         let audio_offset = self.config.audio.sync_offset_us();
         // Muxing a few hundred MB takes a moment; keep the engine responsive.
-        std::thread::spawn(move || match mux::write_clip(&path, container, &streams, &packets, audio_offset) {
-            Ok(()) => {
-                let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                if convert {
-                    let _ = mux::remux(&path, &path.with_extension("mp4"), Container::Mp4);
+        // Quitting waits for it, and a crash meanwhile is recovered.
+        let writing = mux::InFlight::start();
+        let ticket = crate::recovery::Ticket::begin(&path, container, crate::recovery::Kind::Clip, game.as_deref());
+        std::thread::spawn(move || {
+            let _writing = writing;
+            match mux::write_clip(&path, container, &streams, &packets, audio_offset) {
+                Ok(()) => {
+                    ticket.done();
+                    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    if convert {
+                        let _ = mux::remux(&path, &path.with_extension("mp4"), Container::Mp4);
+                    }
+                    let _ = events.send(Event::ClipSaved { path, duration, bytes, game, buffer_cleared, started });
                 }
-                let _ = events.send(Event::ClipSaved { path, duration, bytes, game, buffer_cleared, started });
-            }
-            Err(e) => {
-                let _ = events.send(Event::Error(format!("Could not save clip: {e}")));
+                Err(e) => {
+                    ticket.done();
+                    let _ = events.send(Event::Error(format!("Could not save the clip: {e}")));
+                }
             }
         });
     }
@@ -1249,10 +1280,15 @@ impl Engine {
         let (container, ext) = self.container();
         let kind = if auto { CaptureKind::Session } else { CaptureKind::Recording };
         let path = self.output_path(kind, ext);
+        // Written as `.part` in a crash-proof form, with a recovery note.
+        let ticket = crate::recovery::Ticket::begin(&path, container, if auto { crate::recovery::Kind::Session } else { crate::recovery::Kind::Recording }, self.game.as_deref());
         // The sync offset is fixed for the whole file.
-        let mut muxer = match Muxer::create(&path, container, &streams) {
+        let mut muxer = match Muxer::create_recording(&mux::part_path(&path), container, &streams) {
             Ok(m) => m.with_audio_offset(self.config.audio.sync_offset_us()),
-            Err(e) => return self.fail(format!("Could not start recording: {e}")),
+            Err(e) => {
+                ticket.done();
+                return self.fail(format!("Could not start recording: {e}"));
+            }
         };
         self.drain_delayed(true);
         let mut wait_key = true;
@@ -1265,6 +1301,7 @@ impl Engine {
         self.recorder = Some(Recorder {
             muxer,
             path,
+            ticket,
             started: Instant::now(),
             paused_total: Duration::ZERO,
             paused_at: None,
@@ -1331,25 +1368,53 @@ impl Engine {
         let (path, auto, game) = (rec.path.clone(), rec.auto, rec.game.clone());
         let started = rec.muxer.started();
         let began = self.epoch_wall + Duration::from_micros(rec.muxer.base_us().unwrap_or(0).max(0) as u64);
+        let part = mux::part_path(&path);
+        let ticket = rec.ticket;
         let res = rec.muxer.finish();
         if !started {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&part);
+            ticket.done();
             self.emit(Event::Error("The recording stopped before any video arrived, so nothing was saved.".into()));
             return;
         }
-        match res {
-            Ok(()) => {
-                let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                if self.config.capture.auto_convert_mp4 && self.config.capture.container == Container::Mkv {
-                    let p = path.clone();
-                    std::thread::spawn(move || {
-                        let _ = mux::remux(&p, &p.with_extension("mp4"), Container::Mp4);
-                    });
-                }
-                self.emit(Event::RecordingSaved { path, duration, bytes, auto_session: auto, game, started: began });
-            }
-            Err(e) => self.fail(format!("Could not finish recording: {e}")),
+        if let Err(e) = res {
+            // The `.part` and its note stay: the next start recovers what was written.
+            return self.fail(format!("Could not finish the recording ({e}). Cinder will try to recover it the next time it starts."));
         }
+        let container = self.config.capture.container;
+        let convert = self.config.capture.auto_convert_mp4 && container == Container::Mkv;
+        let events = self.events.clone();
+        // Matroska is final as written. Fragmented MP4 becomes an ordinary
+        // MP4 (index at the front, for every player and editor) by a stream
+        // copy, off the engine thread; if that fails the fragmented file is
+        // kept, which still plays.
+        let writing = mux::InFlight::start();
+        std::thread::spawn(move || {
+            let _writing = writing;
+            let placed = match container {
+                Container::Mkv => std::fs::rename(&part, &path).map_err(|e| e.to_string()),
+                Container::Mp4 => match mux::remux(&part, &path, Container::Mp4) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&part);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        tracing::warn!("could not finalise {} ({e}); keeping the fragmented MP4", path.display());
+                        std::fs::rename(&part, &path).map_err(|e| e.to_string())
+                    }
+                },
+            };
+            if let Err(e) = placed {
+                let _ = events.send(Event::Error(format!("Could not save the recording as {} ({e}). It is kept as {}.", path.display(), part.display())));
+                return;
+            }
+            ticket.done();
+            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if convert {
+                let _ = mux::remux(&path, &path.with_extension("mp4"), Container::Mp4);
+            }
+            let _ = events.send(Event::RecordingSaved { path, duration, bytes, auto_session: auto, game, started: began });
+        });
     }
 
     // ---- screenshots ------------------------------------------------------

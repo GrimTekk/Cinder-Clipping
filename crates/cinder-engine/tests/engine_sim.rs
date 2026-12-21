@@ -63,6 +63,8 @@ fn clip_recording_and_screenshot() {
     let ictx = ffmpeg::format::input(&path).unwrap();
     let secs = ictx.duration() as f64 / 1e6;
     assert!((1.5..4.0).contains(&secs), "recording length {secs}s should exclude the pause");
+    // Finished in place: nothing left as `.part`.
+    assert!(!cinder_engine::media::mux::part_path(&path).exists(), "the .part is renamed into place");
 
     h.send(Command::Screenshot(ScreenshotKind::Monitor));
     let Event::ScreenshotSaved { path, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::ScreenshotSaved { .. })) else { unreachable!() };
