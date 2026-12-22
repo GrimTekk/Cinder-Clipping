@@ -590,6 +590,7 @@ dependencies = [
  "cinder-core",
  "cinder-engine",
  "iced",
+ "iced_runtime",
  "image",
  "ksni",
  "libc",

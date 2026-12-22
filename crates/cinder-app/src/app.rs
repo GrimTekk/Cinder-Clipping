@@ -534,6 +534,8 @@ pub enum Message {
     WizardStep(usize),
     /// The clip popup.
     View(crate::viewer::ViewMsg),
+    /// Public links.
+    Link(crate::links::LinkMsg),
     /// Play was pressed on a save notification.
     PlayFromNotification(PathBuf),
     /// Put the settings one setup step covers back to their defaults.
@@ -680,6 +682,10 @@ pub struct Cinder {
     pub wizard: Option<usize>,
     /// The clip popup, while open.
     pub viewer: Option<crate::viewer::Viewer>,
+    /// Clips with a public link, or one being made.
+    pub links: HashMap<PathBuf, crate::links::LinkUi>,
+    /// Whether cloudflared, which public links need, is installed.
+    pub cloudflared: bool,
     /// The newest clip's large still for Home, and which clip it is of.
     pub poster: Option<(PathBuf, iced::widget::image::Handle)>,
     poster_pending: Option<PathBuf>,
@@ -784,6 +790,8 @@ impl Cinder {
             ipc_socket: None,
             wizard: None,
             viewer: None,
+            links: HashMap::new(),
+            cloudflared: cinder_engine::link::cloudflared().is_some(),
             poster: None,
             poster_pending: None,
             booting: Some(Instant::now()),
@@ -1369,7 +1377,7 @@ impl Cinder {
                         }
                         self.storage_warning = shortfall;
                     }
-                    return self.fill_library_details();
+                    return Task::batch([crate::links::drop_missing(self), self.fill_library_details()]);
                 }
                 Err(e) => self.toast(ToastKind::Error, "Library problem", &e, None),
             },
@@ -1625,8 +1633,20 @@ impl Cinder {
                         cinder_core::template::sanitize(stem.trim()),
                         path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()
                     ));
+                    if new == path {
+                        return Task::none();
+                    }
+                    let link = match self.links.get(&path) {
+                        Some(crate::links::LinkUi::Live(url)) => Some(url.clone()),
+                        _ => None,
+                    };
+                    crate::links::renaming(self, &path, &new);
                     self.selected = Some(new);
-                    return self.library_op(move |db| library::rename_file(db, &path, &stem).map(|_| ()));
+                    return self.library_op(move |db| {
+                        let done = library::rename_file(db, &path, &stem);
+                        crate::links::renamed(&path, link, &done);
+                        done.map(|_| ())
+                    });
                 }
             }
             Message::LibDragDown(path) => {
@@ -2194,6 +2214,7 @@ impl Cinder {
             }
 
             Message::View(m) => return crate::viewer::update(self, m),
+            Message::Link(m) => return crate::links::update(self, m),
             Message::PlayFromNotification(path) => {
                 // Wayland doesn't let an app raise its own window, so one
                 // that is already open asks for attention as well.
@@ -2592,6 +2613,7 @@ impl Cinder {
             Subscription::run(tray::worker).map(Message::Run),
             Subscription::run(ipc::worker),
             Subscription::run(crate::notify::worker),
+            crate::links::subscription(),
             Subscription::run_with(self.hotkeys_live.clone(), crate::hotkeys::worker).map(Message::Hotkey),
             window::close_requests().map(Message::WindowCloseRequested),
             window::close_events().map(Message::WindowClosed),
@@ -2599,6 +2621,8 @@ impl Cinder {
             window::events().filter_map(|(_, e)| match e {
                 window::Event::FileDropped(path) => Some(Message::FileDropped(path)),
                 window::Event::Rescaled(s) => Some(Message::ScaleFactor(s)),
+                // Back from a terminal, perhaps from installing it.
+                window::Event::Focused => Some(Message::Link(crate::links::LinkMsg::Recheck)),
                 _ => None,
             }),
             iced::keyboard::listen().filter_map(|e| match e {

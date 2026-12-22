@@ -10,7 +10,10 @@ mod icons;
 mod ipc;
 mod keylog;
 mod library;
+mod links;
 mod notify;
+#[cfg(test)]
+mod qa_screens;
 mod style;
 mod tray;
 mod update;
@@ -91,6 +94,8 @@ fn main() -> iced::Result {
         tracing::info!("already running; asked the running instance to show its window");
         return Ok(());
     }
+
+    cinder_engine::link::clean_up();
 
     let mut daemon = iced::daemon(Cinder::boot, Cinder::update, Cinder::view);
     for font in style::FONT_FILES {

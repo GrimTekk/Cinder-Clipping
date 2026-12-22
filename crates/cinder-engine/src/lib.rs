@@ -14,6 +14,7 @@ pub mod dbus;
 pub mod displays;
 pub mod engine;
 pub mod games;
+pub mod link;
 pub mod live_preview;
 pub mod gpu;
 pub mod media;
@@ -67,6 +68,7 @@ static ENGINE_TX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<e
 pub fn shutdown_and_wait(timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     media::share::abandon_all();
+    link::close_all();
     if let Some(tx) = ENGINE_TX.get() {
         let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(engine::EngineMsg::Cmd(Command::Shutdown));
     }

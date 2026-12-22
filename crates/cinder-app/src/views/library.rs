@@ -334,7 +334,7 @@ fn card<'a>(app: &'a Cinder, item: &'a LibraryItem, thumb_h: f32) -> El<'a> {
         use crate::viewer::{Pane, ViewMsg};
         actions = actions
             .push(act(Icon::Scissors, "Trim", Message::View(ViewMsg::OpenWith(p.clone(), Pane::Trim))))
-            .push(act(Icon::Upload, "Share for Discord", Message::View(ViewMsg::OpenWith(p.clone(), Pane::Share))))
+            .push(act(Icon::Upload, "Share", Message::View(ViewMsg::OpenWith(p.clone(), Pane::Share))))
             .push(act(Icon::Film, "Edit in the Editor", Message::OpenInEditor(p.clone())));
     }
     actions = actions

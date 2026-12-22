@@ -36,7 +36,14 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
     let w = (app.window_width - 120.0).clamp(560.0, 1060.0);
     // The picture: as wide as the popup, never so tall it pushes the
     // actions off a small window.
-    let pic_h = (w * 9.0 / 16.0).min(app.window_height - 330.0).max(200.0);
+    // What goes under it: the seeker, the tracks, and whichever pane is open.
+    let pane_h = match (&v.trim, &v.share) {
+        (Some(_), _) => 150.0,
+        (None, Some(_)) => 285.0,
+        _ => 105.0,
+    };
+    let below = 230.0 + pane_h + if tracks(app, v).is_some() { 48.0 } else { 0.0 };
+    let pic_h = (w * 9.0 / 16.0).min(app.window_height - below).max(180.0);
 
     let title = item.map(|i| i.display_title()).unwrap_or_else(|| crate::library::file_name(&v.path));
     let mut facts = Vec::new();
@@ -73,7 +80,7 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
     }
     let pane: El<'_> = match (&v.trim, &v.share) {
         (Some(t), _) => trim_pane(app, v, *t),
-        (None, Some(s)) => share_pane(app, v, s),
+        (None, Some(s)) => column![share_pane(app, v, s), link_pane(app, v)].spacing(skin.sp(1.0)).into(),
         _ => actions(app, v),
     };
     let t_pane = app.anim_progress(crate::app::Anim::ViewerPane);
@@ -447,6 +454,64 @@ fn share_pane<'a>(app: &'a Cinder, v: &'a Viewer, s: &'a Share) -> El<'a> {
         }
     };
     container(body).padding(skin.sp(1.5)).width(Length::Fill).style(skin.well()).into()
+}
+
+/// The clip on a public link: full quality, for as long as Cinder is open.
+fn link_pane<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
+    use crate::links::{LinkMsg, LinkUi};
+    use cinder_engine::link::Stage;
+    let skin = app.skin;
+    let link = |m: LinkMsg| Some(Message::Link(m));
+    let clip = &v.path;
+    let make = |label: &'static str| button(skin, Kind::Secondary, Some(Icon::Link), label, link(LinkMsg::Make(clip.clone(), v.picked_tracks())), Size::Md);
+    let (sub, buttons): (String, Row<'a, Message>) = match app.links.get(clip) {
+        Some(LinkUi::Live(url)) => (
+            format!("Live while Cinder is open: {}", url.trim_start_matches("https://")),
+            row![
+                button(skin, Kind::Ghost, None, "Stop link", link(LinkMsg::Stop(clip.clone())), Size::Md),
+                button(skin, Kind::Primary, Some(Icon::CopyPlus), "Copy link", link(LinkMsg::Copy(clip.clone())), Size::Md),
+            ],
+        ),
+        Some(LinkUi::Working { stage, .. }) => (
+            match stage {
+                Stage::Video(p) if *p > 0.0 => format!("Making a version that plays in any browser… {:.0}%", p * 100.0),
+                Stage::Video(_) => "Checking the video…".into(),
+                Stage::Tunnel => "Opening the Cloudflare tunnel. This takes a few seconds…".into(),
+            },
+            row![button(skin, Kind::Ghost, None, "Cancel", link(LinkMsg::Cancel(clip.clone())), Size::Md)],
+        ),
+        _ if !app.cloudflared => (
+            match crate::links::install_command() {
+                Some(c) => format!("Needs the cloudflared package, which isn't installed. Install it with: {c}"),
+                None => "Needs the cloudflared package, which isn't installed.".into(),
+            },
+            row![install_button(skin)],
+        ),
+        Some(LinkUi::Failed(e)) => (e.clone(), row![make("Try again")]),
+        None => ("Full quality, no size limit. Anyone with the link can watch while Cinder is open.".into(), row![make("Create link")]),
+    };
+    let tint = if matches!(app.links.get(clip), Some(LinkUi::Live(_))) { skin.success } else { super::hue::ORANGE };
+    let body = row![
+        super::icon_tile(skin, Icon::Link, tint, 30.0),
+        column![text("Public link").size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)), text(sub).size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(2).width(Length::Fill),
+        buttons.spacing(8),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    let bar: El<'a> = match app.links.get(clip) {
+        Some(LinkUi::Working { stage: Stage::Video(p), .. }) if *p > 0.0 => super::progress_bar(skin, *p, 6.0),
+        _ => return container(body).padding(skin.sp(1.5)).width(Length::Fill).style(skin.well()).into(),
+    };
+    container(column![body, bar].spacing(skin.sp(1.25))).padding(skin.sp(1.5)).width(Length::Fill).style(skin.well()).into()
+}
+
+/// Copies the command that installs cloudflared, or opens Cloudflare's
+/// instructions where it isn't packaged.
+pub fn install_button<'a>(skin: Skin) -> El<'a> {
+    match crate::links::install_command() {
+        Some(_) => button(skin, Kind::Secondary, Some(Icon::CopyPlus), "Copy command", Some(Message::Link(crate::links::LinkMsg::CopyInstallCommand)), Size::Md),
+        None => button(skin, Kind::Secondary, Some(Icon::ExternalLink), "How to install", Some(Message::OpenUrl(crate::links::INSTALL_PAGE.into())), Size::Md),
+    }
 }
 
 // ---- the seeker ---------------------------------------------------------------------------

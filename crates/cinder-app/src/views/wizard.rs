@@ -18,10 +18,11 @@ use iced::{Alignment, Color, Length};
 use std::time::Duration;
 
 /// Welcome, look, capture mode, quality, buffer, clip, microphone, tracks,
-/// keys, done.
-pub const STEPS: usize = 10;
+/// keys, public links, done.
+pub const STEPS: usize = 11;
 const MIC_STEP: usize = 6;
 const TRACKS_STEP: usize = 7;
+const LINKS_STEP: usize = 9;
 
 /// The microphone and tracks steps list what is available.
 pub fn step_needs_inputs(step: usize) -> bool {
@@ -29,10 +30,10 @@ pub fn step_needs_inputs(step: usize) -> bool {
 }
 
 /// Short names for the step list down the side.
-pub const STEP_NAMES: [&str; STEPS] = ["Welcome", "Look", "Capture", "Quality", "Buffer", "Clip length", "Microphone", "Audio tracks", "Shortcuts", "Done"];
+pub const STEP_NAMES: [&str; STEPS] = ["Welcome", "Look", "Capture", "Quality", "Buffer", "Clip length", "Microphone", "Audio tracks", "Shortcuts", "Public links", "Done"];
 
-/// Put back what step `step` sets, from `d` (the defaults). Welcome and
-/// Done set nothing.
+/// Put back what step `step` sets, from `d` (the defaults). Welcome,
+/// Public links and Done set nothing.
 pub fn reset_step(c: &mut cinder_core::Config, d: &cinder_core::Config, step: usize) {
     match step {
         1 => {
@@ -85,6 +86,7 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
         6 => (Icon::Mic, super::hue::BLUE, "Microphone", "Your voice gets its own track. Say something and watch the meter.", mic(app)),
         7 => (Icon::AudioLines, super::hue::GREEN, "Audio tracks", "Games go on the Game track. Apps you list get their own track; other apps aren't recorded.", tracks(app)),
         8 => (Icon::Keyboard, super::hue::ORANGE, "Shortcuts", "These work in game. Click Change, then press your keys.", keys(app)),
+        LINKS_STEP => (Icon::Link, super::hue::ORANGE, "Public links (optional)", "Install cloudflared package to enable fast clip sharing via a local Cloudflare tunnel for full quality viewing.", links(app)),
         _ => (Icon::CircleCheck, super::hue::GREEN, "All set", "Cinder keeps running in the tray when you close the window.", done(app)),
     };
 
@@ -132,13 +134,13 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
     let next = if last {
         button(skin, Kind::Primary, Some(Icon::Check), "Start using Cinder", Some(Message::WizardClose), Size::Md)
     } else {
-        button(skin, Kind::Primary, Some(Icon::ChevronRight), if step == 0 { "Get started" } else { "Next" }, Some(Message::WizardStep(step + 1)), Size::Md)
+        button(skin, Kind::Primary, Some(Icon::ChevronRight), if step == 0 { "Get started" } else if step == LINKS_STEP && !app.cloudflared { "Skip for now" } else { "Next" }, Some(Message::WizardStep(step + 1)), Size::Md)
     };
     let progress = container(container(space::horizontal()).width(Length::FillPortion(((step + 1) * 100 / STEPS) as u16)).height(4).style(skin.fill(skin.accent, 2.0)));
     let bar = row![progress.width(Length::FillPortion(((step + 1) * 100 / STEPS) as u16)), space::horizontal().width(Length::FillPortion((100 - (step + 1) * 100 / STEPS).max(1) as u16))];
     let bar = container(bar).width(Length::Fill).style(skin.fill(skin.wash(0.08), 2.0));
     // Steps that change settings can be put back, in case something went wrong.
-    let reset: El<'_> = if (1..STEPS - 1).contains(&step) {
+    let reset: El<'_> = if (1..STEPS - 1).contains(&step) && step != LINKS_STEP {
         button(skin, Kind::Ghost, Some(Icon::Undo2), "Reset this step", Some(Message::WizardResetStep(step)), Size::Md)
     } else {
         space::horizontal().width(0).into()
@@ -574,6 +576,28 @@ fn keys(app: &Cinder) -> El<'_> {
     col = col.push(super::overline(skin, "When something is saved")).push(rows(skin, feedback));
     col = col.push(note(skin, Icon::Info, "Add keys for shorter clips in Settings › Hotkeys.".into()));
     col.into()
+}
+
+fn links(app: &Cinder) -> El<'_> {
+    let skin = app.skin;
+    let status: El<'_> = if app.cloudflared {
+        row![status_dot(skin, skin.success, 8.0), text("Installed").size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium))].spacing(8).align_y(Alignment::Center).into()
+    } else {
+        super::viewer::install_button(skin)
+    };
+    let hint = if app.cloudflared { "Ready. Open a clip and choose Share to make a link." } else { "Not installed. Cinder notices by itself once it is." };
+    let mut card = column![setting(skin, "cloudflared", hint, status)].spacing(skin.sp(1.5));
+    if !app.cloudflared
+        && let Some(c) = crate::links::install_command()
+    {
+        card = card.push(container(text(c).size(skin.type_size(Type::Label)).font(skin.mono())).padding([10, 14]).width(Length::Fill).style(skin.well()));
+    }
+    column![
+        rows(skin, vec![card.into()]),
+        note(skin, Icon::Info, "Nothing is public until you make a link, and they stop when you quit Cinder. Without cloudflared, Copy for Discord still works.".into()),
+    ]
+    .spacing(skin.sp(1.5))
+    .into()
 }
 
 fn done(app: &Cinder) -> El<'_> {

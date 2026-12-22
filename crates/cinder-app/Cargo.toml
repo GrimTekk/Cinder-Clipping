@@ -27,5 +27,7 @@ libc = "0.2"
 x11rb = "0.13"
 
 [dev-dependencies]
+# Draws whole screens to pictures without a window (see qa_screens.rs).
+iced_runtime = "0.14"
 # Validates the video shader at test time (wgpu compiles it only at runtime).
 naga = { version = "27", features = ["wgsl-in"] }

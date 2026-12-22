@@ -104,6 +104,13 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
             v.push(item(Icon::FolderOpen, "Show in folder", Message::Reveal(path.clone())));
             v.push(item(Icon::CopyPlus, "Copy file path", Message::CopyPath(path.clone())));
             if it.is_video() {
+                use crate::links::{LinkMsg, LinkUi};
+                if matches!(app.links.get(path), Some(LinkUi::Live(_))) {
+                    v.push(item(Icon::Link, "Copy public link", Message::Link(LinkMsg::Copy(path.clone()))));
+                    v.push(item(Icon::X, "Stop public link", Message::Link(LinkMsg::Stop(path.clone()))));
+                } else {
+                    v.push(item(Icon::Link, "Create public link", Message::View(crate::viewer::ViewMsg::OpenWith(path.clone(), crate::viewer::Pane::Link))));
+                }
                 let busy = app.converting.contains(path);
                 let conv = |label: &str, t: ConvertTarget| keyed(Icon::FileOutput, label, "", (!busy).then(|| Message::Convert(path.clone(), t)));
                 v.push(Entry::Separator);

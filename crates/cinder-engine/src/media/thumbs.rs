@@ -273,6 +273,10 @@ pub struct MediaInfo {
     pub audio_tracks: u32,
     /// Each audio stream's title (empty when it has none).
     pub audio_titles: Vec<String>,
+    /// 8-bit 4:2:0, the only kind of H.264 every browser plays.
+    pub plain: bool,
+    /// PQ or HLG: looks washed out unless converted for an SDR copy.
+    pub hdr: bool,
 }
 
 pub fn info(path: &Path) -> Result<MediaInfo, EncodeError> {
@@ -285,6 +289,10 @@ pub fn info(path: &Path) -> Result<MediaInfo, EncodeError> {
                 if let Ok(dec) = ffmpeg::codec::context::Context::from_parameters(s.parameters()).and_then(|c| c.decoder().video()) {
                     out.width = dec.width();
                     out.height = dec.height();
+                    use ffmpeg::format::Pixel;
+                    use ffmpeg::util::color::TransferCharacteristic as Trc;
+                    out.plain = matches!(dec.format(), Pixel::YUV420P | Pixel::YUVJ420P | Pixel::NV12);
+                    out.hdr = matches!(dec.color_transfer_characteristic(), Trc::SMPTE2084 | Trc::ARIB_STD_B67);
                 }
                 out.video_codec = s.parameters().id().name().to_string();
                 let r = s.avg_frame_rate();

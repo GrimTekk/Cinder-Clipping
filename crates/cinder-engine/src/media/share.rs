@@ -113,13 +113,19 @@ fn audio_args(info: &MediaInfo, picked: Option<&[usize]>) -> Vec<String> {
 /// over the limit. `audio` picks which tracks to keep (see `audio_args`).
 /// `output` appears only once complete.
 pub fn make(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio: Option<&[usize]>, cancel: &AtomicBool, progress: impl FnMut(f32)) -> Result<u64, String> {
+    aside(output, |part| make_at(input, part, info, max_bytes, audio, cancel, progress))
+}
+
+/// Let `write` make a file under a temporary name beside `output`, and give
+/// it the real one once complete. Nothing is left if it fails.
+fn aside(output: &Path, write: impl FnOnce(&Path) -> Result<u64, String>) -> Result<u64, String> {
     // Its own name for each copy: a cancelled one may still be stopping.
     static COPIES: AtomicU32 = AtomicU32::new(0);
     let mut part = output.as_os_str().to_owned();
     part.push(format!(".{}.part", COPIES.fetch_add(1, Ordering::Relaxed)));
     let part = PathBuf::from(part);
     UNFINISHED.lock().unwrap_or_else(|e| e.into_inner()).push(part.clone());
-    let made = make_at(input, &part, info, max_bytes, audio, cancel, progress).and_then(|bytes| std::fs::rename(&part, output).map(|()| bytes).map_err(|e| e.to_string()));
+    let made = write(&part).and_then(|bytes| std::fs::rename(&part, output).map(|()| bytes).map_err(|e| e.to_string()));
     if made.is_err() {
         let _ = std::fs::remove_file(&part);
     }
@@ -138,9 +144,10 @@ pub fn abandon_all() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_at(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio: Option<&[usize]>, cancel: &AtomicBool, mut progress: impl FnMut(f32)) -> Result<u64, String> {
     let fit = plan(info.duration, info.height, info.fps, max_bytes);
-    if std::env::var_os("CINDER_SHARE_CPU").is_none() && std::path::Path::new(&super::video_enc::vaapi_device()).exists() {
+    if gpu_can(info) {
         match make_gpu(input, output, info, max_bytes, audio, fit, cancel, &mut progress) {
             Ok(bytes) => return Ok(bytes),
             Err(e) if e == "Cancelled" => return Err(e),
@@ -148,6 +155,91 @@ fn make_at(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio:
         }
     }
     make_cpu(input, output, info, max_bytes, audio, fit, cancel, &mut progress)
+}
+
+/// Whether the graphics card can do it all. HDR is converted on the CPU, as
+/// few cards' drivers can.
+fn gpu_can(info: &MediaInfo) -> bool {
+    !info.hdr && std::env::var_os("CINDER_SHARE_CPU").is_none() && Path::new(&super::video_enc::vaapi_device()).exists()
+}
+
+/// The last filters before an 8-bit encoder. HDR is tone mapped much like
+/// the player does it: untouched up to 80 % of SDR white, eased in above.
+fn to_sdr(info: &MediaInfo) -> &'static str {
+    if info.hdr {
+        "zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=mobius:param=0.8:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+    } else {
+        "format=yuv420p"
+    }
+}
+
+/// Whether browsers and chat apps play the file as it is, starting at once:
+/// an MP4 of 8-bit H.264 with at most one AAC track and its index in front.
+pub fn plays_in_browsers(path: &Path, info: &MediaInfo) -> bool {
+    info.video_codec == "h264" && info.plain && info.audio_tracks <= 1 && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) && index_first(path)
+}
+
+/// Whether an MP4's index (`moov`) comes before its pictures (`mdat`).
+fn index_first(path: &Path) -> bool {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut at = 0u64;
+    for _ in 0..32 {
+        let mut head = [0u8; 16];
+        if f.seek(SeekFrom::Start(at)).is_err() || f.read_exact(&mut head).is_err() {
+            return false;
+        }
+        let size = match u32::from_be_bytes([head[0], head[1], head[2], head[3]]) {
+            1 => u64::from_be_bytes(head[8..].try_into().expect("8 bytes")),
+            n => n as u64,
+        };
+        match &head[4..8] {
+            b"moov" => return true,
+            b"mdat" => return false,
+            _ if size < 8 => return false,
+            _ => at = at.saturating_add(size),
+        }
+    }
+    false
+}
+
+/// A copy that plays anywhere, at the clip's own size, frame rate and
+/// quality: H.264 pictures are kept as they are, anything else is encoded
+/// again close to lossless to the eye. One sound track.
+pub fn web_copy(input: &Path, output: &Path, info: &MediaInfo, audio: Option<&[usize]>, cancel: &AtomicBool, mut progress: impl FnMut(f32)) -> Result<u64, String> {
+    aside(output, |part| {
+        let mut ways: Vec<(bool, Vec<String>)> = Vec::new();
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        if info.video_codec == "h264" && info.plain {
+            ways.push((false, args(&["-c:v", "copy"])));
+        } else {
+            if gpu_can(info) {
+                ways.push((true, args(&["-vf", "scale_vaapi=format=nv12", "-c:v", "h264_vaapi", "-rc_mode", "CQP", "-qp", "20"])));
+            }
+            // An odd row or column can't be stored in 4:2:0.
+            let even = format!("crop=trunc(iw/2)*2:trunc(ih/2)*2,{}", to_sdr(info));
+            ways.push((false, args(&["-vf", &even, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18"])));
+        }
+        let mut result = Err("nothing to try".to_string());
+        for (gpu, video) in ways {
+            let mut a = args(&["-hide_banner", "-nostdin", "-y"]);
+            if gpu {
+                a.extend(args(&["-hwaccel", "vaapi", "-hwaccel_device", &super::video_enc::vaapi_device(), "-hwaccel_output_format", "vaapi"]));
+            }
+            a.extend(args(&["-i", &input.display().to_string(), "-map", "0:v:0"]));
+            a.extend(audio_args(info, audio));
+            a.extend(video);
+            a.extend(args(&["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", "-f", "mp4", &part.display().to_string()]));
+            result = run(&a, info.duration, cancel, &mut progress);
+            match &result {
+                Ok(()) => break,
+                Err(e) if e == "Cancelled" => break,
+                Err(e) => tracing::info!("playable copy failed ({}): {e}", if gpu { "GPU" } else { "CPU" }),
+            }
+        }
+        result?;
+        std::fs::metadata(part).map(|m| m.len()).map_err(|e| e.to_string())
+    })
 }
 
 /// Hardware encoders overshoot a little: aim under the budget.
@@ -229,7 +321,7 @@ fn make_cpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio
             a.extend(
                 [
                     "-vf",
-                    &format!("scale=-2:{}:flags=lanczos,fps={},format=yuv420p", fit.height, fit.fps),
+                    &format!("fps={},scale=-2:{}:flags=lanczos,{}", fit.fps, fit.height, to_sdr(info)),
                     "-c:v",
                     "libx264",
                     "-preset",

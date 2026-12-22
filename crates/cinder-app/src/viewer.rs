@@ -118,6 +118,8 @@ fn remember_levels(path: &std::path::Path, levels: Levels) {
 pub enum Pane {
     Trim,
     Share,
+    /// The share pane, with a public link being made.
+    Link,
     /// Start playing straight away.
     Play,
 }
@@ -449,13 +451,20 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
                             // About 1500 slices whatever the length; at most 50 a second.
                             let per_second = (1500.0 / info.duration.max(1.0)).clamp(1.0, 50.0) as u32;
                             let p = path.clone();
-                            Task::perform(blocking(move || thumbs::loudness(&p, per_second).map(Arc::new).map_err(|e| e.to_string())), move |r| msg(ViewMsg::Levels(path.clone(), r)))
+                            Task::perform(blocking(move || thumbs::loudness(&p, per_second).map(Arc::new).map_err(|e| e.to_string())), {
+                                let path = path.clone();
+                                move |r| msg(ViewMsg::Levels(path.clone(), r))
+                            })
                         }
                     };
                     v.info = Some(info);
                     v.show(0.0);
                     match v.then.take() {
                         Some(Pane::Trim) => return Task::batch([load, update(app, ViewMsg::TrimOpen)]),
+                        Some(Pane::Link) => {
+                            let make = if app.cloudflared && !app.links.contains_key(&path) { crate::links::update(app, crate::links::LinkMsg::Make(path, None)) } else { Task::none() };
+                            return Task::batch([load, update(app, ViewMsg::ShareOpen), make]);
+                        }
                         Some(Pane::Share) => return Task::batch([load, update(app, ViewMsg::ShareOpen)]),
                         // The decoder may still be starting: it plays once ready.
                         Some(Pane::Play) if v.previewer.is_none() => v.then = Some(Pane::Play),
@@ -653,6 +662,8 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
                     let to = out.clone();
                     let carry = app.library_op_pub(move |db| library::carry_over(db, &config, &src, &to));
                     app.thumbs.remove(&out);
+                    // A link shows the clip as it was; what was cut off may be why.
+                    let carry = if replace { Task::batch([carry, crate::links::drop_link(app, &out)]) } else { carry };
                     if !still_here {
                         return carry;
                     }
@@ -665,6 +676,7 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
             }
         }
         ViewMsg::ShareOpen => {
+            app.cloudflared = cinder_engine::link::cloudflared().is_some();
             let limit = app.config.storage.share_limit_bytes();
             let mb = app.config.storage.share_limit_mb;
             let Some(v) = app.viewer.as_mut() else { return Task::none() };

@@ -13,6 +13,7 @@ optdepends=(
   'xdg-desktop-portal-gnome: screen capture and global shortcuts on GNOME'
   'xdg-desktop-portal-wlr: screen capture on Sway and other wlroots compositors'
   'slurp: region and window screenshots'
+  'cloudflared: public links to clips'
   'libva-mesa-driver: hardware encoding on AMD (VAAPI)'
   'nvidia-utils: hardware encoding on NVIDIA (NVENC)'
 )
