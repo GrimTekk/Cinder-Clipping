@@ -2003,6 +2003,9 @@ impl Cinder {
                 if let Some(action) = crate::hotkeys::match_in_window(&self.config.hotkeys, &key, mods) {
                     return self.fire_hotkey(action);
                 }
+                if let Some(m) = crate::views::overlay::key(self, &key, mods) {
+                    return self.update(m);
+                }
                 // Anywhere: Ctrl 1-6 for the main pages.
                 if mods.control()
                     && !mods.shift()
@@ -2231,8 +2234,7 @@ impl Cinder {
                     return Task::none();
                 }
                 let n = self.config.overlay.widgets.len();
-                let mut w = cinder_core::overlay::Widget { kind, x: 0.4, y: 0.4, w: if kind == cinder_core::overlay::WidgetKind::Mouse { 0.05 } else { 0.18 }, opacity: 0.9 };
-                w.clamp(16.0 / 9.0);
+                let w = crate::views::overlay::new_widget(&self.config.overlay.widgets, kind);
                 self.overlay_selected = Some(n);
                 return self.update(edit(move |c| c.overlay.widgets.push(w.clone())));
             }

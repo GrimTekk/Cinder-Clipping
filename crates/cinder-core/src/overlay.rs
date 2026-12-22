@@ -195,12 +195,31 @@ impl WidgetKind {
         }
     }
 
+    /// The narrowest and widest it may be, as fractions of the picture's
+    /// width: legible at one end, out of the game's way at the other.
+    pub fn width_range(self) -> (f32, f32) {
+        match self {
+            WidgetKind::Keyboard => (0.1, 0.35),
+            WidgetKind::Mouse => (0.03, 0.1),
+            WidgetKind::History => (0.08, 0.22),
+        }
+    }
+
+    /// How wide a newly added one is.
+    pub fn start_width(self) -> f32 {
+        match self {
+            WidgetKind::Keyboard => 0.18,
+            WidgetKind::Mouse => 0.05,
+            WidgetKind::History => 0.12,
+        }
+    }
+
     /// Width over height.
     pub fn aspect(self) -> f32 {
         match self {
             WidgetKind::Keyboard => KB_W / KB_H,
-            WidgetKind::Mouse => 0.62,
-            WidgetKind::History => 5.0,
+            WidgetKind::Mouse => MOUSE_W / MOUSE_H,
+            WidgetKind::History => 1.0 / (HISTORY_SLOTS as f32 * PILL_H + (HISTORY_SLOTS - 1) as f32 * PILL_GAP),
         }
     }
 
@@ -223,6 +242,27 @@ pub struct Cap {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// Corner radii (top left, top right, bottom right, bottom left) as
+    /// fractions of the box's width; a keyboard cap's usual ones if `None`.
+    pub radius: Option<[f32; 4]>,
+}
+
+/// A cap or pill in pixels, ready to draw. The canvas, the Editor's preview
+/// and the export all draw these, so they look the same.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    /// The key that lights it; 0 for a shell that never does.
+    pub code: u16,
+    /// Empty for no text.
+    pub label: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Top left, top right, bottom right, bottom left.
+    pub radius: [f32; 4],
+    /// Text size.
+    pub text: f32,
 }
 
 const KB_W: f32 = 7.25;
@@ -241,22 +281,50 @@ fn keyboard() -> Vec<Cap> {
     for (r, (x0, keys)) in rows.iter().enumerate() {
         let mut x = *x0;
         for &(code, w) in keys.iter() {
-            out.push(Cap { code, label: label(code), x: x / KB_W, y: r as f32 * 1.1 / KB_H, w: (w - 0.1) / KB_W, h: 1.0 / KB_H });
+            out.push(Cap { code, label: label(code), x: x / KB_W, y: r as f32 * 1.1 / KB_H, w: (w - 0.1) / KB_W, h: 1.0 / KB_H, radius: None });
             x += w + 0.1;
         }
     }
     out
 }
 
+// The mouse's own units.
+const MOUSE_W: f32 = 100.0;
+const MOUSE_H: f32 = 161.0;
+
+/// A body split into two buttons with the wheel in the gap between them, a
+/// palm rest below and the two side buttons beside it. No text: at these
+/// sizes the shape says which button is which.
 fn mouse() -> Vec<Cap> {
-    let c = |code: u16, x: f32, y: f32, w: f32, h: f32| Cap { code, label: label(code), x, y, w, h };
+    let c = |code: u16, x: f32, y: f32, w: f32, h: f32, r: [f32; 4]| Cap { code, label: String::new(), x: x / MOUSE_W, y: y / MOUSE_H, w: w / MOUSE_W, h: h / MOUSE_H, radius: Some(r.map(|r| r / MOUSE_W)) };
     vec![
-        c(BTN_LEFT, 0.0, 0.0, 0.47, 0.42),
-        c(BTN_RIGHT, 0.53, 0.0, 0.47, 0.42),
-        c(BTN_MIDDLE, 0.4, 0.08, 0.2, 0.22),
-        c(BTN_EXTRA, 0.0, 0.48, 0.2, 0.14),
-        c(BTN_SIDE, 0.0, 0.66, 0.2, 0.14),
+        c(BTN_LEFT, 13.0, 0.0, 33.5, 68.0, [36.0, 6.0, 6.0, 6.0]),
+        c(BTN_RIGHT, 66.5, 0.0, 33.5, 68.0, [6.0, 36.0, 6.0, 6.0]),
+        c(BTN_MIDDLE, 50.5, 15.0, 12.0, 38.0, [6.0; 4]),
+        c(0, 13.0, 72.0, 87.0, 89.0, [6.0, 6.0, 43.0, 43.0]),
+        c(BTN_EXTRA, 0.0, 58.0, 9.0, 27.0, [4.5; 4]),
+        c(BTN_SIDE, 0.0, 89.0, 9.0, 27.0, [4.5; 4]),
     ]
+}
+
+// ---- key history ------------------------------------------------------------------------
+
+/// Presses shown at once, and for how long (seconds), fading over the last bit.
+pub const HISTORY_SLOTS: usize = 4;
+pub const HISTORY_LIFE: f32 = 2.5;
+pub const HISTORY_FADE: f32 = 0.5;
+/// Pill height and gap, as fractions of the widget's width.
+const PILL_H: f32 = 0.17;
+const PILL_GAP: f32 = 0.03;
+
+/// How solid the pill in `slot` (0 newest) is: older ones are fainter.
+pub fn slot_fade(slot: usize) -> f32 {
+    [1.0, 0.75, 0.55, 0.38].get(slot).copied().unwrap_or(0.0)
+}
+
+/// How solid a press is at `age` seconds.
+pub fn age_fade(age: f32) -> f32 {
+    ((HISTORY_LIFE - age) / HISTORY_FADE).clamp(0.0, 1.0)
 }
 
 /// One widget on the overlay: where it is and how big, as fractions of the
@@ -279,13 +347,156 @@ impl Widget {
         (self.x * fw, self.y * fh, w, w / self.kind.aspect())
     }
 
-    /// Keep the whole widget on the picture.
+    /// Keep the size within limits and the whole widget on the picture.
+    /// `aspect` is the picture's width over height.
     pub fn clamp(&mut self, aspect: f32) {
-        self.w = self.w.clamp(0.04, 0.9);
-        let h = self.w / self.kind.aspect() * aspect;
-        self.x = self.x.clamp(0.0, (1.0 - self.w).max(0.0));
-        self.y = self.y.clamp(0.0, (1.0 - h).max(0.0));
+        let (min, max) = self.width_limits(aspect);
+        self.w = if self.w.is_finite() { self.w.clamp(min, max) } else { self.kind.start_width().min(max) };
+        let h = self.height(aspect);
+        self.x = if self.x.is_finite() { self.x.clamp(0.0, (1.0 - self.w).max(0.0)) } else { 0.0 };
+        self.y = if self.y.is_finite() { self.y.clamp(0.0, (1.0 - h).max(0.0)) } else { 0.0 };
         self.opacity = self.opacity.clamp(0.2, 1.0);
+    }
+
+    /// Height as a fraction of the picture's height.
+    fn height(&self, aspect: f32) -> f32 {
+        self.w / self.kind.aspect() * aspect
+    }
+
+    /// The kind's limits, tightened on very wide pictures so it still fits.
+    fn width_limits(&self, aspect: f32) -> (f32, f32) {
+        let (min, max) = self.kind.width_range();
+        let max = max.min(0.6 * self.kind.aspect() / aspect);
+        (min.min(max), max)
+    }
+
+    /// Whether the two come closer than the gap kept between parts.
+    pub fn overlaps(&self, other: &Widget, aspect: f32) -> bool {
+        let (gx, gy) = (GAP - 1e-4, (GAP - 1e-4) * aspect);
+        self.x < other.x + other.w + gx && other.x < self.x + self.w + gx && self.y < other.y + other.height(aspect) + gy && other.y < self.y + self.height(aspect) + gy
+    }
+
+    /// What a keyboard or mouse is made of on a `fw`×`fh` picture.
+    pub fn parts(&self, fw: f32, fh: f32) -> Vec<Part> {
+        let (bx, by, bw, bh) = self.rect(fw, fh);
+        self.kind
+            .caps()
+            .into_iter()
+            .map(|c| {
+                let (w, h) = (c.w * bw, c.h * bh);
+                let radius = c.radius.map(|r| r.map(|r| (r * bw).min(w / 2.0).min(h / 2.0))).unwrap_or([h.min(w) * 0.22; 4]);
+                let text = h * if c.label.chars().count() > 2 { 0.34 } else { 0.5 };
+                Part { code: c.code, x: bx + c.x * bw, y: by + c.y * bh, w, h, radius, text, label: c.label }
+            })
+            .collect()
+    }
+
+    /// The pill for the press in `slot` (0 newest, at the bottom). Long
+    /// combos get smaller text so they are never cut.
+    pub fn pill(&self, fw: f32, fh: f32, slot: usize, combo: &str) -> Part {
+        let (bx, by, w, bh) = self.rect(fw, fh);
+        let h = w * PILL_H;
+        let y = by + bh - h - slot as f32 * w * (PILL_H + PILL_GAP);
+        let text = (h * 0.5).min((w - h * 0.6) / (combo.chars().count().max(1) as f32 * 0.65));
+        Part { code: 0, label: combo.to_string(), x: bx, y, w, h, radius: [h * 0.22; 4], text }
+    }
+}
+
+// ---- keeping parts apart ----------------------------------------------------------------
+
+/// Space kept between parts, as a fraction of the picture's width.
+const GAP: f32 = 0.006;
+
+/// Move widget `i` towards (`x`, `y`), stopping short of the picture's edge
+/// and of other widgets. Each way is taken on its own, so a drag slides along
+/// whatever it meets.
+pub fn move_widget(widgets: &mut [Widget], i: usize, x: f32, y: f32, aspect: f32) {
+    let Some(mut me) = widgets.get(i).cloned() else { return };
+    let others = || widgets.iter().enumerate().filter(move |(j, _)| *j != i).map(|(_, w)| w);
+    let (gx, gy, h) = (GAP, GAP * aspect, me.height(aspect));
+    let mut to = x.clamp(0.0, (1.0 - me.w).max(0.0));
+    for o in others().filter(|o| me.y < o.y + o.height(aspect) + gy - 1e-4 && o.y < me.y + h + gy - 1e-4) {
+        if to > me.x && o.x >= me.x + me.w {
+            to = to.min((o.x - gx - me.w).max(me.x));
+        } else if to < me.x && o.x + o.w <= me.x {
+            to = to.max((o.x + o.w + gx).min(me.x));
+        }
+    }
+    me.x = to;
+    let mut to = y.clamp(0.0, (1.0 - h).max(0.0));
+    for o in others().filter(|o| me.x < o.x + o.w + gx - 1e-4 && o.x < me.x + me.w + gx - 1e-4) {
+        if to > me.y && o.y >= me.y + h {
+            to = to.min((o.y - gy - h).max(me.y));
+        } else if to < me.y && o.y + o.height(aspect) <= me.y {
+            to = to.max((o.y + o.height(aspect) + gy).min(me.y));
+        }
+    }
+    me.y = to;
+    widgets[i] = me;
+}
+
+/// Resize widget `i` towards `w` with its top-left corner fixed, stopping at
+/// its size limits, the picture's edge and other widgets.
+pub fn resize_widget(widgets: &mut [Widget], i: usize, w: f32, aspect: f32) {
+    let Some(mut me) = widgets.get(i).cloned() else { return };
+    let (min, max) = me.width_limits(aspect);
+    let tall = aspect / me.kind.aspect();
+    let mut most = max.min(1.0 - me.x).min((1.0 - me.y) / tall);
+    for (_, o) in widgets.iter().enumerate().filter(|(j, _)| *j != i) {
+        // It only touches once it reaches the other both ways.
+        if me.x < o.x + o.w + GAP && me.y < o.y + o.height(aspect) + GAP * aspect {
+            most = most.min((o.x - GAP - me.x).max((o.y - GAP * aspect - me.y) / tall));
+        }
+    }
+    me.w = w.clamp(min, most.max(min));
+    // Already at its smallest with no room: leave it as it is.
+    if widgets.iter().enumerate().all(|(j, o)| j == i || !me.overlaps(o, aspect)) {
+        widgets[i] = me;
+    }
+}
+
+/// Put a layout right: sizes within limits, everything on the picture, and a
+/// part that covers an earlier one moved to the nearest free place (made
+/// smaller if there is none). A layout that is already right is unchanged.
+pub fn settle(widgets: &mut [Widget], aspect: f32) {
+    for i in 0..widgets.len() {
+        widgets[i].clamp(aspect);
+        let (placed, rest) = widgets.split_at_mut(i);
+        let me = &mut rest[0];
+        loop {
+            if placed.iter().all(|o| !me.overlaps(o, aspect)) {
+                break;
+            }
+            let h = me.height(aspect);
+            let mut xs = vec![me.x, 0.0, 1.0 - me.w];
+            let mut ys = vec![me.y, 0.0, 1.0 - h];
+            for o in placed.iter() {
+                xs.extend([o.x - GAP - me.w, o.x + o.w + GAP]);
+                ys.extend([o.y - GAP * aspect - h, o.y + o.height(aspect) + GAP * aspect]);
+            }
+            let spot = xs
+                .iter()
+                .flat_map(|&x| ys.iter().map(move |&y| (x, y)))
+                .filter(|&(x, y)| x >= 0.0 && y >= 0.0 && x + me.w <= 1.0 + 1e-4 && y + h <= 1.0 + 1e-4)
+                .filter(|&(x, y)| {
+                    let there = Widget { x, y, ..me.clone() };
+                    placed.iter().all(|o| !there.overlaps(o, aspect))
+                })
+                // Distance in picture heights, both ways alike.
+                .min_by(|a, b| {
+                    let far = |p: &(f32, f32)| ((p.0 - me.x) * aspect).hypot(p.1 - me.y);
+                    far(a).total_cmp(&far(b))
+                });
+            if let Some((x, y)) = spot {
+                (me.x, me.y) = (x, y);
+                break;
+            }
+            let (min, _) = me.width_limits(aspect);
+            if me.w <= min {
+                break;
+            }
+            me.w = (me.w * 0.9).max(min);
+        }
     }
 }
 
@@ -295,7 +506,8 @@ impl Widget {
 pub struct Overlay {
     /// Note keys while capturing, for the overlay.
     pub enabled: bool,
-    /// At most one of each kind; a repeat in an older file is dropped.
+    /// At most one of each kind; a repeat in an older file is dropped, and
+    /// overlapping or oversized parts are put right.
     #[serde(deserialize_with = "one_of_each")]
     pub widgets: Vec<Widget>,
 }
@@ -308,6 +520,8 @@ fn one_of_each<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Widget>, D:
         seen.push(w.kind);
         first
     });
+    // Layouts are made on a 16:9 picture.
+    settle(&mut all, 16.0 / 9.0);
     Ok(all)
 }
 
@@ -335,6 +549,9 @@ pub struct Placement<'a> {
     pub speed: f32,
 }
 
+/// The colour of a key that is up (0xRRGGBB).
+pub const IDLE: u32 = 0x15151A;
+
 /// An ASS subtitle script drawing the overlay on a `w`×`h` video, with the
 /// given accent colour (0xRRGGBB).
 pub fn to_ass(overlay: &Overlay, pieces: &[Placement<'_>], w: u32, h: u32, accent: u32) -> String {
@@ -347,37 +564,39 @@ pub fn to_ass(overlay: &Overlay, pieces: &[Placement<'_>], w: u32, h: u32, accen
     for p in pieces {
         let to_out = |t: f32| p.at + (t - p.src_in) / p.speed.max(0.01);
         let end = to_out(p.src_out);
-        for wd in &overlay.widgets {
-            let (bx, by, bw, bh) = wd.rect(fw, fh);
+        let mut widgets = overlay.widgets.clone();
+        settle(&mut widgets, fw / fh);
+        for wd in &widgets {
             let op = wd.opacity;
             match wd.kind {
                 WidgetKind::History => {
                     let presses: Vec<(f32, String)> = p.keys.presses().into_iter().filter(|(t, _)| *t >= p.src_in && *t <= p.src_out).collect();
-                    const SLOTS: usize = 5;
-                    const LIFE: f32 = 2.5;
                     for (k, (t, combo)) in presses.iter().enumerate() {
-                        let (start, gone) = (to_out(*t), to_out(*t + LIFE).min(end));
-                        for j in 0..SLOTS {
+                        let (start, gone) = (to_out(*t), to_out(*t + HISTORY_LIFE).min(end));
+                        let (dim, out) = (to_out(*t + HISTORY_LIFE - HISTORY_FADE), to_out(*t + HISTORY_LIFE));
+                        for j in 0..HISTORY_SLOTS {
                             let from = if j == 0 { start } else { presses.get(k + j).map(|(t2, _)| to_out(*t2)).unwrap_or(f32::MAX) };
                             let until = presses.get(k + j + 1).map(|(t2, _)| to_out(*t2)).unwrap_or(f32::MAX).min(gone);
                             if from >= until {
                                 continue;
                             }
-                            let slot_w = bw / SLOTS as f32;
-                            let cx = bx + bw - slot_w * (j as f32 + 0.5);
-                            let fs = (bh * 0.5).max(8.0);
-                            let fade = op * (1.0 - j as f32 / SLOTS as f32 * 0.6);
-                            s += &dialogue(1, from, until, &format!("{{\\an5\\pos({cx:.0},{:.0})\\fs{fs:.0}\\1c{}\\1a{}\\bord2\\3c&H000000&\\3a{}}}{}", by + bh / 2.0, bgr(0xFFFFFF), alpha(fade), alpha(fade * 0.6), escape(combo)));
+                            let pill = wd.pill(fw, fh, j, combo);
+                            let fade = op * slot_fade(j);
+                            let ms = |t: f32| ((t - from) * 1000.0).round() as i64;
+                            let fading = format!("\\fade(0,0,255,0,0,{},{})", ms(dim), ms(out));
+                            s += &dialogue(0, from, until, &format!("{{\\an7\\pos({:.0},{:.0})\\bord0\\shad0\\1c{}\\1a{}{fading}\\p1}}{}{{\\p0}}", pill.x, pill.y, bgr(IDLE), alpha(fade * 0.6), rounded(pill.w, pill.h, pill.radius)));
+                            // ASS sizes are line heights, not the em the canvas uses.
+                            let fs = (pill.text * 1.3).max(8.0);
+                            s += &dialogue(1, from, until, &format!("{{\\an5\\pos({:.0},{:.0})\\fs{fs:.0}\\1c{}\\1a{}\\bord0{fading}}}{}", pill.x + pill.w / 2.0, pill.y + pill.h / 2.0, bgr(0xFFFFFF), alpha(fade), escape(combo)));
                         }
                     }
                 }
-                kind => {
-                    for cap in kind.caps() {
-                        let (x, y, cw, ch) = (bx + cap.x * bw, by + cap.y * bh, cap.w * bw, cap.h * bh);
-                        let shape = rounded(cw, ch, (ch.min(cw) * 0.22).max(1.0));
+                _ => {
+                    for part in wd.parts(fw, fh) {
+                        let shape = rounded(part.w, part.h, part.radius);
                         // When the key is down and up, within this piece.
-                        let mut edges: Vec<(f32, bool)> = vec![(p.src_in, p.keys.down_at(p.src_in).contains(&cap.code))];
-                        for e in p.keys.events.iter().filter(|e| canonical(e.code) == cap.code && e.t > p.src_in && e.t < p.src_out) {
+                        let mut edges: Vec<(f32, bool)> = vec![(p.src_in, p.keys.down_at(p.src_in).contains(&part.code))];
+                        for e in p.keys.events.iter().filter(|e| part.code != 0 && canonical(e.code) == part.code && e.t > p.src_in && e.t < p.src_out) {
                             edges.push((e.t, e.down));
                         }
                         for (i, (t, down)) in edges.iter().enumerate() {
@@ -386,12 +605,12 @@ pub fn to_ass(overlay: &Overlay, pieces: &[Placement<'_>], w: u32, h: u32, accen
                             if b - a < 0.005 {
                                 continue;
                             }
-                            let (col, a_bg) = if *down { (bgr(accent), alpha(op)) } else { (bgr(0x15151A), alpha(op * 0.6)) };
-                            s += &dialogue(0, a, b, &format!("{{\\an7\\pos({x:.0},{y:.0})\\bord0\\shad0\\1c{col}\\1a{a_bg}\\p1}}{shape}{{\\p0}}"));
+                            let (col, a_bg) = if *down { (bgr(accent), alpha(op)) } else { (bgr(IDLE), alpha(op * 0.6)) };
+                            s += &dialogue(0, a, b, &format!("{{\\an7\\pos({:.0},{:.0})\\bord0\\shad0\\1c{col}\\1a{a_bg}\\p1}}{shape}{{\\p0}}", part.x, part.y));
                         }
-                        if kind == WidgetKind::Keyboard || cap.code == BTN_LEFT || cap.code == BTN_RIGHT {
-                            let fs = (ch * if cap.label.chars().count() > 2 { 0.34 } else { 0.5 }).max(7.0);
-                            s += &dialogue(1, p.at, end, &format!("{{\\an5\\pos({:.0},{:.0})\\fs{fs:.0}\\1a{}\\bord0}}{}", x + cw / 2.0, y + ch / 2.0, alpha(op), escape(&cap.label)));
+                        if !part.label.is_empty() {
+                            let fs = part.text.max(7.0);
+                            s += &dialogue(1, p.at, end, &format!("{{\\an5\\pos({:.0},{:.0})\\fs{fs:.0}\\1a{}\\bord0}}{}", part.x + part.w / 2.0, part.y + part.h / 2.0, alpha(op), escape(&part.label)));
                         }
                     }
                 }
@@ -414,16 +633,26 @@ fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('{', "(").replace('}', ")")
 }
 
-/// An ASS drawing of a `w`×`h` rectangle with rounded corners.
-fn rounded(w: f32, h: f32, r: f32) -> String {
-    let r = r.min(w / 2.0).min(h / 2.0);
-    let k = r * 0.45;
+/// An ASS drawing of a `w`×`h` rectangle with rounded corners (radii top
+/// left, top right, bottom right, bottom left).
+fn rounded(w: f32, h: f32, radius: [f32; 4]) -> String {
+    let [tl, tr, br, bl] = radius.map(|r| r.min(w / 2.0).min(h / 2.0));
+    // How far a curve's handles sit from the corner.
+    let k = 0.45;
     format!(
-        "m {r:.1} 0 l {a:.1} 0 b {b:.1} 0 {w:.1} {k:.1} {w:.1} {r:.1} l {w:.1} {c:.1} b {w:.1} {d:.1} {b:.1} {h:.1} {a:.1} {h:.1} l {r:.1} {h:.1} b {k:.1} {h:.1} 0 {d:.1} 0 {c:.1} l 0 {r:.1} b 0 {k:.1} {k:.1} 0 {r:.1} 0",
-        a = w - r,
-        b = w - k,
-        c = h - r,
-        d = h - k,
+        "m {tl:.1} 0 l {:.1} 0 b {:.1} 0 {w:.1} {:.1} {w:.1} {tr:.1} l {w:.1} {:.1} b {w:.1} {:.1} {:.1} {h:.1} {:.1} {h:.1} l {bl:.1} {h:.1} b {:.1} {h:.1} 0 {:.1} 0 {:.1} l 0 {tl:.1} b 0 {:.1} {:.1} 0 {tl:.1} 0",
+        w - tr,
+        w - tr * k,
+        tr * k,
+        h - br,
+        h - br * k,
+        w - br * k,
+        w - br,
+        bl * k,
+        h - bl * k,
+        h - bl,
+        tl * k,
+        tl * k,
     )
 }
 
@@ -485,5 +714,90 @@ mod tests {
         assert!(ass.contains("0:00:10.50"), "W goes down 0.5 s into the piece at 10 s");
         assert!(ass.contains("Ctrl+C"));
         assert_eq!(ass_time(3661.25), "1:01:01.25");
+        assert!(ass.contains("\\fade(0,0,255,0,0,2000,2500)"), "the history fades as the preview does");
+    }
+
+    const WIDE: f32 = 16.0 / 9.0;
+
+    fn w(kind: WidgetKind, x: f32, y: f32, w: f32) -> Widget {
+        Widget { kind, x, y, w, opacity: 0.9 }
+    }
+
+    fn apart(all: &[Widget], aspect: f32) {
+        for (i, a) in all.iter().enumerate() {
+            assert!(a.x >= -1e-4 && a.y >= -1e-4 && a.x + a.w <= 1.0 + 1e-4 && a.y + a.height(aspect) <= 1.0 + 1e-4, "{a:?} is off the picture");
+            for b in &all[i + 1..] {
+                assert!(!a.overlaps(b, aspect), "{a:?} covers {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn caps_never_cover_each_other() {
+        for k in [WidgetKind::Keyboard, WidgetKind::Mouse] {
+            let caps = k.caps();
+            for (i, a) in caps.iter().enumerate() {
+                for b in &caps[i + 1..] {
+                    assert!(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y, "{a:?} covers {b:?}");
+                }
+            }
+        }
+        let h = w(WidgetKind::History, 0.1, 0.1, 0.12);
+        let (_, top, _, _) = h.rect(1920.0, 1080.0);
+        let pills: Vec<Part> = (0..HISTORY_SLOTS).map(|j| h.pill(1920.0, 1080.0, j, "Ctrl+Alt+Shift+Super+Enter")).collect();
+        assert!(pills.windows(2).all(|p| p[1].y + p[1].h < p[0].y));
+        assert!((pills[HISTORY_SLOTS - 1].y - top).abs() < 0.01);
+        assert!(pills[0].text * 0.65 * 26.0 <= pills[0].w);
+    }
+
+    #[test]
+    fn a_move_stops_at_the_other_part() {
+        let mut all = vec![w(WidgetKind::Keyboard, 0.0, 0.5, 0.2), w(WidgetKind::Mouse, 0.5, 0.6, 0.05)];
+        move_widget(&mut all, 1, 0.0, 0.6, WIDE);
+        assert!((all[1].x - (0.2 + GAP)).abs() < 1e-5, "{}", all[1].x);
+        apart(&all, WIDE);
+        // Blocked one way, it still slides the other.
+        move_widget(&mut all, 1, 0.0, 0.1, WIDE);
+        assert!(all[1].y == 0.1 && all[1].x > 0.2);
+        move_widget(&mut all, 1, 0.05, 0.1, WIDE);
+        move_widget(&mut all, 1, 0.05, 0.9, WIDE);
+        assert!(all[1].y < 0.5, "it can't be dropped through the keyboard");
+        apart(&all, WIDE);
+    }
+
+    #[test]
+    fn a_resize_stops_before_overlapping_and_stays_in_limits() {
+        let mut all = vec![w(WidgetKind::Keyboard, 0.0, 0.5, 0.15), w(WidgetKind::Mouse, 0.25, 0.6, 0.05)];
+        resize_widget(&mut all, 0, 0.9, WIDE);
+        assert!((all[0].w - (0.25 - GAP)).abs() < 1e-5, "{}", all[0].w);
+        apart(&all, WIDE);
+        resize_widget(&mut all, 0, 0.0, WIDE);
+        assert_eq!(all[0].w, WidgetKind::Keyboard.width_range().0);
+        for k in WidgetKind::ALL {
+            let mut one = vec![w(k, 0.0, 0.0, 0.1)];
+            resize_widget(&mut one, 0, 5.0, WIDE);
+            assert_eq!(one[0].w, k.width_range().1);
+            apart(&one, WIDE);
+        }
+    }
+
+    #[test]
+    fn old_layouts_are_put_right() {
+        let o: Overlay = serde_json::from_str(
+            r#"{"widgets":[{"kind":"keyboard","x":0.02,"y":0.6,"w":0.9,"opacity":1},{"kind":"mouse","x":0.05,"y":0.7,"w":0.5,"opacity":1},{"kind":"history","x":0.02,"y":0.9,"w":0.4,"opacity":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(o.widgets.len(), 3);
+        apart(&o.widgets, WIDE);
+        assert!(o.widgets.iter().all(|x| x.w <= x.kind.width_range().1));
+        let mut same = Overlay::default().widgets;
+        settle(&mut same, WIDE);
+        assert_eq!(same, Overlay::default().widgets, "a good layout is left alone");
+        // Other shapes of picture keep them apart too.
+        for aspect in [9.0 / 16.0, 32.0 / 9.0] {
+            let mut all = o.widgets.clone();
+            settle(&mut all, aspect);
+            apart(&all, aspect);
+        }
     }
 }

@@ -452,3 +452,69 @@ fn qa_screens_recording() {
     assert_eq!(s.app.toasts[0].kind, ToastKind::Error);
     s.shoot("error");
 }
+
+/// The keystroke overlay: its layout page, then every part with keys up and
+/// down as the Editor's viewer draws it and as an export burns it in.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_overlay() {
+    use crate::editor::EdMsg;
+    use crate::views::overlay::{KeyState, Preview};
+    use cinder_core::overlay::*;
+    use cinder_engine::media::render;
+    use iced::keyboard::{key::Named, Key, Modifiers};
+    let clip = library_with_clip();
+    let mut s = Stage::new(Size::new(1280.0, 960.0));
+    s.send(Message::WizardClose);
+    s.app.toasts.clear();
+    s.send(Message::SelectSettings(crate::app::SettingsPage::Overlay));
+    s.send(Message::SelectTab(crate::app::Tab::Settings));
+    s.send(Message::OverlayAdd(WidgetKind::History));
+    s.shoot("overlay-page");
+    let press = |s: &mut Stage, k: Named, m: Modifiers| s.send(Message::KeyPressed(Key::Named(k), m));
+    let i = s.app.overlay_selected.unwrap();
+    let was = s.app.config.overlay.widgets[i].x;
+    press(&mut s, Named::ArrowLeft, Modifiers::SHIFT);
+    assert!(s.app.config.overlay.widgets[i].x < was);
+    press(&mut s, Named::Backspace, Modifiers::empty());
+    assert!(s.app.config.overlay.widgets.iter().all(|w| w.kind != WidgetKind::History));
+    s.send(Message::OverlayAdd(WidgetKind::History));
+    press(&mut s, Named::Escape, Modifiers::empty());
+    assert_eq!(s.app.overlay_selected, None);
+    press(&mut s, Named::Delete, Modifiers::empty());
+    assert_eq!(s.app.config.overlay.widgets.len(), 3, "nothing selected, nothing removed");
+
+    // All three, large enough to judge.
+    let mut widgets = vec![
+        Widget { kind: WidgetKind::Keyboard, x: 0.04, y: 0.45, w: 0.28, opacity: 0.9 },
+        Widget { kind: WidgetKind::Mouse, x: 0.36, y: 0.5, w: 0.1, opacity: 0.9 },
+        Widget { kind: WidgetKind::History, x: 0.75, y: 0.5, w: 0.2, opacity: 0.9 },
+    ];
+    settle(&mut widgets, 16.0 / 9.0);
+    let e = |t, code, down| KeyEvent { t, code, down };
+    // Typing that ends with W, Shift, the left button and a side button held.
+    let track = KeyTrack {
+        events: vec![e(0.1, 18, true), e(0.15, 18, false), e(0.3, KEY_LEFTCTRL, true), e(0.35, KEY_LEFTALT, true), e(0.4, KEY_LEFTSHIFT, true), e(0.45, 28, true), e(0.5, 28, false), e(0.55, KEY_LEFTALT, false), e(0.6, 46, true), e(0.65, 46, false), e(0.7, KEY_LEFTCTRL, false), e(0.75, KEY_LEFTSHIFT, false), e(1.0, 19, true), e(1.05, 19, false), e(1.2, KEY_LEFTSHIFT, true), e(1.3, 17, true), e(1.4, BTN_LEFT, true), e(1.45, BTN_SIDE, true)],
+    };
+    let size = Size::new(1280.0, 720.0);
+    let theme = s.app.theme(iced::window::Id::unique());
+    for (name, keys) in [("up", KeyState::default()), ("down", KeyState { down: track.down_at(1.5), recent: track.recent(1.5, HISTORY_LIFE, HISTORY_SLOTS) })] {
+        let layer: iced::Element<'_, Message> = iced::widget::Canvas::new(Preview { skin: s.app.skin, widgets: widgets.clone(), keys, aspect: 16.0 / 9.0 }).width(iced::Length::Fill).height(iced::Length::Fill).into();
+        let mut ui = UserInterface::build(layer, size, Cache::new(), &mut s.renderer);
+        ui.draw(&mut s.renderer, &theme, &Style { text_color: iced::Color::WHITE }, mouse::Cursor::Unavailable);
+        let px = s.renderer.screenshot(Size::new(1280, 720), 1.0, iced::Color::from_rgb8(0x50, 0x60, 0x70));
+        image::RgbaImage::from_raw(1280, 720, px).unwrap().save(s.out.join(format!("overlay-preview-{name}.png"))).unwrap();
+    }
+
+    track.save(&clip).unwrap();
+    s.send(Message::Ed(EdMsg::Add(clip)));
+    s.app.editor.timeline.export.keys = true;
+    let a = s.app.skin.accent.into_rgba8();
+    let accent = u32::from_be_bytes([0, a[0], a[1], a[2]]);
+    let burn = render::Burn { overlay: Overlay { enabled: true, widgets }, accent, titles: Vec::new() };
+    let out = s.out.join("overlay.mp4");
+    let plan = render::plan_with(&s.app.editor.timeline, &out, Some(&burn)).unwrap();
+    render::run(&plan, |_| {}, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    let png = s.out.join("overlay-export.png");
+    assert!(std::process::Command::new("ffmpeg").args(["-v", "error", "-y", "-ss", "1.5", "-i"]).arg(&out).args(["-frames:v", "1"]).arg(&png).status().unwrap().success());
+}
