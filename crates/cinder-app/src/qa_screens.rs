@@ -725,6 +725,31 @@ fn qa_screens_save() {
     assert_eq!(std::fs::read(&clip).unwrap(), was, "Undo puts the original back");
     assert_eq!(s.app.editor.timeline.clips, steps.clips, "and the edit as it was");
 
+    // Worked on after saving over it: Undo keeps that work and its clip.
+    s.send(Message::Ed(EdMsg::SaveOpen));
+    s.send(Message::Ed(EdMsg::SaveOver(true)));
+    s.send(Message::Ed(EdMsg::Export));
+    s.send(Message::Ed(EdMsg::Seek(1.0)));
+    s.key("s", Modifiers::empty());
+    s.send(Message::UndoTrash);
+    assert_eq!(std::fs::read(&clip).unwrap(), was);
+    let tl = &s.app.editor.timeline;
+    assert_eq!(tl.clips.len(), 2, "the later cut is still there");
+    assert!(tl.clips.iter().all(|c| c.source != clip && c.source.exists()));
+
+    // The trash was emptied: Undo leaves the edit alone.
+    s.send(Message::Ed(EdMsg::Clear));
+    s.send(Message::Ed(EdMsg::Add(clip.clone())));
+    s.send(Message::Ed(EdMsg::Set(crate::editor::ExportSet::Audio(cinder_core::timeline::AudioMode::Mix))));
+    s.send(Message::Ed(EdMsg::SaveOpen));
+    s.send(Message::Ed(EdMsg::SaveOver(true)));
+    s.send(Message::Ed(EdMsg::Export));
+    let edit = std::fs::read(&clip).unwrap();
+    assert_ne!(edit, was);
+    std::fs::remove_file(&s.app.last_trashed[0].file).unwrap();
+    s.send(Message::UndoTrash);
+    assert_eq!(std::fs::read(&clip).unwrap(), edit);
+
     // Two clips joined: nothing to overwrite.
     s.send(Message::Ed(EdMsg::Add(new)));
     assert!(crate::editor::over_target(&s.app).is_err());

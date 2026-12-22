@@ -662,7 +662,7 @@ pub struct Trashed {
     pub original: PathBuf,
     pub file: PathBuf,
     pub info: PathBuf,
-    /// An edit was saved over it: putting it back trashes that edit.
+    /// An edit was saved over it (see [`restore_replaced`]).
     pub replaced: bool,
 }
 
@@ -678,11 +678,41 @@ pub fn replace_file(path: &Path, new: &Path) -> Result<Trashed, String> {
 }
 
 /// Put a trashed file back where it was. Fails rather than overwrite a new
-/// file of the same name, unless that is the edit that replaced it.
-pub fn restore_from_trash(t: &Trashed) -> std::io::Result<()> {
-    if t.replaced && t.original.exists() {
-        move_to_trash(&t.original)?;
+/// file of the same name, unless that is the edit that replaced it: that
+/// moves to `keep`, or to the trash, and back if this comes to nothing.
+pub fn restore_replaced(t: &Trashed, keep: Option<&Path>) -> std::io::Result<()> {
+    if !t.replaced || !t.original.exists() {
+        return restore_from_trash(t);
     }
+    if !t.file.exists() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "the original is no longer in the trash"));
+    }
+    use cinder_core::overlay::sidecar;
+    match keep {
+        Some(to) => {
+            std::fs::rename(&t.original, to)?;
+            let _ = std::fs::rename(sidecar(&t.original), sidecar(to));
+            restore_from_trash(t).inspect_err(|_| {
+                // What a failed copy left is not the original.
+                if t.file.exists() && std::fs::rename(to, &t.original).is_ok() {
+                    let _ = std::fs::rename(sidecar(to), sidecar(&t.original));
+                }
+            })
+        }
+        None => {
+            let edit = move_to_trash(&t.original)?;
+            restore_from_trash(t).inspect_err(|_| {
+                if t.file.exists() {
+                    let _ = std::fs::remove_file(&t.original);
+                    let _ = restore_from_trash(&edit);
+                }
+            })
+        }
+    }
+}
+
+/// Put a trashed file back where it was. Never over another file.
+pub fn restore_from_trash(t: &Trashed) -> std::io::Result<()> {
     if t.original.exists() {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} exists again", t.original.display())));
     }

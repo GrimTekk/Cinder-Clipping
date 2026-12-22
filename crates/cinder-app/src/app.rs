@@ -426,7 +426,8 @@ pub enum Message {
     Trashed(Vec<PathBuf>, Result<(Vec<library::Trashed>, Vec<String>), String>),
     /// How many came back from it, and what went wrong with the others.
     /// And whether one was the clip the Editor saved over.
-    Restored(Result<(usize, Vec<String>), String>, bool),
+    /// (with where the edit went, if it was kept).
+    Restored(Result<(usize, Vec<String>), String>, bool, Option<PathBuf>),
     /// Modifier keys, so a click knows about Ctrl and Shift.
     Modifiers(iced::keyboard::Modifiers),
     /// Open the shortcut popup for one shortcut.
@@ -1695,21 +1696,31 @@ impl Cinder {
                 return Task::batch([crate::editor::update(self, crate::editor::EdMsg::Picked(Ok(order))), self.update(Message::SelectTab(Tab::Editor))]);
             }
             Message::UndoTrash => {
+                if self.last_trashed.iter().any(|t| t.replaced) && self.editor.export.as_ref().is_some_and(|j| j.over) {
+                    self.toast(ToastKind::Info, "Still saving", "Undo works again when the edit is saved.", None);
+                    return Task::none();
+                }
                 let items = std::mem::take(&mut self.last_trashed);
                 self.close_undo();
                 if items.is_empty() {
                     return Task::none();
                 }
                 let edited = items.iter().any(|t| t.replaced);
+                // Worked on since: that edit is kept, as a clip of its own.
+                let keep = items.iter().find(|t| t.replaced).filter(|t| crate::editor::worked_on_since(&self.editor, &t.original)).map(|t| {
+                    let ext = t.original.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                    library::sibling_path(&t.original, Some("edit"), &ext)
+                });
+                let kept = keep.clone();
                 for t in items.iter().filter(|t| t.replaced) {
                     self.forget_picture(&t.original);
                 }
                 return Task::perform(
                     blocking(move || {
-                        let failed: Vec<String> = items.iter().filter_map(|t| library::restore_from_trash(t).err().map(|e| format!("{}: {e}", library::file_name(&t.original)))).collect();
+                        let failed: Vec<String> = items.iter().filter_map(|t| library::restore_replaced(t, keep.as_deref()).err().map(|e| format!("{}: {e}", library::file_name(&t.original)))).collect();
                         Ok((items.len() - failed.len(), failed))
                     }),
-                    move |res| Message::Restored(res, edited),
+                    move |res| Message::Restored(res, edited, kept.clone()),
                 );
             }
             Message::Trashed(all, res) => {
@@ -1725,7 +1736,7 @@ impl Cinder {
                 }
                 return self.refresh_library();
             }
-            Message::Restored(res, edited) => {
+            Message::Restored(res, edited, kept) => {
                 let (back, failed) = res.unwrap_or_else(|e| (0, vec![e]));
                 if back > 0 {
                     self.toast(ToastKind::Info, "Restored from trash", &format!("{back} item{} put back", if back == 1 { "" } else { "s" }), None);
@@ -1733,7 +1744,7 @@ impl Cinder {
                 if !failed.is_empty() {
                     self.toast(ToastKind::Error, "Could not restore", &failed.join("\n"), None);
                 } else if edited {
-                    let back = crate::editor::original_is_back(self);
+                    let back = crate::editor::original_is_back(self, kept);
                     return Task::batch([back, self.refresh_library()]);
                 }
                 return self.refresh_library();

@@ -297,7 +297,7 @@ pub fn page(app: &Cinder) -> El<'_> {
     {
         about = about.push(container(text(hint.clone()).size(skin.type_size(Type::Caption)).style(Skin::colored(skin.warning))).padding([8, 12]).width(Length::Fill).style(skin.well()));
     }
-    about = about.push(text("To show the keys in a clip, open it in the Editor and switch on Keystroke overlay when exporting.").size(skin.type_size(Type::Caption)).style(skin.muted_text()));
+    about = about.push(text("To show the keys in a clip, open it in the Editor and turn on Show my keys when you save.").size(skin.type_size(Type::Caption)).style(skin.muted_text()));
 
     let widgets: &[Widget] = &o.widgets;
     let selected = app.overlay_selected.filter(|&i| i < widgets.len());

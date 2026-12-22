@@ -222,6 +222,8 @@ pub struct EditorState {
     pub save: Option<SaveDraft>,
     /// The edit last saved over its clip, for when the original comes back.
     overwritten: Option<(PathBuf, Timeline)>,
+    /// The timeline as it was opened again from that save.
+    reopened: Option<Timeline>,
     pub add_open: bool,
 }
 
@@ -266,6 +268,7 @@ impl Default for EditorState {
             export: None,
             save: None,
             overwritten: None,
+            reopened: None,
             add_open: false,
         }
     }
@@ -952,6 +955,9 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             } else {
                 app.toast(ToastKind::Error, "Nothing to edit in that file", &library::file_name(&path), None);
                 return Task::none();
+            }
+            if again {
+                e.reopened = Some(e.timeline.clone());
             }
             if e.panel == Panel::Export {
                 e.panel = Panel::Clip;
@@ -1662,6 +1668,7 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
                     fresh.export = e.timeline.export.clone();
                     // Burned in once is enough.
                     fresh.export.keys = false;
+                    e.reopened = None;
                     e.overwritten = Some((path.clone(), std::mem::replace(&mut e.timeline, fresh)));
                     forget_file(e, &path);
                     app.overwritten(original);
@@ -1997,14 +2004,48 @@ fn forget_file(e: &mut EditorState, path: &Path) {
     }
 }
 
-/// The clip an edit was saved over came back from the trash: so does the
-/// edit, as it was before it was saved.
-pub fn original_is_back(app: &mut Cinder) -> Task<Message> {
+fn uses(tl: &Timeline, path: &Path) -> bool {
+    tl.clips.iter().any(|c| c.source == path) || tl.music.iter().any(|m| m.source == path)
+}
+
+/// Whether the timeline holds work on the edit saved over `path`, done
+/// after it was saved.
+pub fn worked_on_since(e: &EditorState, path: &Path) -> bool {
+    let plain = |tl: &Timeline| {
+        let mut tl = tl.clone();
+        tl.export = Default::default();
+        // Found out later, not work.
+        tl.lanes.iter_mut().for_each(|l| l.silent = false);
+        tl
+    };
+    uses(&e.timeline, path) && e.reopened.as_ref().is_none_or(|r| plain(r) != plain(&e.timeline))
+}
+
+/// The clip an edit was saved over came back from the trash. Work done since
+/// goes on with the saved edit, now at `kept`; without any, the edit is back
+/// as it was before it was saved.
+pub fn original_is_back(app: &mut Cinder, kept: Option<PathBuf>) -> Task<Message> {
     let e = &mut app.editor;
-    let Some((path, _)) = &e.overwritten else { return Task::none() };
-    let path = path.clone();
-    let only_it = e.timeline.clips.iter().all(|c| c.source == path);
-    let Some((_, before)) = e.overwritten.take().filter(|_| only_it) else { return Task::none() };
+    let Some((path, before)) = e.overwritten.take() else { return Task::none() };
+    e.reopened = None;
+    if let Some(kept) = kept {
+        for tl in e.undo.iter_mut().chain(&mut e.redo).chain([&mut e.timeline]) {
+            tl.clips.iter_mut().map(|c| &mut c.source).chain(tl.music.iter_mut().map(|m| &mut m.source)).filter(|s| **s == path).for_each(|s| *s = kept.clone());
+        }
+        e.stop();
+        if let Some(a) = e.assets.remove(&path) {
+            e.assets.insert(kept.clone(), a);
+        }
+        save(&e.timeline);
+        app.toast(ToastKind::Info, "Your edit is kept too", &format!("You went on editing it, so it is now {}.", library::file_name(&kept)), Some(kept));
+        let e = &mut app.editor;
+        return Task::batch([load_assets(e), want_frame(e, e.playhead)]);
+    }
+    // Something else is being edited by now: left alone.
+    if !e.timeline.is_empty() && !uses(&e.timeline, &path) {
+        e.assets.remove(&path);
+        return Task::none();
+    }
     forget_file(e, &path);
     e.timeline = before;
     save(&e.timeline);
