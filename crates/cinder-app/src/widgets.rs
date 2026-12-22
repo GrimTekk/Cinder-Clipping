@@ -540,6 +540,76 @@ impl<'a, Message: 'a, Renderer: renderer::Renderer + svg::Renderer + 'a> From<Ar
     }
 }
 
+// ---- star ---------------------------------------------------------------------
+
+/// The Favourites star: it fills with colour and gives a small jump when
+/// it is lit, and lets go more quietly.
+pub struct Star {
+    on: bool,
+    size: f32,
+    off: Color,
+    lit: Color,
+    speed: f32,
+}
+
+pub fn star(on: bool, size: f32, off: Color, lit: Color, speed: f32) -> Star {
+    Star { on, size, off, lit, speed }
+}
+
+impl<Message, Renderer: renderer::Renderer + svg::Renderer> Widget<Message, Theme, Renderer> for Star {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Animation<bool>>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Animation::new(self.on).duration(Duration::from_millis((360.0 * self.speed) as u64)).easing(Easing::EaseOutCubic))
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.size), Length::Fixed(self.size))
+    }
+
+    fn layout(&mut self, _tree: &mut Tree, _renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::atomic(limits, self.size, self.size)
+    }
+
+    fn update(&mut self, tree: &mut Tree, event: &Event, _layout: Layout<'_>, _cursor: mouse::Cursor, _renderer: &Renderer, _clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, _viewport: &Rectangle) {
+        let st = tree.state.downcast_mut::<Animation<bool>>();
+        let now = Instant::now();
+        if st.value() != self.on {
+            st.go_mut(self.on, now);
+            shell.request_redraw();
+        } else if st.is_animating(now) && matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+            shell.request_redraw();
+        }
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, _theme: &Theme, _style: &renderer::Style, layout: Layout<'_>, _cursor: mouse::Cursor, _viewport: &Rectangle) {
+        use crate::icons::Icon;
+        let st = tree.state.downcast_ref::<Animation<bool>>();
+        let t = st.interpolate(0.0_f32, 1.0, Instant::now());
+        let jump = (t * std::f32::consts::PI).sin() * if self.on { 0.32 } else { -0.14 };
+        let c = layout.bounds().center();
+        let side = self.size * (1.0 + jump);
+        let b = Rectangle { x: c.x - side / 2.0, y: c.y - side / 2.0, width: side, height: side };
+        let mut put = |icon: Icon, color: Color, opacity: f32| {
+            renderer.draw_svg(svg::Svg { handle: icon.handle(), color: Some(Color { a: 1.0, ..color }), rotation: iced::Radians(0.0), opacity }, b, b);
+        };
+        if t > 0.0 {
+            put(Icon::StarFilled, self.lit, t);
+        }
+        if t < 1.0 {
+            put(Icon::Star, self.off, self.off.a * (1.0 - t));
+        }
+    }
+}
+
+impl<'a, Message: 'a, Renderer: renderer::Renderer + svg::Renderer + 'a> From<Star> for Element<'a, Message, Theme, Renderer> {
+    fn from(s: Star) -> Self {
+        Element::new(s)
+    }
+}
+
 // ---- switch -------------------------------------------------------------------
 
 /// An on/off switch whose knob slides and whose track fades to the accent.

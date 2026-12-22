@@ -10,7 +10,7 @@ use crate::style::{Skin, Type};
 use crate::transitions::{self, Shown};
 use crate::widgets::pressable;
 use iced::font::Weight;
-use iced::widget::{column, container, mouse_area, pin, row, scrollable, space, stack, text, Column};
+use iced::widget::{column, container, mouse_area, pin, row, scrollable, space, stack, text, Column, Row};
 use iced::{Alignment, Color, Length, Rectangle};
 
 /// An open list: where its button is, the options, and which is chosen.
@@ -19,20 +19,45 @@ pub struct Choices {
     pub at: Rectangle,
     pub items: Vec<(String, Message)>,
     pub selected: Option<usize>,
+    /// A picture before each option; none for a plain list.
+    pub marks: Vec<Option<Mark>>,
+}
+
+/// What an option is known by: an icon in its colour, or an emoji.
+#[derive(Debug, Clone)]
+pub enum Mark {
+    Icon(Icon, Color),
+    Emoji(String),
+}
+
+impl Mark {
+    pub fn view<'a>(&self) -> El<'a> {
+        match self {
+            Mark::Icon(i, c) => icon(*i, 16.0, *c),
+            Mark::Emoji(e) => container(text(e.clone()).size(14)).center_x(16).into(),
+        }
+    }
 }
 
 const ROW_H: f32 = 32.0;
 
 /// A dropdown showing `label`, offering `items`.
 pub fn dropdown<'a>(skin: Skin, label: impl Into<String>, items: Vec<(String, Message)>, selected: Option<usize>) -> El<'a> {
+    marked(skin, None, label, items.into_iter().map(|(l, m)| (None, l, m)).collect(), selected)
+}
+
+/// [`dropdown`], with a mark for the button and for each option.
+pub fn marked<'a>(skin: Skin, mark: Option<Mark>, label: impl Into<String>, items: Vec<(Option<Mark>, String, Message)>, selected: Option<usize>) -> El<'a> {
     let label = label.into();
+    let marks: Vec<Option<Mark>> = if items.iter().any(|(m, ..)| m.is_some()) { items.iter().map(|(m, ..)| m.clone()).collect() } else { Vec::new() };
+    let items: Vec<(String, Message)> = items.into_iter().map(|(_, l, m)| (l, m)).collect();
     let face = pressable(
         container(
-            row![
+            Row::new().push(mark.map(|m| m.view())).push(row![
                 text(label).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).wrapping(iced::widget::text::Wrapping::None),
                 icon(Icon::ChevronDown, 14.0, skin.muted),
-            ]
-            .spacing(10)
+            ].spacing(10).align_y(Alignment::Center))
+            .spacing(8)
             .align_y(Alignment::Center),
         )
         .height(Length::Fill)
@@ -43,7 +68,7 @@ pub fn dropdown<'a>(skin: Skin, label: impl Into<String>, items: Vec<(String, Me
     .height(skin.control_h())
     .speed(skin.motion)
     .style(skin.secondary_i());
-    crate::widgets::context_area(face).on_left_rect(move |at| Message::OpenChoices(Choices { at, items: items.clone(), selected })).into()
+    crate::widgets::context_area(face).on_left_rect(move |at| Message::OpenChoices(Choices { at, items: items.clone(), selected, marks: marks.clone() })).into()
 }
 
 /// A dropdown over values that print themselves.
@@ -58,15 +83,15 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
     let Shown { it: c, t, leaving } = app.choices.shown(app.now)?;
     let skin = app.skin;
     let longest = c.items.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0) as f32;
-    let width = (longest * skin.type_size(Type::Label) * 0.58 + 64.0).max(c.at.width).min(app.window_width - 16.0);
+    let width = (longest * skin.type_size(Type::Label) * 0.58 + if c.marks.is_empty() { 64.0 } else { 90.0 }).max(c.at.width).min(app.window_width - 16.0);
     let shown = (c.items.len() as f32).min(10.0);
     let height = shown * (ROW_H + 2.0) + 12.0;
     let rows = Column::with_children(c.items.iter().enumerate().map(|(i, (label, m))| -> El<'_> {
         let on = c.selected == Some(i);
-        let r = row![
+        let r = Row::new().push(c.marks.get(i).map(|m| m.as_ref().map_or_else(|| space::horizontal().width(16).into(), |m| m.view()))).push(row![
             text(label.clone()).size(skin.type_size(Type::Label)).font(skin.weight(if on { Weight::Semibold } else { Weight::Medium })).wrapping(iced::widget::text::Wrapping::None).width(Length::Fill),
             if on { icon(Icon::Check, 14.0, skin.accent) } else { space::horizontal().width(14).into() },
-        ]
+        ].spacing(10).align_y(Alignment::Center))
         .spacing(10)
         .align_y(Alignment::Center);
         pressable(container(r).height(Length::Fill).align_y(Alignment::Center))

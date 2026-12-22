@@ -9,7 +9,7 @@
 use cinder_core::Config;
 use cinder_core::cleanup::{self, MediaKind, StoredItem};
 use rusqlite::{params, Connection};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -58,16 +58,8 @@ impl LibraryItem {
     }
 
     /// When the capture was made, for the line under its name.
-    pub fn short_date(&self) -> String {
-        let t: chrono::DateTime<chrono::Local> = self.modified.into();
-        let now = chrono::Local::now();
-        if t.date_naive() == now.date_naive() {
-            format!("Today, {}", t.format("%H:%M"))
-        } else if t.format("%Y").to_string() == now.format("%Y").to_string() {
-            t.format("%-d %b, %H:%M").to_string()
-        } else {
-            t.format("%-d %b %Y").to_string()
-        }
+    pub fn when(&self) -> String {
+        when(self.modified, SystemTime::now())
     }
 
     pub fn is_video(&self) -> bool {
@@ -93,7 +85,30 @@ impl LibraryItem {
     }
 }
 
-/// Fields the person can edit in the details panel.
+/// Add `tag` to a comma separated list, or take it off if it is there.
+pub fn toggle_tag(tags: &str, tag: &str) -> String {
+    let tag = tag.replace(',', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut all = split_tags(tags);
+    let n = all.len();
+    all.retain(|t| !t.eq_ignore_ascii_case(&tag));
+    if all.len() == n && !tag.is_empty() {
+        all.push(tag);
+    }
+    all.join(", ")
+}
+
+/// Every tag in use, the most used first.
+pub fn known_tags(items: &[LibraryItem]) -> Vec<String> {
+    let mut count: BTreeMap<String, (usize, &str)> = BTreeMap::new();
+    for t in items.iter().flat_map(|i| &i.tags) {
+        count.entry(t.to_lowercase()).or_insert((0, t)).0 += 1;
+    }
+    let mut all: Vec<(usize, &str)> = count.into_values().collect();
+    all.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    all.into_iter().map(|(_, t)| t.to_string()).collect()
+}
+
+/// What people say about a capture, edited in its popup.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Meta {
     pub title: String,
@@ -814,13 +829,19 @@ pub fn human_bytes(b: u64) -> String {
     if u == 0 { format!("{b} B") } else { format!("{v:.1} {}", UNITS[u]) }
 }
 
-pub fn human_age(t: SystemTime) -> String {
-    let secs = SystemTime::now().duration_since(t).unwrap_or_default().as_secs();
+/// How long ago `t` was, for its first day; after that the date and time.
+fn when(t: SystemTime, now: SystemTime) -> String {
+    let secs = now.duration_since(t).unwrap_or_default().as_secs();
+    let n = |n: u64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
     match secs {
-        0..60 => "just now".into(),
+        0..60 => "Just now".into(),
         60..3600 => format!("{} min ago", secs / 60),
-        3600..86_400 => format!("{} h ago", secs / 3600),
-        _ => format!("{} days ago", secs / 86_400),
+        3600..86_400 => n(secs / 3600, "hour"),
+        _ => {
+            let (t, now): (chrono::DateTime<chrono::Local>, chrono::DateTime<chrono::Local>) = (t.into(), now.into());
+            let this_year = t.format("%Y").to_string() == now.format("%Y").to_string();
+            t.format(if this_year { "%-d %b, %H:%M" } else { "%-d %b %Y" }).to_string()
+        }
     }
 }
 
@@ -1163,5 +1184,25 @@ mod tests {
     #[test]
     fn encodes_paths() {
         assert_eq!(percent_encode("/a b/ü.mkv"), "/a%20b/%C3%BC.mkv");
+    }
+
+    #[test]
+    fn a_day_counts_back_and_then_there_is_a_date() {
+        let now = SystemTime::now();
+        let ago = |s: u64| when(now - Duration::from_secs(s), now);
+        assert_eq!(ago(5), "Just now");
+        assert_eq!(ago(12 * 60 + 30), "12 min ago");
+        assert_eq!(ago(3700), "1 hour ago");
+        assert_eq!(ago(23 * 3600 + 3000), "23 hours ago");
+        assert!(!ago(86_400).contains("ago"));
+        assert_eq!(when(now + Duration::from_secs(50), now), "Just now", "a clock that is off");
+    }
+
+    #[test]
+    fn tags_go_on_and_off() {
+        assert_eq!(toggle_tag("", " funny "), "funny");
+        assert_eq!(toggle_tag("clutch, funny", "Funny"), "clutch");
+        assert_eq!(toggle_tag("clutch", "one, two"), "clutch, one two", "a comma would make two of it");
+        assert_eq!(toggle_tag("clutch", "  "), "clutch");
     }
 }

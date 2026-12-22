@@ -29,8 +29,6 @@ use iced::{Alignment, Border, Color, Element, Length, Padding, Shadow};
 
 pub type El<'a> = Element<'a, Message>;
 
-/// The Library's file name field, focused by "Rename…" in context menus.
-pub const RENAME_INPUT: &str = "library-rename";
 pub const SEARCH_INPUT: &str = "library-search";
 
 pub fn about_version() -> &'static str {
@@ -749,6 +747,16 @@ pub fn button<'a>(skin: Skin, kind: Kind, glyph: Option<Icon>, label: &str, on_p
         .speed(skin.motion)
         .style(style)
         .into()
+}
+
+/// The Favourites star of a capture.
+pub fn star_button<'a>(skin: Skin, item: &crate::library::LibraryItem) -> El<'a> {
+    let star = pressable(container(crate::widgets::star(item.starred, 15.0, skin.text, hue::YELLOW, skin.motion)).center(28))
+        .on_press(Message::ToggleStar(item.path.clone()))
+        .padding(0.0)
+        .speed(skin.motion)
+        .style(skin.quiet_i());
+    tooltip_key(skin, star.into(), if item.starred { "Remove from Favourites" } else { "Add to Favourites" }, "")
 }
 
 /// Square icon-only button.

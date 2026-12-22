@@ -2151,6 +2151,22 @@ async fn pick_files() -> Result<Vec<PathBuf>, String> {
     .await
 }
 
+/// Ask where to save a file, called `name` to begin with. None if the
+/// person thought better of it.
+pub async fn pick_save(title: &'static str, name: String) -> Result<Option<PathBuf>, String> {
+    cinder_engine::dbus::spawn(async move {
+        use ashpd::desktop::file_chooser::SelectedFiles;
+        cinder_engine::dbus::ensure_registered().await;
+        let request = SelectedFiles::save_file().title(title).modal(true).current_name(name.as_str()).send().await.map_err(|e| e.to_string())?;
+        match request.response() {
+            Ok(files) => Ok(files.uris().first().and_then(|u| file_uri_to_path(u.as_str()))),
+            Err(ashpd::Error::Response(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await
+}
+
 /// `file:///a%20b.mkv` to `/a b.mkv`.
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;

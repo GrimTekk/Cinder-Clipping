@@ -15,9 +15,10 @@ use iced::animation::Easing;
 use iced::time::Instant;
 use iced::{window, Animation, Element, Subscription, Task, Theme};
 use crate::icons::Icon;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -242,15 +243,6 @@ pub enum LibraryLayout {
     List,
 }
 
-/// Which metadata field an edit in the details panel touches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetaField {
-    Title,
-    Game,
-    Tags,
-    Notes,
-}
-
 impl LibraryFilter {
     pub fn matches(self, item: &LibraryItem) -> bool {
         match self {
@@ -446,8 +438,6 @@ pub enum Message {
     TrackRenameInput(String),
     TrackRenameDone,
     TrackRenameCancel,
-    MetaEdited(MetaField, String),
-    SaveMeta,
     RenameDraft(String),
     CommitRename,
     /// The file was renamed from this, to that.
@@ -546,8 +536,12 @@ pub enum Message {
     AddGameRule(String, String),
     /// Jump to the Library with this item selected.
     OpenInLibrary(PathBuf),
-    Convert(PathBuf, ConvertTarget),
-    Converted(PathBuf, Result<PathBuf, String>),
+    /// Copy a clip into another format: beside it, or to a chosen file.
+    Convert(PathBuf, ConvertTarget, Option<PathBuf>),
+    ConvertProgress(PathBuf, f32),
+    ConvertCancel(PathBuf),
+    /// The clip, whether the result is in the Library, and the result.
+    Converted(PathBuf, bool, Result<PathBuf, String>),
 
     /// New in and out points, in seconds.
 
@@ -688,7 +682,6 @@ pub struct Cinder {
     /// The "start on login" the desktop has been told.
     autostart_live: Option<bool>,
     pub mods: iced::keyboard::Modifiers,
-    pub meta_draft: library::Meta,
     pub rename_draft: String,
     /// Files being renamed now: missing by their old name for a moment.
     renames: u32,
@@ -706,7 +699,7 @@ pub struct Cinder {
     /// Clips whose scrubbing stills were made (or are being made) ahead.
     strips_prepared: HashSet<PathBuf>,
     pub editor: crate::editor::EditorState,
-    pub converting: std::collections::BTreeSet<PathBuf>,
+    pub converting: BTreeMap<PathBuf, Converting>,
     pub ipc_socket: Option<Result<PathBuf, String>>,
     /// The first-run setup's current step, while it is open.
     pub wizard: Layer<usize>,
@@ -806,7 +799,6 @@ impl Cinder {
             trashing: HashSet::new(),
             autostart_live: None,
             mods: Default::default(),
-            meta_draft: Default::default(),
             rename_draft: String::new(),
             renames: 0,
             new_folder: Layer::dialog(),
@@ -1147,9 +1139,7 @@ impl Cinder {
     fn select(&mut self, path: Option<PathBuf>) {
         self.selected = path;
         if let Some(item) = self.selected_item() {
-            let (meta, stem) = (library::Meta::of(item), item.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-            self.meta_draft = meta;
-            self.rename_draft = stem;
+            self.rename_draft = item.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         }
     }
 
@@ -1207,7 +1197,7 @@ impl Cinder {
                 || (self.tab == Tab::Editor && self.editor.is_playing())
                 || self.booting.is_some()
                 || self.layers_moving(now)
-                || self.viewer.as_ref().is_some_and(|v| v.busy()))
+)
     }
 
     /// Whether level meters are on screen. Sound plays most of the time, so
@@ -1237,6 +1227,7 @@ impl Cinder {
             || self.new_folder.is_animating(now)
             || self.wizard.is_animating(now)
             || self.viewer.is_animating(now)
+            || self.viewer.as_ref().is_some_and(|v| v.is_animating(now))
             || self.editor.save.is_animating(now)
     }
 
@@ -1251,6 +1242,9 @@ impl Cinder {
         self.new_folder.sweep(now);
         self.wizard.sweep(now);
         self.viewer.sweep(now);
+        if let Some(v) = self.viewer.as_mut() {
+            v.sweep(now);
+        }
         self.editor.save.sweep(now);
     }
 
@@ -1329,7 +1323,7 @@ impl Cinder {
                     // No window: no preview frames, decoders or textures.
                     self.sync_preview();
                     crate::editor::release(&mut self.editor);
-                    crate::viewer::window_closed(self);
+                    return crate::viewer::window_closed(self);
                 }
             }
             Message::Pulse(now) => self.now = now,
@@ -1792,18 +1786,6 @@ impl Cinder {
                 }
                 return self.refresh_library();
             }
-            Message::MetaEdited(field, v) => match field {
-                MetaField::Title => self.meta_draft.title = v,
-                MetaField::Game => self.meta_draft.game = v,
-                MetaField::Tags => self.meta_draft.tags = v,
-                MetaField::Notes => self.meta_draft.notes = v,
-            },
-            Message::SaveMeta => {
-                if let Some(path) = self.selected.clone() {
-                    let meta = self.meta_draft.clone();
-                    return self.library_op(move |db| library::set_meta(db, &path, &meta).map_err(|e| e.to_string()));
-                }
-            }
             Message::RenameDraft(v) => self.rename_draft = v,
             Message::CommitRename => {
                 if let Some(path) = self.selected.clone() {
@@ -1923,6 +1905,9 @@ impl Cinder {
                 }
             }
             Message::MoveToFolder(path, folder) => {
+                for item in self.library.iter_mut().filter(|i| i.path == path) {
+                    item.folder = folder.clone();
+                }
                 return self.library_op(move |db| library::set_folder(db, &path, folder.as_deref()).map_err(|e| e.to_string()));
             }
             Message::NewFolderDraft(v) => match (v, self.new_folder.as_mut()) {
@@ -2104,29 +2089,36 @@ impl Cinder {
                     }
                     return Task::none();
                 }
-                // The clip popup: Esc closes (its trim or share pane first),
+                // The clip popup: Esc closes (what is open in it first),
                 // Space plays, the arrows step through the list.
                 if self.viewer.is_some() && self.confirm.is_none() && self.menu.is_none() && self.choices.is_none() {
                     use crate::viewer::ViewMsg as V;
                     let v = self.viewer.as_ref().expect("checked");
-                    let pane = v.trim.is_some() || v.share.is_some();
+                    let typing = v.edit.is_some();
+                    let sheet = v.sheet.is_some();
+                    let plain = !typing && !sheet;
                     let m = match key.as_ref() {
                         Key::Named(Named::Escape) if v.fullscreen => Some(V::Fullscreen(false)),
-                        Key::Character("f") if !v.details && v.is_video() => Some(V::Fullscreen(!v.fullscreen)),
+                        Key::Named(Named::Escape) if typing => Some(V::EditCancel),
+                        Key::Named(Named::Escape) if sheet => Some(V::SheetClose),
+                        Key::Named(Named::Escape) if v.tagging.is_some() => Some(V::Tagging(false)),
+                        Key::Character("f") if plain && v.is_video() => Some(V::Fullscreen(!v.fullscreen)),
                         Key::Named(Named::Escape) if v.trim.is_some() => Some(V::TrimClose),
-                        Key::Named(Named::Escape) if v.share.is_some() => Some(V::ShareClose),
                         Key::Named(Named::Escape) => Some(V::Close),
-                        Key::Named(Named::Space) if !v.details => Some(V::TogglePlay),
-                        Key::Named(Named::ArrowLeft) if !pane && !v.details => Some(V::Step(-1)),
-                        Key::Named(Named::ArrowRight) if !pane && !v.details => Some(V::Step(1)),
+                        Key::Named(Named::Space) if plain => Some(V::TogglePlay),
+                        Key::Named(Named::ArrowLeft) if plain && v.trim.is_none() => Some(V::Step(-1)),
+                        Key::Named(Named::ArrowRight) if plain && v.trim.is_none() => Some(V::Step(1)),
                         _ => None,
                     };
                     if let Some(m) = m {
                         return crate::viewer::update(self, m);
                     }
-                    if !v.details {
-                        return Task::none();
+                    // (Its tooltip says so.)
+                    if plain && v.trim.is_none() && matches!(key.as_ref(), Key::Named(Named::Delete)) {
+                        let path = v.path.clone();
+                        return self.update(Message::TrashItem(path));
                     }
+                    return Task::none();
                 }
                 if matches!(key.as_ref(), Key::Named(Named::Escape)) && self.new_folder.is_some() {
                     self.new_folder.close(self.skin);
@@ -2234,30 +2226,79 @@ impl Cinder {
                 self.select(Some(path.clone()));
                 return Task::batch([task, crate::viewer::open(self, path)]);
             }
-            Message::Convert(path, target) => {
-                if !self.converting.insert(path.clone()) {
+            Message::Convert(path, target, to) => {
+                if self.converting.contains_key(&path) {
                     return Task::none();
                 }
-                let suffix = if path.extension().and_then(|e| e.to_str()) == Some(target.extension()) || target == ConvertTarget::Mp4Share {
-                    Some(if target == ConvertTarget::Mp4Share { "share" } else { "converted" })
-                } else {
-                    None
-                };
-                let out = library::sibling_path(&path, suffix, target.extension());
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.converting.insert(path.clone(), Converting { progress: 0.0, cancel: cancel.clone() });
+                let config = self.config.clone();
+                let (tx, rx) = tokio::sync::mpsc::channel::<Message>(8);
                 let input = path.clone();
-                return Task::perform(
-                    blocking(move || mux::convert(&input, &out, target).map(|_| out).map_err(|e| e.to_string())),
-                    move |res| Message::Converted(path.clone(), res),
-                );
+                let started = std::thread::Builder::new().name("cinder-convert".into()).spawn(move || {
+                    let ours = to.is_none();
+                    let res = (|| {
+                        let out = match to {
+                            Some(mut to) if to.extension().is_none() => {
+                                // Not the name that was asked about.
+                                to.set_extension(target.extension());
+                                if to.exists() {
+                                    return Err(format!("{} already exists.", library::file_name(&to)));
+                                }
+                                to
+                            }
+                            Some(to) => to,
+                            None => {
+                                let suffix = match target {
+                                    ConvertTarget::Mp4Share => Some("share"),
+                                    _ if input.extension().and_then(|e| e.to_str()) == Some(target.extension()) => Some("converted"),
+                                    _ => None,
+                                };
+                                library::sibling_path(&input, suffix, target.extension())
+                            }
+                        };
+                        let mut last = -1.0;
+                        mux::convert_watched(&input, &out, target, &cancel, &mut |p| {
+                            if p - last >= 0.01 {
+                                last = p;
+                                let _ = tx.try_send(Message::ConvertProgress(input.clone(), p));
+                            }
+                        })
+                        .map_err(|e| e.to_string())?;
+                        if ours && let Ok(mut db) = library::open_db(&library::db_path()) {
+                            // It goes by the same title, tags and folder.
+                            let _ = library::carry_over(&mut db, &config, &input, &out);
+                        }
+                        Ok(out)
+                    })();
+                    let _ = tx.blocking_send(Message::Converted(input, ours, res));
+                });
+                if let Err(e) = started {
+                    return self.update(Message::Converted(path, true, Err(e.to_string())));
+                }
+                return Task::run(iced::futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|v| (v, rx)) }), |m| m);
             }
-            Message::Converted(input, res) => {
+            Message::ConvertProgress(path, p) => {
+                if let Some(c) = self.converting.get_mut(&path) {
+                    c.progress = p;
+                }
+            }
+            Message::ConvertCancel(path) => {
+                if let Some(c) = self.converting.get(&path) {
+                    c.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            Message::Converted(input, ours, res) => {
                 self.converting.remove(&input);
                 match res {
                     Ok(out) => {
-                        let body = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        self.toast(ToastKind::Clip, "Converted", &body, Some(out));
-                        return self.refresh_library();
+                        self.toast(ToastKind::Clip, if ours { "Converted to a new clip" } else { "Converted clip saved" }, &library::file_name(&out), Some(out));
+                        // Its popup has nothing left to show.
+                        let waiting = self.viewer.as_ref().is_some_and(|v| v.path == input && matches!(v.sheet.as_ref(), Some(crate::viewer::Sheet::Convert { .. })));
+                        let close = if waiting { crate::viewer::update(self, crate::viewer::ViewMsg::SheetClose) } else { Task::none() };
+                        return Task::batch([close, self.refresh_library()]);
                     }
+                    Err(e) if e == mux::CANCELLED => {}
                     Err(e) => self.toast(ToastKind::Error, "Conversion failed", &e, None),
                 }
             }
@@ -2306,14 +2347,7 @@ impl Cinder {
                 self.menu.close(self.skin);
                 return self.update(*msg);
             }
-            Message::StartRename(path) => {
-                if !self.tab.is_library() {
-                    let tab = self.library.iter().find(|i| i.path == path).map(|i| Tab::for_kind(i.kind)).unwrap_or(Tab::Clips);
-                    let _ = self.update(Message::SelectTab(tab));
-                }
-                self.select(Some(path));
-                return iced::widget::operation::focus(crate::views::RENAME_INPUT);
-            }
+            Message::StartRename(path) => return crate::viewer::update(self, crate::viewer::ViewMsg::OpenWith(path, crate::viewer::Pane::Rename)),
             Message::CopyPath(path) => {
                 self.toast(ToastKind::Info, "Path copied", &library::file_name(&path), None);
                 return iced::clipboard::write(path.to_string_lossy().into_owned());
@@ -3039,7 +3073,7 @@ pub enum Anim {
     PickerList,
     /// The loading screen giving way to the app.
     Boot,
-    /// The clip popup's trim or share pane appearing.
+    /// The clip popup's trim pane appearing.
     ViewerPane,
     /// The Library's list after a tab, folder or layout change.
     LibraryView,
@@ -3187,6 +3221,13 @@ async fn pick_executable() -> Result<Option<PathBuf>, String> {
 
 /// How many swatches a folder can have.
 pub const FOLDER_SWATCHES: usize = 8;
+
+/// A clip being copied into another format.
+pub struct Converting {
+    /// 0 to 1.
+    pub progress: f32,
+    pub cancel: Arc<AtomicBool>,
+}
 
 /// The folder popup's fields.
 #[derive(Debug, Clone)]

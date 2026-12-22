@@ -26,8 +26,12 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 libc = "0.2"
 x11rb = "0.13"
 ttf-parser = "0.25"
+# Dragging a clip out of the window (see drag_out.rs).
+wayland-client = { version = "0.31", features = ["system"] }
 
 [dev-dependencies]
+# A desktop small enough to test dragging against.
+wayland-server = "0.31"
 # Draws whole screens to pictures without a window (see qa_screens.rs).
 iced_runtime = "0.14"
 # Validates the video shader at test time (wgpu compiles it only at runtime).

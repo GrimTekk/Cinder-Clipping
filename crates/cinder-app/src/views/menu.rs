@@ -13,7 +13,6 @@ use crate::icons::Icon;
 use crate::style::Type;
 use crate::transitions::{self, Shown};
 use crate::widgets::pressable;
-use cinder_engine::media::mux::ConvertTarget;
 use iced::font::Weight;
 use iced::widget::{container, mouse_area, pin, row, space, stack, text, Column};
 use iced::{Alignment, Color, Length, Point};
@@ -105,7 +104,6 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
             if it.is_video() {
                 v.push(item(Icon::Scissors, "Edit in Editor", Message::OpenInEditor(path.clone())));
             }
-            v.push(item(Icon::Info, "Details", Message::SelectItem(Some(path.clone()))));
             v.push(item(Icon::Pencil, "Rename…", Message::StartRename(path.clone())));
             v.push(item(Icon::Star, if it.starred { "Remove from Favourites" } else { "Add to Favourites" }, Message::ToggleStar(path.clone())));
             v.push(Entry::Separator);
@@ -119,12 +117,6 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
                 } else {
                     v.push(item(Icon::Link, "Create public link", Message::View(crate::viewer::ViewMsg::OpenWith(path.clone(), crate::viewer::Pane::Link))));
                 }
-                let busy = app.converting.contains(path);
-                let conv = |label: &str, t: ConvertTarget| keyed(Icon::FileOutput, label, "", (!busy).then(|| Message::Convert(path.clone(), t)));
-                v.push(Entry::Separator);
-                v.push(conv("Export as MP4", ConvertTarget::Mp4));
-                v.push(conv("Export MP4 for sharing", ConvertTarget::Mp4Share));
-                v.push(conv("Export as MOV", ConvertTarget::Mov));
             }
             v.push(Entry::Separator);
             v.push(danger(Icon::Trash2, "Move to trash", "", Message::TrashItem(path.clone())));

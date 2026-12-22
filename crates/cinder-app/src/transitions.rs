@@ -388,6 +388,112 @@ impl<'a, Message: 'a> From<Fold<'a, Message>> for Element<'a, Message, Theme, Re
     }
 }
 
+// ---- one panel turning into another -------------------------------------------------
+
+/// A centred panel that glides from one content's size to another's, the
+/// first fading out of it and the second in.
+pub struct Morph<'a, Message> {
+    /// The two contents.
+    of: [Element<'a, Message, Theme, Renderer>; 2],
+    /// How far the second has taken over, and how far the whole is in.
+    over: f32,
+    t: f32,
+    /// The one that is there to be used.
+    active: usize,
+    lift: f32,
+    look: container::Style,
+    veil: Color,
+}
+
+pub fn morph<'a, Message>(from: Element<'a, Message, Theme, Renderer>, to: Element<'a, Message, Theme, Renderer>, over: f32, second: bool, t: f32, skin: Skin) -> Morph<'a, Message> {
+    Morph { of: [from, to], over: over.clamp(0.0, 1.0), t: t.clamp(0.0, 1.0), active: usize::from(second), lift: 14.0, look: skin.popover()(&Theme::Dark), veil: skin.popover_bg() }
+}
+
+fn between(a: Rectangle, b: Rectangle, t: f32) -> Rectangle {
+    let m = |a: f32, b: f32| a + (b - a) * t;
+    Rectangle { x: m(a.x, b.x), y: m(a.y, b.y), width: m(a.width, b.width), height: m(a.height, b.height) }
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for Morph<'_, Message> {
+    fn children(&self) -> Vec<Tree> {
+        self.of.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&self.of);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        let all = limits.max();
+        let nodes = self.of.iter_mut().zip(&mut tree.children).map(|(c, tree)| {
+            let n = c.as_widget_mut().layout(tree, renderer, &limits.loose());
+            let s = n.size();
+            n.move_to(iced::Point::new(((all.width - s.width) / 2.0).max(0.0), ((all.height - s.height) / 2.0).max(0.0)))
+        });
+        layout::Node::with_children(all, nodes.collect())
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        let i = self.active;
+        self.of[i].as_widget_mut().operate(&mut tree.children[i], layout.children().nth(i).unwrap(), renderer, operation);
+    }
+
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) {
+        let i = self.active;
+        self.of[i].as_widget_mut().update(&mut tree.children[i], event, layout.children().nth(i).unwrap(), cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+        let i = self.active;
+        self.of[i].as_widget().mouse_interaction(&tree.children[i], layout.children().nth(i).unwrap(), cursor, viewport, renderer)
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        let at: Vec<Layout<'_>> = layout.children().collect();
+        let bounds = between(at[0].bounds(), at[1].bounds(), self.over);
+        let (panel, content) = phases(self.t);
+        let p = self.look;
+        let style = renderer::Style { text_color: p.text_color.unwrap_or(style.text_color) };
+        // Whose turn it is, and how much of it shows.
+        let (i, part) = if self.over < 0.5 { (0, 1.0 - self.over * 2.0) } else { (1, self.over * 2.0 - 1.0) };
+        let shows = content * part;
+        let paint = |renderer: &mut Renderer| {
+            let faint = |c: Color| Color { a: c.a * panel, ..c };
+            renderer.fill_quad(
+                Quad { bounds, border: Border { color: faint(p.border.color), ..p.border }, shadow: Shadow { color: faint(p.shadow.color), ..p.shadow }, snap: true },
+                p.background.map_or(Background::Color(Color::TRANSPARENT), |b| b.scale_alpha(panel)),
+            );
+            let child = |renderer: &mut Renderer| self.of[i].as_widget().draw(&tree.children[i], renderer, theme, &style, at[i], cursor, viewport);
+            if shows >= 1.0 {
+                child(renderer);
+            } else if shows > 0.0 {
+                let inside = bounds.shrink(p.border.width);
+                renderer.with_layer(inside, child);
+                renderer.with_layer(inside, |renderer| {
+                    renderer.fill_quad(Quad { bounds: inside, border: Border { radius: p.border.radius, ..Border::default() }, ..Quad::default() }, Color { a: self.veil.a * (1.0 - shows), ..self.veil });
+                });
+            }
+        };
+        let rise = (1.0 - self.t) * self.lift;
+        if rise > 0.0 { renderer.with_translation(Vector::new(0.0, rise), paint) } else { paint(renderer) }
+    }
+
+    fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &Renderer, viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let i = self.active;
+        self.of[i].as_widget_mut().overlay(&mut tree.children[i], layout.children().nth(i).unwrap(), renderer, viewport, translation)
+    }
+}
+
+impl<'a, Message: 'a> From<Morph<'a, Message>> for Element<'a, Message, Theme, Renderer> {
+    fn from(w: Morph<'a, Message>) -> Self {
+        Element::new(w)
+    }
+}
+
 // ---- progress ---------------------------------------------------------------------
 
 /// A bar that glides to each new value, and rests once it is there.

@@ -34,11 +34,11 @@ fn root() -> PathBuf {
 /// Where the copy of `src` for this limit goes. The folder is named after
 /// the exact file and limit, so an edited clip gets a new copy; the file
 /// keeps the clip's name, which is what people see in the chat.
-fn cached_path(root: &Path, src: &Path, limit: u64) -> Result<PathBuf, String> {
+fn cached_path(root: &Path, src: &Path, limit: u64, tracks: Option<&[usize]>) -> Result<PathBuf, String> {
     use std::hash::{Hash, Hasher};
     let meta = std::fs::metadata(src).map_err(|_| "The clip was moved or deleted.".to_string())?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (src, meta.len(), meta.modified().ok(), limit).hash(&mut h);
+    (src, meta.len(), meta.modified().ok(), limit, tracks).hash(&mut h);
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
     Ok(root.join(format!("{:016x}", h.finish())).join(format!("{stem}.mp4")))
 }
@@ -46,13 +46,19 @@ fn cached_path(root: &Path, src: &Path, limit: u64) -> Result<PathBuf, String> {
 /// Get `src` ready for a chat with this size limit. Blocking: a copy takes
 /// from about a second to minutes. `making` is called first if one is needed.
 pub fn prepare(src: &Path, limit: u64, making: impl FnOnce()) -> Result<Ready, String> {
-    prepare_in(&root(), src, limit, making)
+    prepare_in(&root(), src, limit, None, &AtomicBool::new(false), making, |_| {})
 }
 
-fn prepare_in(root: &Path, src: &Path, limit: u64, making: impl FnOnce()) -> Result<Ready, String> {
-    let out = cached_path(root, src, limit)?;
+/// [`prepare`] with only these audio `tracks`, if given. `progress` hears
+/// how far a copy is (0..1); setting `cancel` stops it.
+pub fn prepare_watched(src: &Path, limit: u64, tracks: Option<&[usize]>, cancel: &AtomicBool, progress: impl FnMut(f32)) -> Result<Ready, String> {
+    prepare_in(&root(), src, limit, tracks, cancel, || {}, progress)
+}
+
+fn prepare_in(root: &Path, src: &Path, limit: u64, tracks: Option<&[usize]>, cancel: &AtomicBool, making: impl FnOnce(), progress: impl FnMut(f32)) -> Result<Ready, String> {
+    let out = cached_path(root, src, limit, tracks)?;
     let info = thumbs::info(src).map_err(|e| format!("The clip can't be read: {e}"))?;
-    if share::fits_already(src, &info, limit) {
+    if tracks.is_none() && share::fits_already(src, &info, limit) {
         return Ok(Ready { path: src.to_path_buf(), poor: false });
     }
     let poor = share::plan(info.duration, info.height, info.fps, limit).quality == Quality::Poor;
@@ -66,7 +72,7 @@ fn prepare_in(root: &Path, src: &Path, limit: u64, making: impl FnOnce()) -> Res
         prune(root, KEEP - 1, KEEP_FOR);
         let dir = out.parent().expect("has a folder");
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        if let Err(e) = share::make(src, &out, &info, limit, None, &AtomicBool::new(false), |_| {}) {
+        if let Err(e) = share::make(src, &out, &info, limit, tracks, cancel, progress) {
             let _ = std::fs::remove_dir_all(dir);
             return Err(e);
         }
@@ -112,17 +118,17 @@ mod tests {
         assert!(std::fs::metadata(&clip).unwrap().len() > limit);
         let cache = dir.join("cache");
         let mut made = 0;
-        let a = prepare_in(&cache, &clip, limit, || made += 1).unwrap();
-        let b = prepare_in(&cache, &clip, limit, || made += 1).unwrap();
+        let a = prepare_in(&cache, &clip, limit, None, &AtomicBool::new(false), || made += 1, |_| {}).unwrap();
+        let b = prepare_in(&cache, &clip, limit, None, &AtomicBool::new(false), || made += 1, |_| {}).unwrap();
         assert_eq!((made, &a), (1, &b));
         assert_eq!(a.path.file_name().unwrap(), "Boss fight.mp4");
         assert!(std::fs::metadata(&a.path).unwrap().len() <= limit);
         assert_eq!(std::fs::read_dir(a.path.parent().unwrap()).unwrap().count(), 1, "nothing half-written left");
         // The copy itself is fine to paste as it is.
-        let c = prepare_in(&cache, &a.path, limit, || made += 1).unwrap();
+        let c = prepare_in(&cache, &a.path, limit, None, &AtomicBool::new(false), || made += 1, |_| {}).unwrap();
         assert_eq!((made, c.path), (1, a.path));
         // A clip that's gone says so.
-        assert!(prepare_in(&cache, &dir.join("gone.mkv"), limit, || ()).unwrap_err().contains("moved or deleted"));
+        assert!(prepare_in(&cache, &dir.join("gone.mkv"), limit, None, &AtomicBool::new(false), || (), |_| {}).unwrap_err().contains("moved or deleted"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -132,7 +138,7 @@ mod tests {
         let clip = dir.join("broken.mkv");
         std::fs::write(&clip, b"not a video").unwrap();
         let cache = dir.join("cache");
-        assert!(prepare_in(&cache, &clip, 1024, || ()).is_err());
+        assert!(prepare_in(&cache, &clip, 1024, None, &AtomicBool::new(false), || (), |_| {}).is_err());
         assert!(!cache.exists() || std::fs::read_dir(&cache).unwrap().count() == 0);
         let _ = std::fs::remove_dir_all(&dir);
     }

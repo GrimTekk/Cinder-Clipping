@@ -332,6 +332,20 @@ pub fn convert(input: &Path, output: &Path, target: ConvertTarget) -> Result<(),
     copy_range(input, output, target.format(), target == ConvertTarget::Mp4Share, None)
 }
 
+/// [`convert`], telling `progress` how far it is (0..1) and stopping, with
+/// nothing left behind, once `cancel` is set.
+pub fn convert_watched(input: &Path, output: &Path, target: ConvertTarget, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<(), EncodeError> {
+    if input.canonicalize().is_ok_and(|a| output.canonicalize().is_ok_and(|b| a == b)) {
+        return Err(EncodeError::Other("That is the clip itself. Choose another name.".into()));
+    }
+    copy_watched(input, output, target.format(), target == ConvertTarget::Mp4Share, None, Some((cancel, progress)))
+}
+
+/// What a copy was stopped with.
+pub const CANCELLED: &str = "Cancelled";
+
+type Watch<'a> = Option<(&'a AtomicBool, &'a mut dyn FnMut(f32))>;
+
 /// Cut `[start, end)` seconds out of `input` without re-encoding. The start
 /// snaps back to the keyframe at or before `start` (Cinder records with a 1 s
 /// keyframe interval, so this is within a second).
@@ -349,20 +363,24 @@ pub fn trim(input: &Path, output: &Path, start: f64, end: f64) -> Result<(), Enc
 /// very file being read (recovering a recording copies `x.mkv.part` to
 /// `x.mkv`).
 fn copy_range(input: &Path, output: &Path, format: &str, first_audio_only: bool, range: Option<(f64, f64)>) -> Result<(), EncodeError> {
+    copy_watched(input, output, format, first_audio_only, range, None)
+}
+
+fn copy_watched(input: &Path, output: &Path, format: &str, first_audio_only: bool, range: Option<(f64, f64)>, watch: Watch<'_>) -> Result<(), EncodeError> {
     let mut part = output.as_os_str().to_owned();
     part.push(".cinder-copy.part");
     let part = PathBuf::from(part);
     if part == input {
         return Err(EncodeError::Other(format!("{} can't be copied onto itself", input.display())));
     }
-    let res = copy_range_to(input, &part, format, first_audio_only, range).and_then(|()| std::fs::rename(&part, output).map_err(|e| EncodeError::Other(format!("{}: {e}", output.display()))));
+    let res = copy_range_to(input, &part, format, first_audio_only, range, watch).and_then(|()| std::fs::rename(&part, output).map_err(|e| EncodeError::Other(format!("{}: {e}", output.display()))));
     if res.is_err() {
         let _ = std::fs::remove_file(&part);
     }
     res
 }
 
-fn copy_range_to(input: &Path, output: &Path, format: &str, first_audio_only: bool, range: Option<(f64, f64)>) -> Result<(), EncodeError> {
+fn copy_range_to(input: &Path, output: &Path, format: &str, first_audio_only: bool, range: Option<(f64, f64)>, mut watch: Watch<'_>) -> Result<(), EncodeError> {
     super::init();
     let mut ictx = ffmpeg::format::input(input)?;
     let mut octx = ffmpeg::format::output_as(output, format)?;
@@ -404,7 +422,16 @@ fn copy_range_to(input: &Path, output: &Path, format: &str, first_audio_only: bo
     // Offset so the output starts at zero: the first video keyframe we keep.
     let mut base: Option<i64> = None;
     let mut started = video_index.is_none();
+    let length_us = ictx.duration();
     for (stream, mut packet) in ictx.packets() {
+        if let Some((cancel, progress)) = watch.as_mut() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EncodeError::Other(CANCELLED.into()));
+            }
+            if let Some(t) = packet.pts().or(packet.dts()).filter(|_| length_us > 0) {
+                progress((t.rescale(stream.time_base(), TIME_BASE_US) as f64 / length_us as f64).clamp(0.0, 1.0) as f32);
+            }
+        }
         let Some(o) = map[stream.index()] else { continue };
         let itb = stream.time_base();
         let to_us = |t: i64| t.rescale(itb, TIME_BASE_US);

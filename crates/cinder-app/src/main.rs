@@ -6,6 +6,7 @@ mod autostart;
 mod cache_sweep;
 mod chat_copy;
 mod doctor;
+mod drag_out;
 mod editor;
 mod hotkeys;
 mod icons;

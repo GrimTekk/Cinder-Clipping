@@ -1,18 +1,19 @@
-//! The clip popup: the picture with a seeker (drawn as the clip's loudness),
-//! the audio tracks to mute or solo, the clip's actions, and the quick trim
-//! and chat-copy panes that take the actions' place.
+//! The clip popup: its title, tags and game, the picture with a seeker
+//! (drawn as the clip's loudness), the audio tracks to mute, the clip's
+//! actions and its file. Trimming takes the actions' place; sharing and
+//! converting are popups of their own that take the clip's.
 
 use super::{button, icon, icon_button, El, Kind, Size};
 use crate::app::{Cinder, Message};
 use crate::icons::Icon;
 use crate::style::{Skin, Type};
-use crate::viewer::{Share, Trim, ViewMsg, Viewer};
+use crate::viewer::{Field, Share, Sheet, Trim, ViewMsg, Viewer, EDIT_INPUT, TAG_INPUT};
 use crate::widgets::pressable;
-use cinder_engine::media::share::Quality;
+use cinder_engine::media::mux::ConvertTarget;
 use iced::font::Weight;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Path};
-use iced::widget::{column, container, image, opaque, row, scrollable, space, stack, text, Row};
+use iced::widget::{column, container, image, opaque, row, scrollable, space, stack, text, text_input, Row};
 use iced::{Alignment, Color, ContentFit, Length, Point, Rectangle, Renderer, Size as Sz, Theme};
 use std::sync::Arc;
 
@@ -27,74 +28,177 @@ fn clock(t: f64) -> String {
 }
 
 pub fn layer(app: &Cinder) -> Option<El<'_>> {
-    let crate::transitions::Shown { it: v, t, leaving } = app.viewer.shown(app.now)?;
+    use crate::transitions::{inert, Shown};
+    let Shown { it: v, t, leaving } = app.viewer.shown(app.now)?;
     if v.fullscreen {
         return Some(fullscreen(app, v));
     }
     let skin = app.skin;
+    let sheet = v.sheet.shown(app.now);
+    // One popup turns into the other, over the same dimmed window.
+    let over = sheet.as_ref().map_or(0.0, |s| s.t);
+    let open = v.sheet.is_some();
+    let close = if open { ViewMsg::SheetClose } else { ViewMsg::Close };
+    let backdrop = iced::widget::mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: skin.alpha(0.6) * t, ..Color::BLACK }, 0.0)))
+        .on_press(msg(close))
+        .interaction(iced::mouse::Interaction::Idle);
+    let nothing = || -> El<'_> { space::horizontal().width(0).into() };
+    let clip: El<'_> = if over < 1.0 { opaque(main(app, v)) } else { nothing() };
+    let sheet: El<'_> = match sheet {
+        Some(s) => opaque(match *s.it {
+            Sheet::Share => share_sheet(app, v),
+            Sheet::Convert { target, elsewhere } => convert_sheet(app, v, target, elsewhere),
+        }),
+        None => nothing(),
+    };
+    let panel = crate::transitions::morph(clip, sheet, over, open, t, skin);
+    Some(inert(stack![backdrop, panel], leaving).into())
+}
+
+/// The clip itself: what the popup opens with.
+fn main<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
+    let skin = app.skin;
     let item = app.library.iter().find(|i| i.path == v.path);
     let w = (app.window_width - 120.0).clamp(560.0, 1060.0);
-    // The picture: as wide as the popup, never so tall it pushes the
-    // actions off a small window.
-    // What goes under it: the seeker, the tracks, and whichever pane is open.
-    let pane_h = match (&v.trim, &v.share) {
-        (Some(_), _) => 150.0,
-        (None, Some(_)) => 285.0,
-        _ => 105.0,
-    };
-    let below = 230.0 + pane_h + if tracks(app, v).is_some() { 56.0 } else { 0.0 };
-    let pic_h = (w * 9.0 / 16.0).min(app.window_height - below).max(180.0);
+    // The picture: as wide as the popup, never so tall that what goes under
+    // it doesn't fit: the seeker, the tracks, and whichever pane is open.
+    let tracks = tracks(app, v);
+    let under = if v.trim.is_some() { 185.0 } else { 190.0 };
+    // The tags to choose from take their room from the picture.
+    let tags = v.tagging.shown(app.now).map_or(0.0, |s| s.t) * 100.0;
+    let below = 232.0 + under + tags + if tracks.is_some() { 50.0 } else { 0.0 };
+    let pic_h = (w * 9.0 / 16.0).min(app.window_height - below).max(170.0);
 
+    let mut body = column![head(app, v, item, w), picture(app, v, pic_h), seeker(app, v)].spacing(skin.sp(1.25)).push(tracks);
+    let pane: El<'_> = match (&v.trim, item) {
+        (Some(t), _) => trim_pane(app, *t, w),
+        (None, Some(i)) => column![actions(app, i), super::divider(skin), about(app, v, i)].spacing(skin.sp(1.25)).into(),
+        (None, None) => space::vertical().height(0).into(),
+    };
+    let t_pane = app.anim_progress(crate::app::Anim::ViewerPane);
+    body = body.push(crate::transitions::reveal(pane, t_pane, 8.0, skin.popover_bg()));
+    container(scrollable(body.padding(iced::Padding { right: Skin::SCROLL_ROOM, ..Default::default() })).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll()))
+        // As much on the right as on the left, with the scrollbar in it.
+        .padding(iced::Padding { right: (skin.sp(2.25) - Skin::SCROLL_ROOM).max(0.0), ..iced::Padding::new(skin.sp(2.25)) })
+        .width(w)
+        .max_height(app.window_height - 40.0)
+        .into()
+}
+
+/// A field typed in where its words are shown.
+fn typing<'a>(skin: Skin, words: &str, hint: &str, size: f32, width: f32) -> El<'a> {
+    row![
+        text_input(hint, words).id(EDIT_INPUT).on_input(|s| msg(ViewMsg::EditInput(s))).on_submit(msg(ViewMsg::EditDone)).padding([4, 10]).size(size).width(width).style(skin.input()),
+        super::tooltip_key(skin, icon_button(skin, Icon::Check, Some(msg(ViewMsg::EditDone))), "Keep", "Enter"),
+        super::tooltip_key(skin, icon_button(skin, Icon::X, Some(msg(ViewMsg::EditCancel))), "Leave it as it was", "Esc"),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// The title, then the game and the tags, with a way to change each.
+fn head<'a>(app: &'a Cinder, v: &'a Viewer, item: Option<&'a crate::library::LibraryItem>, w: f32) -> El<'a> {
+    let skin = app.skin;
+    let size = skin.type_size(Type::Heading) + 2.0;
     let title = item.map(|i| i.display_title()).unwrap_or_else(|| crate::library::file_name(&v.path));
-    let mut facts = Vec::new();
-    if let Some(info) = &v.info {
-        if info.duration > 0.0 {
-            facts.push(format!("{:.0}s", info.duration));
+    let edit = v.edit.as_ref().map(|(f, s)| (*f, s.as_str()));
+    let name: El<'a> = match edit {
+        Some((Field::Title, s)) => typing(skin, s, "Title", size - 1.0, (w * 0.5).min(460.0)),
+        _ => {
+            let room = ((w - 260.0) / (size * 0.56)) as usize;
+            let words = text(super::editor::ellipsize(&title, room)).size(size).font(skin.type_font(Type::Heading)).wrapping(iced::widget::text::Wrapping::None);
+            let mut r = Row::new().spacing(4).align_y(Alignment::Center);
+            if item.is_some() {
+                r = r
+                    .push(iced::widget::mouse_area(words).on_double_click(msg(ViewMsg::Edit(Field::Title))))
+                    .push(space::horizontal().width(4))
+                    .push(super::tooltip_key(skin, icon_button(skin, Icon::Pencil, Some(msg(ViewMsg::Edit(Field::Title)))), "Change the title", ""))
+                    .push(super::tooltip_key(skin, icon_button(skin, Icon::Tag, Some(msg(ViewMsg::Tagging(!v.tagging.is_some())))), if v.tagging.is_some() { "Done with tags" } else { "Add tags" }, ""));
+            } else {
+                r = r.push(words);
+            }
+            r.into()
         }
-        if info.width > 0 {
-            facts.push(format!("{}×{}", info.width, info.height));
-        }
-    }
-    if let Some(i) = item {
-        facts.push(crate::library::human_bytes(i.bytes));
-        facts.push(i.short_date());
-    }
-    let header = row![
-        column![
-            text(title).size(skin.type_size(Type::Heading) + 2.0).font(skin.type_font(Type::Heading)).wrapping(iced::widget::text::Wrapping::None),
-            text(facts.join(" · ")).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
-        ]
-        .spacing(3)
-        .width(Length::Fill)
-        .clip(true),
+    };
+    let nav = row![
         super::tooltip_key(skin, icon_button(skin, Icon::ChevronLeft, Some(msg(ViewMsg::Step(-1)))), "Previous", "←"),
         super::tooltip_key(skin, icon_button(skin, Icon::ChevronRight, Some(msg(ViewMsg::Step(1)))), "Next", "→"),
         super::tooltip_key(skin, icon_button(skin, Icon::X, Some(msg(ViewMsg::Close))), "Close", "Esc"),
     ]
-    .spacing(4)
-    .align_y(Alignment::Center);
+    .spacing(4);
+    let top = row![container(name).width(Length::Fill).height(32).align_y(Alignment::Center).clip(true), nav].spacing(8).align_y(Alignment::Center);
+    let Some(item) = item else { return top.into() };
 
-    let mut body = column![header, picture(app, v, pic_h), seeker(app, v)].spacing(skin.sp(1.25));
-    if let Some(t) = tracks(app, v) {
-        body = body.push(t);
-    }
-    let pane: El<'_> = match (&v.trim, &v.share) {
-        (Some(t), _) => trim_pane(app, v, *t),
-        (None, Some(s)) => column![share_pane(app, v, s), link_pane(app, v)].spacing(skin.sp(1.0)).into(),
-        _ => actions(app, v),
+    let game: El<'a> = match edit {
+        Some((Field::Game, s)) => typing(skin, s, "Which game is this?", skin.type_size(Type::Label), 220.0),
+        _ => {
+            let tint = if item.game.is_empty() { skin.muted } else { super::hue::of(&item.game) };
+            let label = if item.game.is_empty() { "Add game".to_string() } else { item.game.clone() };
+            let plaque = pressable(row![icon(Icon::Gamepad2, 15.0, tint), text(label).size(skin.type_size(Type::Caption) + 0.5).font(skin.weight(Weight::Semibold)).style(Skin::colored(tint))].spacing(7).align_y(Alignment::Center))
+                .on_press(msg(ViewMsg::Edit(Field::Game)))
+                .padding([4.0, 10.0])
+                .speed(skin.motion)
+                .style(move |i| iced::widget::button::Style {
+                    background: Some(skin.soft(tint, 0.13 + 0.08 * i.hover).into()),
+                    border: iced::Border { color: Color { a: 0.30 + 0.25 * i.hover, ..tint }, width: 1.0, radius: skin.r_sm().into() },
+                    text_color: tint,
+                    ..Default::default()
+                });
+            super::tooltip_key(skin, plaque.into(), if item.game.is_empty() { "Which game is this?" } else { "Change the game" }, "")
+        }
     };
-    let t_pane = app.anim_progress(crate::app::Anim::ViewerPane);
-    let body = body.push(crate::transitions::reveal(pane, t_pane, 8.0, skin.popover_bg()));
-
-    let dialog = container(scrollable(body.padding(iced::Padding { right: Skin::SCROLL_ROOM, ..Default::default() })).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll()))
-        // As much on the right as on the left, with the scrollbar in it.
-        .padding(iced::Padding { right: (skin.sp(2.25) - Skin::SCROLL_ROOM).max(0.0), ..iced::Padding::new(skin.sp(2.25)) })
-        .width(w)
-        .max_height(app.window_height - 40.0);
-    Some(super::modal(skin, dialog, (t, leaving), 0.6, msg(ViewMsg::Close)))
+    let mut under = Row::new().spacing(6).align_y(Alignment::Center).push(game);
+    for t in &item.tags {
+        under = under.push(super::tooltip_key(skin, tag_chip(skin, t, false, msg(ViewMsg::TagFind(t.clone()))), "Show everything with this tag", ""));
+    }
+    let mut col = column![top, under.wrap()].spacing(6);
+    if let Some(s) = v.tagging.shown(app.now) {
+        col = col.push(crate::transitions::inert(crate::transitions::fold(tag_drawer(app, v, item), s.t), s.leaving));
+    }
+    col.into()
 }
 
-/// The video (or the screenshot), with a big play button while paused.
+fn tag_chip<'a>(skin: Skin, tag: &str, on: bool, m: Message) -> El<'a> {
+    pressable(row![icon(if on { Icon::Check } else { Icon::Tag }, 12.0, if on { skin.accent } else { skin.muted }), text(tag.to_string()).size(skin.type_size(Type::Caption) + 0.5).font(skin.weight(Weight::Medium))].spacing(6).align_y(Alignment::Center))
+        .on_press(m)
+        .selected(on)
+        .padding([4.0, 10.0])
+        .speed(skin.motion)
+        .style(skin.chip_i())
+        .into()
+}
+
+/// A new tag, or one used before: a click puts it on or takes it off.
+fn tag_drawer<'a>(app: &'a Cinder, v: &'a Viewer, item: &'a crate::library::LibraryItem) -> El<'a> {
+    let skin = app.skin;
+    let has = |t: &str| item.tags.iter().any(|x| x.eq_ignore_ascii_case(t));
+    let q = v.tag_draft.trim().to_lowercase();
+    let known = crate::library::known_tags(&app.library);
+    let chips: Vec<El<'a>> = known.iter().filter(|t| q.is_empty() || t.to_lowercase().contains(&q)).take(24).map(|t| tag_chip(skin, t, has(t), msg(ViewMsg::TagToggle(t.clone())))).collect();
+    let none = chips.is_empty();
+    let input = row![
+        text_input("New tag, such as clutch or funny", &v.tag_draft)
+            .id(TAG_INPUT)
+            .on_input(|s| msg(ViewMsg::TagInput(s)))
+            .on_submit(msg(ViewMsg::TagAdd))
+            .padding([6, 10])
+            .size(skin.type_size(Type::Label))
+            .width(280)
+            .style(skin.input()),
+        button(skin, Kind::Secondary, Some(Icon::Plus), "Add", (!q.is_empty()).then_some(msg(ViewMsg::TagAdd)), Size::Sm),
+        space::horizontal(),
+        button(skin, Kind::Ghost, None, "Done", Some(msg(ViewMsg::Tagging(false))), Size::Sm),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let mut col = column![input].spacing(10);
+    if !none {
+        col = col.push(Row::with_children(chips).spacing(6).wrap());
+    }
+    container(col).padding(skin.sp(1.25)).width(Length::Fill).style(skin.well()).into()
+}
+
 fn picture<'a>(app: &'a Cinder, v: &'a Viewer, h: f32) -> El<'a> {
     let skin = app.skin;
     let is_shot = crate::viewer::kind_of(app) == Some(cinder_core::cleanup::MediaKind::Screenshot);
@@ -196,8 +300,7 @@ fn fullscreen<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
     opaque(container(screen).width(Length::Fill).height(Length::Fill).style(scrim(1.0)))
 }
 
-/// The clip's separate audio tracks: click one to mute it, the headphones
-/// to hear it alone. Only for files with more than one track.
+/// The clip's separate audio tracks: click one to mute it. Only for files with more than one track.
 fn tracks<'a>(app: &'a Cinder, v: &'a Viewer) -> Option<El<'a>> {
     let skin = app.skin;
     let lanes = v.track_lanes();
@@ -228,30 +331,19 @@ fn tracks<'a>(app: &'a Cinder, v: &'a Viewer) -> Option<El<'a>> {
             (false, false) => "No sound in this clip",
             (false, true) => "Click to mute",
         };
-        let solo = pressable(container(icon(Icon::Headphones, 14.0, if lane.solo { skin.accent } else { skin.muted })).center_x(28).center_y(32))
-            .on_press(msg(ViewMsg::TrackSolo(k)))
-            .selected(lane.solo)
-            .padding(0.0)
-            .speed(skin.motion)
-            .style(skin.chip_i());
-        r = r.push(row![super::tooltip_key(skin, mute.into(), what, ""), super::tooltip_key(skin, solo.into(), if lane.solo { "Hear every track" } else { "Hear only this" }, "")].spacing(2));
-    }
-    if v.custom_mix() {
-        r = r.push(space::horizontal()).push(button(skin, Kind::Ghost, Some(Icon::Undo2), "Hear all", Some(msg(ViewMsg::TracksReset)), Size::Sm));
+        r = r.push(super::tooltip_key(skin, mute.into(), what, ""));
     }
     Some(scrollable(r.padding(iced::Padding { bottom: 8.0, ..Default::default() })).direction(scrollable::Direction::Horizontal(Skin::scrollbar())).style(skin.scroll()).into())
 }
 
-/// What can be done with the clip, and (on request) its details.
-fn actions<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
+/// What can be done with the clip.
+fn actions<'a>(app: &'a Cinder, item: &'a crate::library::LibraryItem) -> El<'a> {
     let skin = app.skin;
-    let Some(item) = app.library.iter().find(|i| i.path == v.path) else { return space::vertical().height(0).into() };
     let p = &item.path;
-    let video = item.is_video();
-    let chip = |glyph: Icon, label: &'a str, m: Option<Message>| button(skin, Kind::Secondary, Some(glyph), label, m, Size::Md);
+    let chip = |glyph: Icon, label: &'a str, m: Message| button(skin, Kind::Secondary, Some(glyph), label, Some(m), Size::Md);
     let star = pressable(
         container(
-            row![icon(Icon::Star, 18.0, if item.starred { super::hue::YELLOW } else { skin.muted }), text("Favourite").size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium))]
+            row![crate::widgets::star(item.starred, 18.0, skin.muted, super::hue::YELLOW, skin.motion), text("Favourite").size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium))]
                 .spacing(8)
                 .align_y(Alignment::Center),
         )
@@ -264,40 +356,71 @@ fn actions<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
     .height(skin.control_h())
     .speed(skin.motion)
     .style(skin.chip_i());
-    let mut row1 = Row::new().spacing(8).align_y(Alignment::Center);
-    if video {
-        row1 = row1
-            .push(chip(Icon::Scissors, "Trim", Some(msg(ViewMsg::TrimOpen))))
-            .push(chip(Icon::Upload, "Share", Some(msg(ViewMsg::ShareOpen))))
-            .push(chip(Icon::Film, "Edit", Some(Message::OpenInEditor(p.clone()))));
+    let mut r = Row::new().spacing(8).align_y(Alignment::Center);
+    if item.is_video() {
+        r = r
+            .push(chip(Icon::Scissors, "Trim", msg(ViewMsg::TrimOpen)))
+            .push(chip(Icon::Film, "Edit", Message::OpenInEditor(p.clone())))
+            .push(chip(Icon::Upload, "Share", msg(ViewMsg::ShareOpen)))
+            .push(chip(Icon::FileOutput, "Convert", msg(ViewMsg::ConvertOpen)));
     }
-    row1 = row1
-        .push(star)
+    r.push(star)
         .push(space::horizontal())
         .push(super::tooltip_key(skin, icon_button(skin, Icon::FolderOpen, Some(Message::Reveal(p.clone()))), "Show in folder", ""))
-        .push(super::tooltip_key(skin, icon_button(skin, Icon::Trash2, Some(Message::TrashItem(p.clone()))), "Delete", "Del"));
-    let toggle = pressable(
-        row![
-            icon(if v.details { Icon::ChevronDown } else { Icon::ChevronRight }, 14.0, skin.muted),
-            text("Details").size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)),
-            text("Name, game, tags, folder and file").size(skin.type_size(Type::Caption)).style(skin.faint_text()),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .on_press(msg(ViewMsg::Details(!v.details)))
-    .padding([6.0, 6.0])
-    .width(Length::Fill)
-    .speed(skin.motion)
-    .style(skin.row_i());
-    let mut col = column![row1, super::divider(skin), toggle].spacing(skin.sp(1.0));
-    if v.details {
-        col = col.push(super::library::detail_groups(app, item));
+        .push(super::tooltip_key(skin, icon_button(skin, Icon::Trash2, Some(Message::TrashItem(p.clone()))), "Delete", "Del"))
+        .into()
+}
+
+/// The facts about the file, then its name and folder to change.
+fn about<'a>(app: &'a Cinder, v: &'a Viewer, item: &'a crate::library::LibraryItem) -> El<'a> {
+    let skin = app.skin;
+    let mut facts: Vec<(&'a str, String)> = Vec::new();
+    if let Some(d) = item.duration.or(v.info.as_ref().map(|i| i.duration)).filter(|d| *d > 0.0) {
+        facts.push(("Length", crate::app::fmt_duration(std::time::Duration::from_secs_f64(d))));
+    }
+    if item.width > 0 {
+        let fps = v.info.as_ref().map(|i| i.fps.round()).filter(|f| *f > 1.0 && item.is_video()).map(|f| format!(" · {f:.0} fps")).unwrap_or_default();
+        facts.push(("Picture", format!("{}×{}{fps}", item.width, item.height)));
+    }
+    facts.push(("Size", crate::library::human_bytes(item.bytes)));
+    facts.push(("Format", item.path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default()));
+    if item.is_video() && item.audio_tracks > 0 {
+        facts.push(("Sound", format!("{} track{}", item.audio_tracks, if item.audio_tracks == 1 { "" } else { "s" })));
+    }
+    facts.push(("Saved", item.when()));
+    let label = |l: &'a str| text(l).size(skin.type_size(Type::Caption)).style(skin.muted_text());
+    let info = Row::with_children(facts.into_iter().map(|(k, val)| column![label(k), text(val).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).wrapping(iced::widget::text::Wrapping::None)].spacing(1).into())).spacing(skin.sp(3.0));
+
+    let stem = item.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let draft = app.rename_draft.trim();
+    let changed = draft != stem && !draft.is_empty();
+    let path = item.path.clone();
+    let choices = super::library::folder_choices(app, move |f| Message::MoveToFolder(path.clone(), f));
+    let at = item.folder.as_ref().map_or(Some(0), |f| choices.iter().position(|(_, l, _)| l == f));
+    let (mark, name) = match &item.folder {
+        Some(f) => (super::library::folder_mark(app, f), f.clone()),
+        None => (super::dropdown::Mark::Icon(Icon::Folder, skin.muted), "No folder".into()),
+    };
+    let mut file = Row::new().spacing(8).align_y(Alignment::Center).push(label("File name")).push(
+        text_input("File name", &app.rename_draft).on_input(Message::RenameDraft).on_submit(Message::CommitRename).padding([7, 11]).size(skin.type_size(Type::Label)).width(Length::Fill).style(skin.input()),
+    );
+    if changed {
+        file = file.push(button(skin, Kind::Secondary, None, "Rename", Some(Message::CommitRename), Size::Md));
+    }
+    let file = file.push(space::horizontal().width(4)).push(label("Folder")).push(super::dropdown::marked(skin, Some(mark), name, choices, at));
+    let mut col = column![info, file].spacing(skin.sp(1.25));
+    match v.edit.as_ref() {
+        Some((Field::Note, s)) => col = col.push(typing(skin, s, "Anything to remember", skin.type_size(Type::Label), 420.0)),
+        _ if !item.notes.is_empty() => {
+            let note = pressable(row![label("Note"), text(item.notes.clone()).size(skin.type_size(Type::Label))].spacing(10)).on_press(msg(ViewMsg::Edit(Field::Note))).padding([4.0, 6.0]).width(Length::Fill).speed(skin.motion).style(skin.row_i());
+            col = col.push(note);
+        }
+        _ => {}
     }
     col.into()
 }
 
-fn trim_pane<'a>(app: &'a Cinder, v: &'a Viewer, t: Trim) -> El<'a> {
+fn trim_pane<'a>(app: &'a Cinder, t: Trim, w: f32) -> El<'a> {
     let skin = app.skin;
     let readout = |label: &'a str, value: String, accent: bool| -> El<'a> {
         column![
@@ -333,15 +456,14 @@ fn trim_pane<'a>(app: &'a Cinder, v: &'a Viewer, t: Trim) -> El<'a> {
     .style(skin.chip_i());
     let buttons = row![
         looping,
-        text("Drag the ends of the bar. Plays the kept part over and over.").size(skin.type_size(Type::Caption)).style(skin.faint_text()),
-        space::horizontal(),
+        // (No room for it in a small window.)
+        container(text(if w > 900.0 { "Drag the ends of the bar. Plays the kept part over and over." } else { "" }).size(skin.type_size(Type::Caption)).style(skin.faint_text())).width(Length::Fill),
         button(skin, Kind::Ghost, None, "Cancel", (!busy).then_some(msg(ViewMsg::TrimClose)), Size::Md),
         button(skin, Kind::Secondary, None, "Replace original", (!busy).then_some(msg(ViewMsg::TrimSave(true))), Size::Md),
         button(skin, Kind::Primary, Some(Icon::Check), if busy { "Saving…" } else { "Save as new clip" }, (!busy).then_some(msg(ViewMsg::TrimSave(false))), Size::Md),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-    let _ = v;
     container(column![row![icon(Icon::Scissors, 16.0, super::hue::YELLOW), text("Trim").size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold))].spacing(8), numbers, buttons].spacing(skin.sp(1.25)))
         .padding(skin.sp(1.5))
         .width(Length::Fill)
@@ -349,156 +471,247 @@ fn trim_pane<'a>(app: &'a Cinder, v: &'a Viewer, t: Trim) -> El<'a> {
         .into()
 }
 
-fn share_pane<'a>(app: &'a Cinder, v: &'a Viewer, s: &'a Share) -> El<'a> {
+/// The top of a popup that took the clip's place.
+fn sheet_head<'a>(app: &'a Cinder, v: &'a Viewer, title: &'a str) -> El<'a> {
     let skin = app.skin;
-    let head = |sub: String| -> El<'a> {
-        row![
-            super::icon_tile(skin, Icon::Upload, super::hue::BLUE, 30.0),
-            column![text("Share for Discord").size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)), text(sub).size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(2).width(Length::Fill),
-            icon_button(skin, Icon::X, Some(msg(ViewMsg::ShareClose))),
+    let clip = app.library.iter().find(|i| i.path == v.path).map(|i| i.display_title()).unwrap_or_else(|| crate::library::file_name(&v.path));
+    row![
+        column![
+            text(title).size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)),
+            text(super::editor::ellipsize(&clip, 52)).size(skin.type_size(Type::Caption)).style(skin.muted_text()).wrapping(iced::widget::text::Wrapping::None),
         ]
-        .spacing(12)
-        .align_y(Alignment::Center)
+        .spacing(2)
+        .width(Length::Fill),
+        icon_button(skin, Icon::X, Some(msg(ViewMsg::SheetClose))),
+    ]
+    .align_y(Alignment::Center)
+    .into()
+}
+
+const SHEET_W: f32 = 500.0;
+
+/// The two ways a clip gets to people: a link, and the file for a chat.
+fn share_sheet<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
+    let skin = app.skin;
+    let col = column![sheet_head(app, v, "Share"), link_part(app, v), super::divider(skin), chat_part(app, v)].spacing(skin.sp(1.75));
+    let body = scrollable(col.padding(iced::Padding { right: Skin::SCROLL_ROOM, ..Default::default() })).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll());
+    container(body)
+        .padding(iced::Padding { right: (skin.sp(2.5) - Skin::SCROLL_ROOM).max(0.0), ..iced::Padding::new(skin.sp(2.5)) })
+        .width(SHEET_W)
+        .max_height(app.window_height - 40.0)
         .into()
+}
+
+/// The clip for a chat: a picture to drag into it, and a button that copies.
+fn chat_part<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
+    let skin = app.skin;
+    let limit = app.config.storage.share_limit_mb;
+    let ready = matches!(v.share, Some(Share::Ready { .. }));
+    let drag = ready && v.draggable;
+    // As large as the window has room for.
+    let h = (app.window_height - 460.0).clamp(110.0, 210.0);
+    let w = (h * 16.0 / 9.0).round();
+    let still: El<'a> = match app.thumbs.get(&v.path) {
+        Some(p) => image(p.clone()).content_fit(ContentFit::Cover).border_radius(skin.r_sm()).width(Length::Fill).height(Length::Fill).into(),
+        None => container(icon(Icon::Film, 28.0, skin.soft(skin.muted, 0.5))).center(Length::Fill).into(),
     };
-    let body: El<'a> = match s {
-        Share::Ask { fit, limit_mb } => {
-            let bytes = std::fs::metadata(&v.path).map(|m| m.len()).unwrap_or(0);
-            let (color, note) = match fit.quality {
-                Quality::Great | Quality::Good => (skin.success, String::new()),
-                Quality::Low => (skin.warning, " Trimming it shorter keeps more detail.".to_string()),
-                Quality::Poor => (skin.recording, " It's long for this size: trim it first for a clip worth watching.".to_string()),
-            };
-            let why = if bytes > *limit_mb as u64 * 1024 * 1024 {
-                format!("This clip is {}, over your {limit_mb} MB limit, so Cinder makes a smaller copy.", crate::library::human_bytes(bytes))
-            } else {
-                "Cinder makes a copy with only the tracks you're hearing.".to_string()
-            };
-            let sound: El<'a> = if v.custom_mix() {
-                let names = v.heard_names();
-                let line = if names.is_empty() { "Sound: none (every track is muted)".to_string() } else { format!("Sound: {}", names.join(", ")) };
-                row![icon(Icon::AudioLines, 14.0, skin.muted), text(line).size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(8).align_y(Alignment::Center).into()
-            } else {
-                space::vertical().height(0).into()
-            };
-            let replace: El<'a> = if v.custom_mix() {
-                space::horizontal().width(0).into()
-            } else {
-                button(skin, Kind::Secondary, None, "Replace original", Some(msg(ViewMsg::ShareMake(true))), Size::Md)
-            };
-            column![
-                head(why),
-                row![
-                    super::status_dot(skin, color, 8.0),
-                    text(format!("{}p · {} fps · {}", fit.height, fit.fps, fit.quality.label())).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)),
-                    text(note).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                sound,
-                row![
-                    space::horizontal(),
-                    button(skin, Kind::Ghost, None, "Cancel", Some(msg(ViewMsg::ShareClose)), Size::Md),
-                    replace,
-                    button(skin, Kind::Primary, Some(Icon::Check), "Save as new clip", Some(msg(ViewMsg::ShareMake(false))), Size::Md),
-                ]
-                .spacing(8),
-            ]
-            .spacing(skin.sp(1.25))
-            .into()
-        }
-        Share::Working { progress, .. } => column![
-            head(format!("Making the copy… {:.0}%", progress * 100.0)),
-            super::progress_bar(skin, *progress, 6.0),
-            row![space::horizontal(), button(skin, Kind::Ghost, None, "Cancel", Some(msg(ViewMsg::ShareCancel)), Size::Md)],
+    let scrim = move |a: f32| skin.fill(Color { a, ..Color::BLACK }, skin.r_sm());
+    let mut layers = stack![still];
+    if let Some(Share::Working { progress, .. }) = &v.share {
+        let words = if *progress > 0.0 { format!("Making a copy that fits… {:.0}%", progress * 100.0) } else { "Getting it ready…".to_string() };
+        layers = layers.push(
+            container(column![text(words).size(skin.type_size(Type::Caption)).style(Skin::colored(Color::WHITE)), super::portion_bar(skin, *progress, skin.accent, Color { a: 0.25, ..Color::WHITE }, 4.0)].spacing(8).width(w * 0.7).align_x(Alignment::Center))
+                .center(Length::Fill)
+                .style(scrim(0.6)),
+        );
+    }
+    if v.duration() > 0.0 {
+        let time = container(text(crate::app::fmt_duration(std::time::Duration::from_secs_f64(v.duration()))).size(skin.type_size(Type::Overline) + 0.5).font(skin.mono())).padding([3, 7]).style(skin.scrim_badge());
+        layers = layers.push(container(time).padding(6).align_right(Length::Fill).align_bottom(Length::Fill));
+    }
+    let (words, tint): (String, Color) = match &v.share {
+        Some(Share::Failed(e)) => (e.clone(), skin.recording),
+        Some(Share::Ready { bytes, poor: true, .. }) => (format!("{} · it's long for {limit} MB, so it won't look sharp. Trim it first for a better one.", crate::library::human_bytes(*bytes)), skin.warning),
+        Some(Share::Ready { bytes, path, .. }) if *path == v.path => (format!("{} · the clip itself", crate::library::human_bytes(*bytes)), skin.muted),
+        Some(Share::Ready { bytes, .. }) => (format!("{} · a copy that fits {limit} MB", crate::library::human_bytes(*bytes)), skin.muted),
+        _ => (format!("It can be up to {limit} MB, so a big clip gets a smaller copy."), skin.muted),
+    };
+    let title = if v.draggable { "Drag this clip into any Discord chat" } else { "Paste this clip into any Discord chat" };
+    let inside = container(
+        column![
+            container(layers).width(w).height(h),
+            column![text(title).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)), text(words).size(skin.type_size(Type::Caption)).style(Skin::colored(tint)).align_x(Alignment::Center)].spacing(3).align_x(Alignment::Center),
         ]
         .spacing(skin.sp(1.25))
-        .into(),
-        Share::Ready { path, bytes } => {
-            let card = container(
-                row![
-                    icon(Icon::Film, 22.0, skin.accent),
-                    column![
-                        text(crate::library::file_name(path)).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)),
-                        text(format!("Discord ready · {}", crate::library::human_bytes(*bytes))).size(skin.type_size(Type::Caption)).style(Skin::colored(skin.success)),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                ]
-                .spacing(14)
-                .align_y(Alignment::Center),
-            )
-            .padding(skin.sp(1.5))
-            .width(Length::Fill)
-            .style(move |_: &Theme| iced::widget::container::Style {
-                background: Some(skin.soft(skin.accent, 0.08).into()),
-                border: iced::Border { color: Color { a: 0.6, ..skin.accent }, width: 1.5, radius: skin.radius.into() },
-                ..Default::default()
-            });
-            column![
-                head("Paste it into any Discord chat with Ctrl V, or drag it from its folder.".into()),
-                card,
-                row![
-                    space::horizontal(),
-                    button(skin, Kind::Secondary, Some(Icon::FolderOpen), "Show in folder", Some(Message::Reveal(path.clone())), Size::Md),
-                    button(skin, Kind::Primary, Some(Icon::CopyPlus), "Copy for Discord", Some(msg(ViewMsg::ShareCopy)), Size::Md),
-                ]
-                .spacing(8),
-            ]
-            .spacing(skin.sp(1.25))
-            .into()
-        }
+        .align_x(Alignment::Center),
+    )
+    .padding(skin.sp(1.75))
+    .center_x(Length::Fill);
+    let edge = Canvas::new(Dashes { color: if drag { skin.accent } else { Color { a: 0.35, ..skin.muted } }, radius: skin.radius }).width(Length::Fill).height(Length::Fill);
+    let card = pressable(stack![inside, edge]).padding(0.0).width(Length::Fill).speed(skin.motion).style(move |i| iced::widget::button::Style {
+        background: Some(skin.soft(skin.accent, if drag { 0.05 + 0.06 * i.hover } else { 0.0 }).into()),
+        border: iced::Border { radius: skin.radius.into(), ..Default::default() },
+        text_color: skin.text,
+        ..Default::default()
+    });
+    let card: El<'a> = if drag { iced::widget::mouse_area(card.on_down(msg(ViewMsg::DragOut)).on_press(Message::Noop)).interaction(iced::mouse::Interaction::Grab).into() } else { card.into() };
+    let sound: Option<El<'a>> = v.custom_mix().then(|| {
+        let names = v.heard_names();
+        let line = if names.is_empty() { "No sound: every track is muted".to_string() } else { format!("With the sound you hear: {}", names.join(", ")) };
+        row![icon(Icon::AudioLines, 14.0, skin.muted), text(line).size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(8).align_y(Alignment::Center).into()
+    });
+    let (file, copy) = match &v.share {
+        Some(Share::Ready { path, bytes, .. }) => (Some(Message::Reveal(path.clone())), format!("Copy for Discord · {}", crate::library::human_bytes(*bytes))),
+        _ => (None, "Copy for Discord".to_string()),
     };
-    container(body).padding(skin.sp(1.5)).width(Length::Fill).style(skin.well()).into()
+    column![card]
+        .push(sound)
+        .push(
+            row![
+                button(skin, Kind::Ghost, Some(Icon::FolderOpen), "Show file", file, Size::Md),
+                space::horizontal(),
+                button(skin, Kind::Primary, Some(Icon::CopyPlus), &copy, ready.then_some(msg(ViewMsg::ShareCopy)), Size::Md),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .spacing(skin.sp(1.25))
+        .into()
+}
+
+/// A dashed outline around something to pick up.
+struct Dashes {
+    color: Color,
+    radius: f32,
+}
+
+impl canvas::Program<Message> for Dashes {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<canvas::Geometry> {
+        let mut f = Frame::new(renderer, bounds.size());
+        let path = Path::rounded_rectangle(Point::new(1.0, 1.0), Sz::new(bounds.width - 2.0, bounds.height - 2.0), self.radius.into());
+        f.stroke(&path, canvas::Stroke { style: self.color.into(), width: 1.5, line_dash: canvas::LineDash { segments: &[7.0, 6.0], offset: 0 }, ..Default::default() });
+        vec![f.into_geometry()]
+    }
 }
 
 /// The clip on a public link: full quality, for as long as Cinder is open.
-fn link_pane<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
+fn link_part<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
     use crate::links::{LinkMsg, LinkUi};
     use cinder_engine::link::Stage;
     let skin = app.skin;
     let link = |m: LinkMsg| Some(Message::Link(m));
     let clip = &v.path;
-    let make = |label: &'static str| button(skin, Kind::Secondary, Some(Icon::Link), label, link(LinkMsg::Make(clip.clone(), v.picked_tracks())), Size::Md);
-    let (sub, buttons): (String, Row<'a, Message>) = match app.links.get(clip) {
-        Some(LinkUi::Live(url)) => (
-            format!("Live while Cinder is open: {}", url.trim_start_matches("https://")),
-            row![
-                button(skin, Kind::Ghost, None, "Stop link", link(LinkMsg::Stop(clip.clone())), Size::Md),
-                button(skin, Kind::Primary, Some(Icon::CopyPlus), "Copy link", link(LinkMsg::Copy(clip.clone())), Size::Md),
-            ],
-        ),
-        Some(LinkUi::Working { stage, .. }) => (
+    let label = |s: &'a str| text(s).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold));
+    let caption = |s: String| text(s).size(skin.type_size(Type::Caption)).style(skin.muted_text());
+    let make = |label: &'static str| button(skin, Kind::Primary, Some(Icon::Link), label, link(LinkMsg::Make(clip.clone(), v.picked_tracks())), Size::Md);
+    let line = |words: String, b: El<'a>| -> El<'a> { row![column![label("Public link"), caption(words)].spacing(3).width(Length::Fill), b].spacing(14).align_y(Alignment::Center).into() };
+    match app.links.get(clip) {
+        Some(LinkUi::Live(url)) => {
+            let shown = url.trim_start_matches("https://");
+            let address = container(
+                row![
+                    text(super::editor::ellipsize(shown, 38)).size(skin.type_size(Type::Caption) + 0.5).font(skin.mono()).wrapping(iced::widget::text::Wrapping::None).width(Length::Fill),
+                    button(skin, Kind::Primary, Some(Icon::CopyPlus), "Copy link", link(LinkMsg::Copy(clip.clone())), Size::Sm),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding(iced::Padding { left: 12.0, right: 6.0, top: 6.0, bottom: 6.0 })
+            .width(Length::Fill)
+            .style(skin.well());
+            let renew = button(skin, Kind::Ghost, None, if v.renew_asked { "Stop the old one?" } else { "New link" }, Some(msg(ViewMsg::RenewLink)), Size::Sm);
+            column![
+                row![super::status_dot(skin, skin.success, 8.0), label("Public link"), space::horizontal(), renew, button(skin, Kind::Ghost, None, "Stop link", link(LinkMsg::Stop(clip.clone())), Size::Sm)].spacing(8).align_y(Alignment::Center),
+                address,
+                caption("Anyone with it can watch, in full quality, while Cinder is open.".into()),
+            ]
+            .spacing(8)
+            .into()
+        }
+        Some(LinkUi::Working { stage, .. }) => {
+            let cancel = button(skin, Kind::Ghost, None, "Cancel", link(LinkMsg::Cancel(clip.clone())), Size::Md);
             match stage {
-                Stage::Video(p) if *p > 0.0 => format!("Making a version that plays in any browser… {:.0}%", p * 100.0),
-                Stage::Video(_) => "Checking the video…".into(),
-                Stage::Tunnel => "Opening the Cloudflare tunnel. This takes a few seconds…".into(),
-            },
-            row![button(skin, Kind::Ghost, None, "Cancel", link(LinkMsg::Cancel(clip.clone())), Size::Md)],
-        ),
-        _ if !app.cloudflared => (
+                Stage::Video(p) if *p > 0.0 => column![line(format!("Making a version that plays in any browser… {:.0}%", p * 100.0), cancel), super::progress_bar(skin, *p, 5.0)].spacing(10).into(),
+                Stage::Video(_) => line("Checking the video…".into(), cancel),
+                Stage::Tunnel => line("Opening the Cloudflare tunnel. This takes a few seconds…".into(), cancel),
+            }
+        }
+        _ if !app.cloudflared => line(
             match crate::links::install_command() {
                 Some(c) => format!("Needs the cloudflared package, which isn't installed. Install it with: {c}"),
                 None => "Needs the cloudflared package, which isn't installed.".into(),
             },
-            row![install_button(skin)],
+            install_button(skin),
         ),
-        Some(LinkUi::Failed(e)) => (e.clone(), row![make("Try again")]),
-        None => ("Full quality, no size limit. Anyone with the link can watch while Cinder is open.".into(), row![make("Create link")]),
+        Some(LinkUi::Failed(e)) => line(e.clone(), make("Try again")),
+        None => line("Full quality, no size limit. Anyone with the link can watch while Cinder is open.".into(), make("Create link")),
+    }
+}
+
+/// The clip in another format, as a new clip or a file somewhere else.
+fn convert_sheet<'a>(app: &'a Cinder, v: &'a Viewer, target: ConvertTarget, elsewhere: bool) -> El<'a> {
+    let skin = app.skin;
+    // (As high while it works as before.)
+    let foot_h = skin.control_h() + 14.0;
+    let job = app.converting.get(&v.path);
+    let caption = |s: &'a str| text(s).size(skin.type_size(Type::Caption)).style(skin.muted_text());
+    let over = |s: &'static str| text(s.to_uppercase()).size(skin.type_size(Type::Overline)).font(skin.weight(Weight::Semibold)).style(skin.muted_text());
+    let format = |t: ConvertTarget, glyph: Icon, name: &'a str, what: &'a str| -> El<'a> {
+        let on = t == target;
+        pressable(
+            row![
+                icon(glyph, 18.0, if on { skin.accent } else { skin.muted }),
+                column![text(name).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)), caption(what)].spacing(2).width(Length::Fill),
+                if on { icon(Icon::Check, 16.0, skin.accent) } else { space::horizontal().width(16).into() },
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .on_press_maybe(job.is_none().then(|| msg(ViewMsg::ConvertSet(t, elsewhere))))
+        .selected(on)
+        .padding([10.0, 14.0])
+        .width(Length::Fill)
+        .speed(skin.motion)
+        .style(skin.status_tile_i(skin.accent))
+        .into()
     };
-    let tint = if matches!(app.links.get(clip), Some(LinkUi::Live(_))) { skin.success } else { super::hue::ORANGE };
-    let body = row![
-        super::icon_tile(skin, Icon::Link, tint, 30.0),
-        column![text("Public link").size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)), text(sub).size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(2).width(Length::Fill),
-        buttons.spacing(8),
+    let formats = column![
+        format(ConvertTarget::Mp4, Icon::Film, "MP4", "Plays almost anywhere. Every sound track is kept."),
+        format(ConvertTarget::Mp4Share, Icon::Upload, "MP4 for sharing", "One sound track, for sites and apps that only play the first."),
+        format(ConvertTarget::Mov, Icon::Video, "MOV", "For editors that like QuickTime files."),
     ]
-    .spacing(12)
-    .align_y(Alignment::Center);
-    let bar: El<'a> = match app.links.get(clip) {
-        Some(LinkUi::Working { stage: Stage::Video(p), .. }) if *p > 0.0 => super::progress_bar(skin, *p, 6.0),
-        _ => return container(body).padding(skin.sp(1.5)).width(Length::Fill).style(skin.well()).into(),
+    .spacing(8);
+    let place = super::segmented_wide(skin, &[(false, "New clip in Cinder"), (true, "Save somewhere else")], elsewhere, move |e| if job.is_some() { Message::Noop } else { msg(ViewMsg::ConvertSet(target, e)) });
+    let foot: El<'a> = match job {
+        Some(j) => {
+            let words = if j.progress >= 0.99 { "Finishing…".to_string() } else { format!("Converting… {:.0}%", j.progress * 100.0) };
+            column![
+                super::progress_bar(skin, j.progress, 6.0),
+                row![text(words).size(skin.type_size(Type::Caption)).style(skin.muted_text()).width(Length::Fill), button(skin, Kind::Ghost, None, "Stop", Some(Message::ConvertCancel(v.path.clone())), Size::Md)].align_y(Alignment::Center),
+            ]
+            .spacing(8)
+            .into()
+        }
+        None => row![
+            container(caption("The picture isn't re-encoded, so nothing is lost.")).width(Length::Fill),
+            button(skin, Kind::Ghost, None, "Cancel", Some(msg(ViewMsg::SheetClose)), Size::Md),
+            button(skin, Kind::Primary, Some(Icon::FileOutput), if elsewhere { "Choose where…" } else { "Convert" }, Some(msg(ViewMsg::ConvertStart)), Size::Md),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into(),
     };
-    container(column![body, bar].spacing(skin.sp(1.25))).padding(skin.sp(1.5)).width(Length::Fill).style(skin.well()).into()
+    let mut col = column![
+        sheet_head(app, v, "Convert"),
+        column![over("Format"), formats].spacing(8),
+        column![over("Where it goes"), place].spacing(8),
+    ]
+    .spacing(skin.sp(2.0));
+    if v.custom_mix() {
+        col = col.push(row![icon(Icon::CircleAlert, 14.0, skin.warning), caption("Tracks you muted here are still in the converted file. Share leaves them out.")].spacing(8).align_y(Alignment::Center));
+    }
+    container(col.push(container(foot).height(foot_h).align_y(Alignment::Center))).padding(skin.sp(2.5)).width(SHEET_W).into()
 }
 
 /// Copies the command that installs cloudflared, or opens Cloudflare's

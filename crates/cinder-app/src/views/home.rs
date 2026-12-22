@@ -148,7 +148,7 @@ fn clips(app: &Cinder) -> El<'_> {
 
 fn featured<'a>(app: &'a Cinder, item: &'a LibraryItem, h: f32) -> El<'a> {
     let skin = app.skin;
-    let mut meta = vec![item.short_date()];
+    let mut meta = vec![item.when()];
     if item.width > 0 {
         meta.push(format!("{}×{}", item.width, item.height));
     }
@@ -176,7 +176,7 @@ fn featured<'a>(app: &'a Cinder, item: &'a LibraryItem, h: f32) -> El<'a> {
 
 fn side_clip<'a>(app: &'a Cinder, item: &'a LibraryItem) -> El<'a> {
     let skin = app.skin;
-    let mut meta = vec![item.short_date()];
+    let mut meta = vec![item.when()];
     meta.push(human_bytes(item.bytes));
     let pic = container(super::library::thumb(app, item, 112.0, skin.radius)).width(200);
     let mut words = column![
@@ -204,7 +204,7 @@ fn actions<'a>(app: &'a Cinder, item: &'a LibraryItem, big: bool) -> El<'a> {
     } else {
         r = r.push(b(Icon::Play, "Play", play(p)));
     }
-    r = r.push(b(Icon::Star, if item.starred { "Remove from Favourites" } else { "Add to Favourites" }, Message::ToggleStar(p.clone())));
+    r = r.push(super::star_button(skin, item));
     r = r.push(b(Icon::FolderOpen, "Show in folder", Message::Reveal(p.clone())));
     r = r.push(b(Icon::Trash2, "Move to trash", Message::TrashItem(p.clone())));
     r.into()

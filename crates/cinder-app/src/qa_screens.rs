@@ -175,6 +175,167 @@ fn qa_screens_links() {
     s.shoot("share-failed");
 }
 
+/// The clip popup: typing in it, its tags, and the popups that take its place.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_clip() {
+    use crate::viewer::{Field, Pane, Share, Sheet, ViewMsg};
+    use cinder_engine::media::mux::ConvertTarget;
+    use iced::keyboard::{key::Named, Key, Modifiers};
+    let clip = library_with_clip();
+    let ms = Duration::from_millis;
+    let v = Message::View;
+    let mut s = Stage::new(Size::new(1280.0, 860.0));
+    s.send(Message::WizardClose);
+    s.send(Message::RefreshLibrary);
+    s.app.toasts.clear();
+    let esc = |s: &mut Stage| s.send(Message::KeyPressed(Key::Named(Named::Escape), Modifiers::empty()));
+    let item = |s: &Stage| s.app.library.iter().find(|i| i.path == clip).cloned().unwrap();
+
+    // Rename, from a right click, goes straight to the title.
+    s.send(Message::StartRename(clip.clone()));
+    assert!(matches!(s.app.viewer.as_ref().unwrap().edit, Some((Field::Title, _))));
+    s.send(v(ViewMsg::EditInput("One against five".into())));
+    s.shoot("clip-title-typing");
+    esc(&mut s);
+    assert_ne!(item(&s).title, "One against five", "Esc leaves it as it was");
+    s.send(v(ViewMsg::Edit(Field::Title)));
+    s.send(v(ViewMsg::EditDone));
+    assert_eq!(item(&s).title, "", "a name made up from the file's is not a title");
+    s.send(v(ViewMsg::Edit(Field::Title)));
+    s.send(v(ViewMsg::EditInput("One against five".into())));
+    s.send(v(ViewMsg::EditDone));
+    s.send(v(ViewMsg::Edit(Field::Game)));
+    s.send(v(ViewMsg::EditInput("Deep Rock Galactic".into())));
+    s.send(v(ViewMsg::EditDone));
+    s.send(v(ViewMsg::Tagging(true)));
+    for t in ["clutch", "funny", "with friends"] {
+        s.send(v(ViewMsg::TagInput(t.into())));
+        s.send(v(ViewMsg::TagAdd));
+    }
+    s.send(v(ViewMsg::TagToggle("funny".into())));
+    s.send(Message::RefreshLibrary);
+    let i = item(&s);
+    assert_eq!((i.title.as_str(), i.game.as_str(), i.tags.join("+").as_str()), ("One against five", "Deep Rock Galactic", "clutch+with friends"), "written down");
+    s.shoot("clip-tags");
+    esc(&mut s);
+    assert!(s.app.viewer.is_some() && s.app.viewer.as_ref().unwrap().tagging.is_none(), "Esc shuts the tags first");
+    s.shoot("clip");
+    s.send(Message::ToggleStar(clip.clone()));
+    s.shoot("clip-starred");
+
+    // Folders are told apart by their colour.
+    for f in ["Best of", "Deep Rock Galactic"] {
+        crate::library::add_folder(&crate::library::open_db(&crate::library::db_path()).unwrap(), f).unwrap();
+        s.send(Message::MoveToFolder(clip.clone(), Some(f.into())));
+        s.send(Message::RefreshLibrary);
+    }
+    s.shoot("clip-folder");
+    let folder = Point::new(1080.0, 763.0);
+    s.click(folder);
+    assert_eq!(s.app.choices.as_ref().expect("the folders").marks.len(), s.app.folders.len() + 1);
+    s.shoot("clip-folders");
+    s.send(Message::CloseMenu);
+
+    // Sharing takes its place, with the file for chats got ready.
+    s.app.now = Instant::now();
+    s.app.cloudflared = true;
+    s.send(v(ViewMsg::ShareOpen));
+    s.shoot("share");
+    match &s.app.viewer.as_ref().unwrap().share {
+        Some(Share::Ready { path, .. }) => assert!(path.exists()),
+        o => panic!("ready to share, not {o:?}"),
+    }
+    s.app.viewer.as_mut().unwrap().draggable = true;
+    s.shoot("share-draggable");
+    esc(&mut s);
+    assert!(s.app.viewer.as_ref().unwrap().sheet.is_none(), "back to the clip");
+    // Again, with the copy there already: one popup turning into the other.
+    s.shoot("share-back");
+    s.app.now = Instant::now();
+    s.send(v(ViewMsg::ShareOpen));
+    // (From when it was opened: sending takes a while here.)
+    for (n, at) in [10, 30, 60, 110, 180].into_iter().enumerate() {
+        let mut l = crate::transitions::Layer::new(280, 220);
+        l.open(Sheet::Share, s.app.skin);
+        s.app.viewer.as_mut().unwrap().sheet = l;
+        s.shoot_after(&format!("share-in-{n}"), ms(at));
+    }
+    s.app.now = Instant::now() + ms(900);
+    s.send(v(ViewMsg::SheetClose));
+    s.shoot("share-back");
+
+    // Converting: a new clip beside it, known by the same title and tags.
+    s.send(v(ViewMsg::ConvertOpen));
+    s.shoot("convert");
+    s.app.converting.insert(clip.clone(), crate::app::Converting { progress: 0.42, cancel: Default::default() });
+    s.shoot("convert-working");
+    s.app.converting.clear();
+    s.send(v(ViewMsg::ConvertSet(ConvertTarget::Mp4, false)));
+    s.send(v(ViewMsg::ConvertStart));
+    assert!(s.app.converting.is_empty() && s.app.viewer.as_ref().unwrap().sheet.is_none(), "done, and out of the way");
+    let made = clip.with_extension("mp4");
+    assert!(made.exists() && clip.exists());
+    let copy = s.app.library.iter().find(|i| i.path == made).expect("in the Library").clone();
+    assert_eq!((copy.title.as_str(), copy.tags.len()), ("One against five", 2));
+    // Elsewhere: named without an ending, and never over the clip itself.
+    let out = clip.parent().unwrap().parent().unwrap().join("elsewhere");
+    s.send(Message::Convert(clip.clone(), ConvertTarget::Mov, Some(out.clone())));
+    assert!(out.with_extension("mov").exists());
+    let was = std::fs::read(&clip).unwrap();
+    s.app.toasts.clear();
+    s.send(Message::Convert(clip.clone(), ConvertTarget::Mp4, Some(clip.clone())));
+    assert_eq!(std::fs::read(&clip).unwrap(), was);
+    assert!(!s.app.toasts.is_empty(), "and says why");
+    s.app.toasts.clear();
+
+    // Stopped, it leaves nothing.
+    let before = std::fs::read_dir(clip.parent().unwrap()).unwrap().count();
+    let stopped = clip.with_file_name("stopped.mp4");
+    let e = cinder_engine::media::mux::convert_watched(&clip, &stopped, ConvertTarget::Mp4, &true.into(), &mut |_| {}).unwrap_err();
+    assert_eq!(e.to_string(), cinder_engine::media::mux::CANCELLED);
+    assert_eq!(std::fs::read_dir(clip.parent().unwrap()).unwrap().count(), before);
+
+    // Opened for sharing alone, closing it closes everything.
+    s.send(v(ViewMsg::Close));
+    s.send(v(ViewMsg::OpenWith(clip.clone(), Pane::Share)));
+    assert!(matches!(s.app.viewer.as_ref().unwrap().sheet.as_ref(), Some(Sheet::Share)));
+    s.shoot_after("share-direct", ms(60));
+    esc(&mut s);
+    assert!(s.app.viewer.is_none());
+
+    // A tag finds what has it.
+    s.send(Message::OpenInLibrary(clip.clone()));
+    s.send(v(ViewMsg::TagFind("clutch".into())));
+    assert!(s.app.viewer.is_none() && s.app.visible_items().len() == 2);
+    s.shoot("tag-found");
+}
+
+/// The same popups in the smallest window.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_clip_small() {
+    use crate::viewer::{Pane, ViewMsg};
+    let clip = library_with_clip();
+    let v = Message::View;
+    let mut s = Stage::new(Size::new(900.0, 640.0));
+    s.send(Message::WizardClose);
+    s.send(Message::RefreshLibrary);
+    s.app.toasts.clear();
+    s.send(Message::OpenInLibrary(clip.clone()));
+    s.shoot("small-clip");
+    s.send(v(ViewMsg::TrimOpen));
+    s.shoot("small-trim");
+    s.send(v(ViewMsg::OpenWith(clip.clone(), Pane::Share)));
+    s.app.links.insert(clip.clone(), crate::links::LinkUi::Live("https://made-up-words-here.trycloudflare.com/c/AbCdEfGhIjKlMnOpQrStUv".into()));
+    s.shoot("small-share");
+    s.app.links.clear();
+    s.send(v(ViewMsg::Close));
+    s.send(Message::OpenInLibrary(clip));
+    s.send(v(ViewMsg::ConvertOpen));
+    s.shoot("small-convert");
+}
+
 /// Two clips, music from one of them, and a few cuts, in the Editor.
 fn editor_stage() -> Stage {
     use crate::editor::EdMsg;
