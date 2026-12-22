@@ -86,14 +86,19 @@ pub fn view(app: &Cinder) -> El<'_> {
             text(what).size(skin.type_size(Type::Label)).style(skin.muted_text()).width(Length::Fill),
             button(skin, Kind::Secondary, None, "Hotkey settings", Some(Message::OpenHotkeySettings), Size::Sm),
         ];
-        main = main.push(container(line.spacing(10).align_y(Alignment::Center)).padding([8.0, 14.0]).style(skin.well()));
+        main = main.push(guttered(skin, container(line.spacing(10).align_y(Alignment::Center)).padding([8.0, 14.0]).style(skin.well())));
     }
     if !app.marked.is_empty() {
-        main = main.push(bulk_bar(app));
+        main = main.push(guttered(skin, bulk_bar(app)));
     }
     let shown = super::reveal(container(content).width(Length::Fill).height(Length::Fill), app.anim_progress(crate::app::Anim::LibraryView), 10.0, skin.bg, 0.0);
     body = body.push(main.push(shown));
-    column![header, body].spacing(skin.sp(2.5)).into()
+    column![guttered(skin, header), body].spacing(skin.sp(2.5)).into()
+}
+
+/// What doesn't scroll with the page, kept in line with what does.
+fn guttered<'a>(skin: Skin, content: impl Into<El<'a>>) -> El<'a> {
+    container(content).padding(iced::Padding { right: skin.gutter(), ..Default::default() }).into()
 }
 
 // ---- bulk actions ----------------------------------------------------------------------
@@ -218,7 +223,7 @@ pub fn sidebar_folders(app: &Cinder, compact: bool) -> El<'_> {
     if app.folders.is_empty() && !compact {
         col = col.push(container(text("Saved game clips get a folder each. Make your own with +, and drag captures onto any of them.").size(skin.type_size(Type::Caption)).style(skin.faint_text())).padding([0, 12]));
     }
-    scrollable(col).style(skin.scroll()).height(Length::Fill).into()
+    scrollable(col).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll()).height(Length::Fill).into()
 }
 
 /// A folder's colour: the one chosen for it, else one picked by its name.
@@ -273,8 +278,9 @@ fn grid<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
         let gap = skin.sp(2.0);
         // Big enough to see what happened in a clip at a glance.
         let min = 340.0;
-        let cols = (((size.width - 14.0 + gap) / (min + gap)).floor() as usize).max(1);
-        let col_w = (size.width - 14.0 - gap * (cols - 1) as f32) / cols as f32;
+        let width = size.width - skin.gutter();
+        let cols = (((width + gap) / (min + gap)).floor() as usize).max(1);
+        let col_w = (width - gap * (cols - 1) as f32) / cols as f32;
         let thumb_h = (col_w * 9.0 / 16.0).floor();
         let rows = items.chunks(cols).map(|chunk| {
             let mut r = Row::with_children(chunk.iter().map(|i| card(app, i, thumb_h))).spacing(gap);
@@ -283,8 +289,7 @@ fn grid<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
             }
             r.into()
         });
-        scrollable(Column::new().spacing(gap).extend(rows).padding(iced::Padding { right: 14.0, bottom: 8.0, ..Default::default() }))
-            .style(skin.scroll())
+        skin.page(Column::new().spacing(gap).extend(rows).padding(iced::Padding { bottom: 8.0, ..Default::default() }))
             .height(Length::Fill)
             .into()
     })
@@ -519,9 +524,8 @@ fn list<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
         with_menu(line, MenuTarget::LibraryItem(item.path.clone()))
     });
     column![
-        container(head).padding([0, 0]).style(move |_| iced::widget::container::Style::default()),
-        divider(skin),
-        scrollable(Column::with_children(rows).spacing(2).padding(iced::Padding { right: 14.0, ..Default::default() })).style(skin.scroll()).height(Length::Fill)
+        container(column![head, divider(skin)].spacing(8)).padding(iced::Padding { right: skin.gutter(), ..Default::default() }),
+        skin.page(Column::with_children(rows).spacing(2)).height(Length::Fill)
     ]
     .spacing(8)
     .into()

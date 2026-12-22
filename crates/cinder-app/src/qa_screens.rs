@@ -657,6 +657,57 @@ fn qa_screens_settings() {
     }
 }
 
+/// Pages that scroll, at three window sizes: nothing under the scrollbar.
+/// A test for each, so they can be drawn side by side.
+fn pages_at(w: f32, h: f32) {
+    use crate::app::{LibraryLayout, Tab};
+    use crate::editor::EdMsg;
+    use crate::viewer::{Pane, ViewMsg};
+    let clip = library_with_clip();
+    for i in 0..11 {
+        std::fs::copy(&clip, clip.with_file_name(format!("clip-{i}.mkv"))).unwrap();
+    }
+    let mut s = Stage::new(Size::new(w, h));
+    s.send(Message::WizardClose);
+    s.send(Message::RefreshLibrary);
+    let shoot = |s: &mut Stage, name: &str| {
+        s.app.toasts.clear();
+        // Over the page, where the scrollbar shows.
+        s.to(Point::new(w * 0.6, h * 0.6));
+        s.shoot(&format!("{name}-{w}x{h}"));
+    };
+    for (tab, name) in [(Tab::Home, "home"), (Tab::Clips, "clips"), (Tab::About, "about"), (Tab::Audio, "audio")] {
+        s.send(Message::SelectTab(tab));
+        shoot(&mut s, name);
+    }
+    s.send(Message::SelectTab(Tab::Clips));
+    s.send(Message::SetLibraryLayout(LibraryLayout::List));
+    shoot(&mut s, "list");
+    s.send(Message::Ed(EdMsg::Add(clip.clone())));
+    shoot(&mut s, "editor");
+    s.send(Message::Ed(EdMsg::Clear));
+    s.send(Message::View(ViewMsg::OpenWith(clip.clone(), Pane::Trim)));
+    shoot(&mut s, "popup");
+}
+
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_pages_wide() {
+    pages_at(1920.0, 1080.0);
+}
+
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_pages_usual() {
+    pages_at(1280.0, 820.0);
+}
+
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_pages_small() {
+    pages_at(900.0, 640.0);
+}
+
 /// Quick trim over the clip and back, and renames while it is being edited.
 #[test]
 #[ignore = "draws pictures to look at"]

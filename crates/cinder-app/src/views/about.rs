@@ -6,7 +6,7 @@ use crate::icons::Icon;
 use crate::style::Type;
 use cinder_core::Config;
 use iced::font::Weight;
-use iced::widget::{column, container, row, scrollable, space, svg, text, Row};
+use iced::widget::{column, container, row, space, svg, text, Row};
 use iced::{Alignment, Color, Length};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -125,8 +125,7 @@ pub fn view(app: &Cinder) -> El<'_> {
         page = page.push(card);
     }
     page = page.push(row![column![build, links].spacing(skin.sp(2.0)).width(Length::FillPortion(1)), container(credits).width(Length::FillPortion(1))].spacing(skin.sp(2.0)));
-    scrollable(page.max_width(1100).padding(iced::Padding { right: 14.0, ..Default::default() }))
-        .style(skin.scroll())
+    skin.page(page.max_width(1100))
         .height(Length::Fill)
         .into()
 }

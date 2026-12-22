@@ -582,13 +582,44 @@ impl Skin {
         }
     }
 
+    /// Every scrollbar: a thin line, easier to grab than it looks. It floats
+    /// over what it scrolls, which leaves [`Self::SCROLL_ROOM`] free for it.
+    pub fn scrollbar() -> scrollable::Scrollbar {
+        scrollable::Scrollbar::new().width(8).scroller_width(3).margin(1)
+    }
+
+    /// Kept free beside (or under) content that scrolls inside a card.
+    pub const SCROLL_ROOM: f32 = 12.0;
+
+    /// A page's space on the right. The page scrolls in it too, so its
+    /// scrollbar is at the window's edge, away from the content.
+    pub fn gutter(&self) -> f32 {
+        self.sp(3.5).max(Self::SCROLL_ROOM)
+    }
+
+    /// A page that scrolls: `content` gets the gutter, the window's edge the
+    /// scrollbar.
+    pub fn page<'a, M: 'a>(self, content: impl Into<iced::Element<'a, M>>) -> scrollable::Scrollable<'a, M> {
+        scrollable(container(content).padding(iced::Padding { right: self.gutter(), ..Default::default() }).width(iced::Length::Fill))
+            .direction(scrollable::Direction::Vertical(Self::scrollbar()))
+            .style(self.scroll())
+            .width(iced::Length::Fill)
+    }
+
     pub fn scroll(self) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
         move |_, status| {
-            let hot = !matches!(status, scrollable::Status::Active { .. });
+            // Faint until the pointer is over the page, clear on the bar.
+            let shade = match status {
+                scrollable::Status::Active { .. } => 0.08,
+                scrollable::Status::Hovered { is_horizontal_scrollbar_hovered: h, is_vertical_scrollbar_hovered: v, .. } => {
+                    if h || v { 0.36 } else { 0.16 }
+                }
+                scrollable::Status::Dragged { .. } => 0.46,
+            };
             let rail = scrollable::Rail {
                 background: None,
                 border: Border::default(),
-                scroller: scrollable::Scroller { background: self.wash(if hot { 0.22 } else { 0.10 }).into(), border: Border { radius: 999.0.into(), ..Border::default() } },
+                scroller: scrollable::Scroller { background: self.wash(shade).into(), border: Border { radius: 999.0.into(), ..Border::default() } },
             };
             scrollable::Style {
                 container: container::Style::default(),

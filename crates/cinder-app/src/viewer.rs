@@ -659,7 +659,7 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
             let Some(v) = app.viewer.as_mut() else { return Task::none() };
             // The Editor's cuts are places in the file as it is now.
             if replace && crate::editor::uses(&app.editor.timeline, &v.path) {
-                app.toast(ToastKind::Info, "This clip is open in the Editor", "Trimming it there would move your cuts. Save the trim as a new clip instead.", None);
+                app.toast(ToastKind::Info, "This clip is open in the Editor", "Replacing it would move the cuts in your edit. Save the trim as a new clip instead.", None);
                 return Task::none();
             }
             let Some(t) = v.trim.as_mut().filter(|t| !t.busy) else { return Task::none() };

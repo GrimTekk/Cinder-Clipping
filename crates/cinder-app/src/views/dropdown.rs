@@ -79,7 +79,7 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
             .into()
     }))
     .spacing(2);
-    let list: El<'_> = if c.items.len() > 10 { scrollable(rows).style(skin.scroll()).height(height - 12.0).into() } else { rows.into() };
+    let list: El<'_> = if c.items.len() > 10 { scrollable(rows.padding(iced::Padding { right: Skin::SCROLL_ROOM, ..Default::default() })).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll()).height(height - 12.0).into() } else { rows.into() };
     let margin = 8.0;
     // Under the button, or above it when the window ends first.
     let below = c.at.y + c.at.height + 4.0;

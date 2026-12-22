@@ -75,13 +75,10 @@ fn ed(m: EdMsg) -> Message {
     Message::Ed(m)
 }
 
-/// Kept free on the right for the page's scrollbar, as on every page.
-const SCROLLBAR_ROOM: f32 = 14.0;
-
 /// Width of the page content area.
 fn content_width(app: &Cinder) -> f32 {
     let sidebar = if app.window_width < COMPACT_BELOW { 76.0 } else { 232.0 };
-    (app.window_width - sidebar - app.skin.sp(3.5) * 2.0 - SCROLLBAR_ROOM).max(320.0)
+    (app.window_width - sidebar - app.skin.sp(3.5) - app.skin.gutter()).max(320.0)
 }
 
 pub fn view(app: &Cinder) -> El<'_> {
@@ -112,7 +109,7 @@ pub fn view(app: &Cinder) -> El<'_> {
     ];
     let header = page_header(skin, "Editor", subtitle(skin, sub), actions);
 
-    let mut page = Column::new().spacing(skin.sp(2.0)).padding(iced::Padding { right: SCROLLBAR_ROOM, ..Default::default() }).push(header);
+    let mut page = Column::new().spacing(skin.sp(2.0)).push(header);
     if let Some(job) = &e.export {
         page = page.push(export_banner(skin, job));
     }
@@ -136,7 +133,7 @@ pub fn view(app: &Cinder) -> El<'_> {
         if e.add_open || tl.is_empty() {
             page = page.push(add_strip(app, true));
         }
-        return scrollable(page).style(skin.scroll()).height(Length::Fill).into();
+        return skin.page(page).height(Length::Fill).into();
     }
     if e.add_open {
         page = page.push(add_strip(app, false));
@@ -165,7 +162,7 @@ pub fn view(app: &Cinder) -> El<'_> {
         column![viewer, container(inspector).height(360)].spacing(skin.sp(2.0)).into()
     };
     page = page.push(top).push(timeline(app, width - skin.sp(2.25) * 2.0));
-    scrollable(page).style(skin.scroll()).height(Length::Fill).into()
+    skin.page(page).height(Length::Fill).into()
 }
 
 fn export_banner(skin: Skin, job: &crate::editor::ExportJob) -> El<'_> {
@@ -219,7 +216,7 @@ fn add_strip(app: &Cinder, big: bool) -> El<'_> {
         text("No videos in your Library yet. Save a clip or record a session first.").size(skin.type_size(Type::Body) - 0.5).style(skin.muted_text()).into()
     } else {
         scrollable(Row::with_children(items).spacing(skin.sp(1.0)).padding(iced::Padding { bottom: 10.0, ..Default::default() }))
-            .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(4).scroller_width(4)))
+            .direction(scrollable::Direction::Horizontal(Skin::scrollbar()))
             .style(skin.scroll())
             .into()
     };
@@ -307,7 +304,7 @@ fn inspector(app: &Cinder) -> El<'_> {
         column![
             container(tabs).width(Length::Fill),
             super::reveal(
-                scrollable(container(body).padding(iced::Padding { right: 12.0, ..Default::default() })).style(skin.scroll()).height(Length::Fill),
+                scrollable(container(body).padding(iced::Padding { right: Skin::SCROLL_ROOM, ..Default::default() })).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll()).height(Length::Fill),
                 app.anim_progress(crate::app::Anim::EditorPanel),
                 6.0,
                 skin.surface,
@@ -1180,7 +1177,7 @@ pub fn save_layer(app: &Cinder) -> Option<El<'_>> {
         let mut places = vec![chip(Icon::Film, "All Clips".into(), !making && d.folder.is_none(), EdMsg::SaveFolder(None))];
         places.extend(app.folders.iter().map(|f| chip(Icon::Folder, f.clone(), !making && d.folder.as_ref() == Some(f), EdMsg::SaveFolder(Some(f.clone())))));
         places.push(chip(Icon::FolderPlus, "New folder".into(), making, EdMsg::SaveNewFolder(Some(d.new_folder.clone().unwrap_or_default()))));
-        let places = iced::widget::scrollable(Row::with_children(places).spacing(6).wrap().vertical_spacing(6)).style(skin.scroll());
+        let places = scrollable(container(Row::with_children(places).spacing(6).wrap().vertical_spacing(6)).padding(iced::Padding { right: Skin::SCROLL_ROOM, ..Default::default() })).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll());
         let mut place = column![label("Folder"), container(places).max_height(120.0)].spacing(6);
         if let Some(n) = &d.new_folder {
             place = place.push(

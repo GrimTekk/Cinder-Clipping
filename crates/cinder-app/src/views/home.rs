@@ -12,7 +12,7 @@ use cinder_core::cleanup::MediaKind;
 use cinder_core::ipc::Action;
 use cinder_engine::{RecordingState, ScreenshotKind};
 use iced::font::Weight;
-use iced::widget::{column, container, responsive, row, scrollable, space, text, Column, Row};
+use iced::widget::{column, container, responsive, row, space, text, Column, Row};
 use iced::{Alignment, Color, Length};
 
 /// Below this width the latest clips stack under the featured one.
@@ -21,7 +21,7 @@ const STACK_BELOW: f32 = 1180.0;
 pub fn view(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let body = column![header(app), clips(app), tiles(app), lower(app)].spacing(skin.sp(3.0));
-    scrollable(body.padding(iced::Padding { right: 12.0, bottom: 12.0, ..Default::default() })).style(skin.scroll()).height(Length::Fill).into()
+    skin.page(body.padding(iced::Padding { bottom: 12.0, ..Default::default() })).height(Length::Fill).into()
 }
 
 /// "Recent clips", a way to all of them, and the big Save button.

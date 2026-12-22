@@ -59,7 +59,7 @@ pub fn root(app: &Cinder) -> El<'_> {
     let t = app.page_anim.interpolate(0.0, 1.0, app.now);
     let rise = (1.0 - t) * 10.0;
     let page = container(content)
-        .padding(Padding { top: skin.sp(3.0) + rise, bottom: (skin.sp(3.0) - rise).max(0.0), left: skin.sp(3.5), right: skin.sp(3.5) })
+        .padding(Padding { top: skin.sp(3.0) + rise, bottom: (skin.sp(3.0) - rise).max(0.0), left: skin.sp(3.5), right: 0.0 })
         .width(Length::Fill)
         .height(Length::Fill);
     let veil = container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: (1.0 - t) * 0.85, ..skin.bg }, 0.0));

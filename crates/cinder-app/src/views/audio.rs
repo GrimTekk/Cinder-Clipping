@@ -5,7 +5,7 @@ use crate::icons::Icon;
 use crate::style::{Skin, Type};
 use cinder_core::config::Audio;
 use iced::font::Weight;
-use iced::widget::{column, container, row, scrollable, slider, space, text, text_input, Column};
+use iced::widget::{column, container, row, slider, space, text, text_input, Column};
 use iced::{Alignment, Length};
 
 /// One entry of the microphone picker.
@@ -82,7 +82,7 @@ pub fn view(app: &Cinder) -> El<'_> {
     }
     page = page.push(tracks(app)).push(microphone(app)).push(fine_tuning(app));
     // As wide as the settings pages at most, so controls stay near their labels.
-    scrollable(container(page.padding(iced::Padding { right: 14.0, bottom: 12.0, ..Default::default() })).max_width(980)).style(skin.scroll()).width(Length::Fill).into()
+    skin.page(container(page.padding(iced::Padding { bottom: 12.0, ..Default::default() })).max_width(980)).into()
 }
 
 /// The everyday microphone settings.

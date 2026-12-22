@@ -155,7 +155,7 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
         .width(Length::Fill);
     let moving = super::reveal(moving, t, 0.0, skin.bg, 0.0);
     let main = column![
-        scrollable(container(moving).padding(iced::Padding { top: skin.sp(5.0), bottom: skin.sp(3.0), left: skin.sp(5.0), right: skin.sp(5.0) }).center_x(Length::Fill)).style(skin.scroll()).height(Length::Fill),
+        scrollable(container(moving).padding(iced::Padding { top: skin.sp(5.0), bottom: skin.sp(3.0), left: skin.sp(5.0), right: skin.sp(5.0) }).center_x(Length::Fill)).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll()).height(Length::Fill),
         container(column![bar, footer].spacing(skin.sp(1.75))).padding([skin.sp(2.5), skin.sp(5.0)]),
     ]
     .width(Length::Fill)

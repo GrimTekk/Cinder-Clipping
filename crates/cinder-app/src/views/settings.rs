@@ -45,11 +45,10 @@ pub fn view(app: &Cinder) -> El<'_> {
     ]
     .spacing(14)
     .align_y(Alignment::Center);
-    let content = scrollable(column![header, body].spacing(skin.sp(2.5)).padding(iced::Padding { right: 14.0, bottom: 12.0, ..Default::default() }))
-        .style(skin.scroll())
+    let content = skin.page(container(column![header, body].spacing(skin.sp(2.5)).padding(iced::Padding { bottom: 12.0, ..Default::default() })).max_width(980))
         .height(Length::Fill);
     let content = super::reveal(content, app.anim_progress(crate::app::Anim::SettingsPage), 8.0, skin.bg, 0.0);
-    row![nav(app), container(content).width(Length::Fill).max_width(980)].spacing(skin.sp(3.0)).into()
+    row![nav(app), container(content).width(Length::Fill)].spacing(skin.sp(3.0)).into()
 }
 
 fn nav(app: &Cinder) -> El<'_> {
@@ -1534,7 +1533,7 @@ pub fn app_picker_layer(app: &Cinder) -> Option<El<'_>> {
                     .into()
                 }))
                 .spacing(2);
-                let list = scrollable(rows.padding(iced::Padding { right: 12.0, ..Default::default() })).style(skin.scroll()).height(Length::Fill);
+                let list = scrollable(rows.padding(iced::Padding { right: Skin::SCROLL_ROOM, ..Default::default() })).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll()).height(Length::Fill);
                 super::reveal(list, app.anim_progress(crate::app::Anim::PickerList), 6.0, skin.popover_bg(), 0.0)
             }
         }

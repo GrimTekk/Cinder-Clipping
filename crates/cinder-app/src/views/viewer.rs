@@ -42,7 +42,7 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
         (None, Some(_)) => 285.0,
         _ => 105.0,
     };
-    let below = 230.0 + pane_h + if tracks(app, v).is_some() { 48.0 } else { 0.0 };
+    let below = 230.0 + pane_h + if tracks(app, v).is_some() { 56.0 } else { 0.0 };
     let pic_h = (w * 9.0 / 16.0).min(app.window_height - below).max(180.0);
 
     let title = item.map(|i| i.display_title()).unwrap_or_else(|| crate::library::file_name(&v.path));
@@ -86,8 +86,9 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
     let t_pane = app.anim_progress(crate::app::Anim::ViewerPane);
     let body = body.push(super::reveal(pane, t_pane, 8.0, skin.popover_bg(), 0.0));
 
-    let dialog = container(scrollable(body.padding(iced::Padding { right: 6.0, ..Default::default() })).style(skin.scroll()))
-        .padding(skin.sp(2.25))
+    let dialog = container(scrollable(body.padding(iced::Padding { right: Skin::SCROLL_ROOM, ..Default::default() })).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll()))
+        // As much on the right as on the left, with the scrollbar in it.
+        .padding(iced::Padding { right: (skin.sp(2.25) - Skin::SCROLL_ROOM).max(0.0), ..iced::Padding::new(skin.sp(2.25)) })
         .width(w)
         .max_height(app.window_height - 40.0)
         .style(skin.popover());
@@ -243,7 +244,7 @@ fn tracks<'a>(app: &'a Cinder, v: &'a Viewer) -> Option<El<'a>> {
     if v.custom_mix() {
         r = r.push(space::horizontal()).push(button(skin, Kind::Ghost, Some(Icon::Undo2), "Hear all", Some(msg(ViewMsg::TracksReset)), Size::Sm));
     }
-    Some(scrollable(r).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(4).scroller_width(4))).style(skin.scroll()).into())
+    Some(scrollable(r.padding(iced::Padding { bottom: 8.0, ..Default::default() })).direction(scrollable::Direction::Horizontal(Skin::scrollbar())).style(skin.scroll()).into())
 }
 
 /// What can be done with the clip, and (on request) its details.
