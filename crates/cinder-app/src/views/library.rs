@@ -79,9 +79,6 @@ pub fn view(app: &Cinder) -> El<'_> {
 
     let mut body = Row::new().spacing(skin.sp(2.5)).height(Length::Fill);
     let mut main = Column::new().spacing(skin.sp(1.5)).width(Length::Fill).height(Length::Fill);
-    if let Some(bar) = undo_bar(app) {
-        main = main.push(bar);
-    }
     if !app.marked.is_empty() {
         main = main.push(bulk_bar(app));
     }
@@ -119,29 +116,6 @@ fn bulk_bar(app: &Cinder) -> El<'_> {
     .spacing(8)
     .align_y(Alignment::Center);
     container(r).padding([8, 12]).width(Length::Fill).style(skin.raised()).into()
-}
-
-/// After moving captures to the trash: a way to put them back.
-fn undo_bar(app: &Cinder) -> Option<El<'_>> {
-    let skin = app.skin;
-    let n = app.last_trashed.len();
-    if n == 0 {
-        return None;
-    }
-    let what = if n == 1 { library_name(&app.last_trashed[0].original) } else { format!("{n} captures") };
-    let r = row![
-        icon(Icon::Trash2, 15.0, skin.muted),
-        text(format!("Moved {what} to the trash")).size(skin.type_size(Type::Label)).width(Length::Fill),
-        super::tooltip_key(skin, button(skin, Kind::Secondary, Some(Icon::Undo2), "Undo", Some(Message::UndoTrash), Size::Sm), "Put it back", "Ctrl Z"),
-        icon_button(skin, Icon::X, Some(Message::DismissUndo)),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-    Some(container(r).padding([6, 12]).width(Length::Fill).style(skin.well()).into())
-}
-
-fn library_name(p: &std::path::Path) -> String {
-    crate::library::file_name(p)
 }
 
 // ---- the sidebar's Folders -------------------------------------------------------------

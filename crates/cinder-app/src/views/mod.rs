@@ -641,6 +641,13 @@ fn toast<'a>(app: &'a Cinder, t: &'a Toast) -> El<'a> {
     // Everything in the toast is drawn with the same fading alpha (the
     // ordinary buttons keep their own colours and would linger after the
     // card is gone).
+    let ghost = move || {
+        let style = skin.ghost_i();
+        move |i: crate::widgets::Interaction| {
+            let s = style(i);
+            iced::widget::button::Style { background: s.background.map(|b| b.scale_alpha(content)), text_color: fade(s.text_color), border: iced::Border { color: fade(s.border.color), ..s.border }, ..s }
+        }
+    };
     let action = |glyph: Icon, label: &'static str, msg: Message| -> El<'a> {
         pressable(
             row![icon(glyph, 14.0, fade(skin.muted)), text(label).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).style(Skin::colored(fade(skin.text)))]
@@ -650,16 +657,19 @@ fn toast<'a>(app: &'a Cinder, t: &'a Toast) -> El<'a> {
         .on_press(msg)
         .padding([5.0, 10.0])
         .speed(skin.motion)
-        .style(skin.ghost_i())
+        .style(ghost())
         .into()
     };
     let mut actions = Row::new().spacing(4);
     if let Some(path) = &t.path {
         actions = actions.push(action(Icon::Play, "Open", Message::OpenPath(path.clone()))).push(action(Icon::FolderOpen, "Show", Message::Reveal(path.clone())));
     }
+    if t.undo {
+        actions = actions.push(action(Icon::Undo2, "Undo", Message::UndoTrash));
+    }
     let badge = container(icon(glyph, 16.0, fade(accent))).padding(8).style(skin.fill(fade(Color { a: 0.14, ..accent }), skin.radius));
-    let close = pressable(icon(Icon::X, 14.0, fade(skin.muted))).on_press(Message::DismissToast(t.id)).padding(4).style(skin.ghost_i());
-    let body = column![
+    let close = pressable(icon(Icon::X, 14.0, fade(skin.muted))).on_press(Message::DismissToast(t.id)).padding(4).style(ghost());
+    let mut body = column![
         row![
             badge,
             column![
@@ -672,10 +682,12 @@ fn toast<'a>(app: &'a Cinder, t: &'a Toast) -> El<'a> {
         ]
         .spacing(12)
         .align_y(Alignment::Center),
-        actions,
-        progress_bar_colored(skin, remaining, fade(accent), fade(skin.wash(0.06)), 2.0),
     ]
     .spacing(10);
+    if t.path.is_some() || t.undo {
+        body = body.push(actions);
+    }
+    let body = body.push(progress_bar_colored(skin, remaining, fade(accent), fade(skin.wash(0.06)), 2.0));
 
     // Content fades a little ahead of the card, so nothing is left floating
     // over an empty space as it goes.
@@ -686,7 +698,9 @@ fn toast<'a>(app: &'a Cinder, t: &'a Toast) -> El<'a> {
 // ---- the parts every page uses ----------------------------------------------------------
 
 pub fn icon<'a>(which: Icon, size: f32, color: Color) -> El<'a> {
-    svg(which.handle()).width(size).height(size).style(Skin::icon_tint(color)).into()
+    // The renderer takes only the hue from a tint, so see-through icons (and
+    // fading ones) get their alpha as opacity.
+    svg(which.handle()).width(size).height(size).opacity(color.a).style(Skin::icon_tint(Color { a: 1.0, ..color })).into()
 }
 
 pub fn status_dot<'a>(skin: Skin, color: Color, size: f32) -> El<'a> {
@@ -920,17 +934,26 @@ pub fn switch<'a>(skin: Skin, value: bool, on: impl Fn(bool) -> Message + 'a) ->
 
 /// A segmented control with a sliding selection pill.
 pub fn segmented<'a, T: Copy + PartialEq + 'a>(skin: Skin, options: &[(T, &'a str)], selected: T, on: impl Fn(T) -> Message + 'a) -> El<'a> {
+    segments(skin, options, selected, on, false)
+}
+
+/// [`segmented`], as wide as its column and shared evenly, so its options
+/// always fit a narrow panel.
+pub fn segmented_wide<'a, T: Copy + PartialEq + 'a>(skin: Skin, options: &[(T, &'a str)], selected: T, on: impl Fn(T) -> Message + 'a) -> El<'a> {
+    segments(skin, options, selected, on, true)
+}
+
+fn segments<'a, T: Copy + PartialEq + 'a>(skin: Skin, options: &[(T, &'a str)], selected: T, on: impl Fn(T) -> Message + 'a, wide: bool) -> El<'a> {
     let index = options.iter().position(|(v, _)| *v == selected);
     let items = Row::with_children(options.iter().map(|&(v, label)| {
-        pressable(text(label).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)))
-            .on_press(on(v))
-            .selected(v == selected)
-            .padding([6.0, 14.0])
-            .speed(skin.motion)
-            .style(skin.segment_i())
-            .into()
+        let name = text(label).size(if wide { skin.type_size(Type::Caption) + 0.5 } else { skin.type_size(Type::Label) }).font(skin.weight(Weight::Medium)).wrapping(text::Wrapping::None);
+        // Longer names get more of the width.
+        let share = Length::FillPortion(label.chars().count() as u16 + 4);
+        let cell = if wide { pressable(container(name).center_x(Length::Fill)).width(share).padding([6.0, 2.0]) } else { pressable(name).padding([6.0, 14.0]) };
+        cell.on_press(on(v)).selected(v == selected).speed(skin.motion).style(skin.segment_i()).into()
     }))
-    .spacing(2);
+    .spacing(2)
+    .width(if wide { Length::Fill } else { Length::Shrink });
     let track = pill_track(items, index)
         .background(if skin.dark { mix(skin.raised, skin.text, 0.08) } else { Color::WHITE })
         .border(Border { color: skin.hairline(), width: 1.0, radius: skin.r_sm().into() })

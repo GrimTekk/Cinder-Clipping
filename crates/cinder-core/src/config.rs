@@ -41,9 +41,9 @@ pub fn fmt_secs(secs: u32) -> String {
 #[serde(rename_all = "snake_case")]
 pub enum NotifyWhen {
     /// Every time, so it shows over a game too.
+    #[default]
     Always,
     /// Only while Cinder's window is closed (the in-app toast covers the rest).
-    #[default]
     WhenHidden,
     Never,
 }
@@ -79,8 +79,7 @@ pub struct Feedback {
 
 impl Default for Feedback {
     fn default() -> Self {
-        // In-app toasts cover saves while the window is open.
-        Self { sound: true, sound_file: None, sound_volume: 0.6, notify: NotifyWhen::WhenHidden }
+        Self { sound: true, sound_file: None, sound_volume: 0.6, notify: NotifyWhen::Always }
     }
 }
 
@@ -447,18 +446,17 @@ pub struct Audio {
 impl Default for Audio {
     fn default() -> Self {
         Self {
-            // Chat and music on their own track, so they can be turned down
-            // or cut in the Editor without touching the game.
+            // No app is recorded until it is picked; one that is gets a track
+            // of its own straight away.
             app_tracks_enabled: true,
-            app_tracks: vec!["discord".into(), "vesktop".into(), "spotify".into()],
+            app_tracks: Vec::new(),
             muted_games: Vec::new(),
             track_names: Default::default(),
             mic_enabled: false,
             mic_device: None,
             mic_gain_db: 0.0,
-            // Most microphones are mono; this puts the voice in both ears.
-            mic_mono: true,
-            mic_noise_suppression: true,
+            mic_mono: false,
+            mic_noise_suppression: false,
             mic_noise_gate_db: None,
             master_enabled: true,
             mix_balance: 0.0,
@@ -802,6 +800,16 @@ mod tests {
         let c: Config = toml::from_str("[audio]\ncomms_enabled = true\ncomms_apps = [\"discord\"]\n").unwrap();
         assert!(c.audio.app_tracks_enabled);
         assert_eq!(c.audio.app_tracks, vec!["discord".to_string()]);
+    }
+
+    #[test]
+    fn a_new_setup_adds_nothing_unasked() {
+        let c = Config::default();
+        assert!(c.audio.app_track_list().is_empty() && !c.audio.mic_mono && !c.audio.mic_noise_suppression);
+        assert_eq!(c.feedback.notify, NotifyWhen::Always);
+        // What was saved before stays as it was.
+        let old: Config = toml::from_str("[audio]\napp_tracks = [\"discord\"]\nmic_mono = true\n[feedback]\nnotify = \"when_hidden\"\n").unwrap();
+        assert!(old.audio.mic_mono && old.audio.app_track_list() == ["discord"] && old.feedback.notify == NotifyWhen::WhenHidden);
     }
 
     #[test]

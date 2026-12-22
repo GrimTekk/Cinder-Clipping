@@ -289,6 +289,8 @@ pub struct Toast {
     pub title: String,
     pub body: String,
     pub path: Option<PathBuf>,
+    /// Offers to put back what was just moved to the trash.
+    pub undo: bool,
     pub born: Instant,
     pub visible: Animation<bool>,
 }
@@ -297,6 +299,9 @@ impl Toast {
     const LIFETIME: Duration = Duration::from_millis(3500);
     /// Errors stay long enough to read what to do about them.
     pub fn lifetime(&self) -> Duration {
+        if self.undo {
+            return Duration::from_secs(8);
+        }
         if self.kind == ToastKind::Error { Self::LIFETIME + Duration::from_millis(45) * (self.body.chars().count().min(200) as u32) } else { Self::LIFETIME }
     }
 }
@@ -417,7 +422,6 @@ pub enum Message {
     Trashed(Vec<PathBuf>, Result<(Vec<library::Trashed>, Vec<String>), String>),
     /// How many came back from it, and what went wrong with the others.
     Restored(Result<(usize, Vec<String>), String>),
-    DismissUndo,
     /// Modifier keys, so a click knows about Ctrl and Shift.
     Modifiers(iced::keyboard::Modifiers),
     /// Open the shortcut popup for one shortcut.
@@ -872,7 +876,7 @@ impl Cinder {
         let now = Instant::now();
         // Ease in and out the same way, so leaving is as smooth as arriving.
         let visible = Animation::new(false).duration(self.skin.ms(260)).easing(Easing::EaseInOutCubic).go(true, now);
-        self.toasts.push(Toast { id: self.next_toast, kind, title, body, path, born: now, visible });
+        self.toasts.push(Toast { id: self.next_toast, kind, title, body, path, undo: false, born: now, visible });
         // Keep at most four on screen.
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
@@ -1043,6 +1047,7 @@ impl Cinder {
         self.trashing.extend(paths.iter().cloned());
         // Undo is about these now, once they are there.
         self.last_trashed.clear();
+        self.close_undo();
         let all = paths.clone();
         Task::perform(
             blocking(move || {
@@ -1058,6 +1063,30 @@ impl Cinder {
             }),
             move |res| Message::Trashed(all.clone(), res),
         )
+    }
+
+    /// Say what is in the trash now, with a way to put it back. One toast
+    /// covers everything Undo would bring back.
+    fn undo_toast(&mut self) {
+        self.toasts.retain(|t| !t.undo);
+        let body = match self.last_trashed.as_slice() {
+            [] => return,
+            [one] => library::file_name(&one.original),
+            many => format!("{} captures", many.len()),
+        };
+        let before = self.next_toast;
+        self.toast(ToastKind::Info, "Moved to trash", &body, None);
+        if let Some(t) = self.toasts.last_mut().filter(|t| t.id > before) {
+            t.undo = true;
+        }
+    }
+
+    /// Let the Undo toast go: what it offered is no longer there to undo.
+    fn close_undo(&mut self) {
+        let now = Instant::now();
+        for t in self.toasts.iter_mut().filter(|t| t.undo) {
+            t.visible.go_mut(false, now);
+        }
     }
 
     pub fn selected_item(&self) -> Option<&LibraryItem> {
@@ -1640,6 +1669,7 @@ impl Cinder {
             }
             Message::UndoTrash => {
                 let items = std::mem::take(&mut self.last_trashed);
+                self.close_undo();
                 if items.is_empty() {
                     return Task::none();
                 }
@@ -1655,7 +1685,10 @@ impl Cinder {
                 self.trashing.retain(|p| !all.contains(p));
                 let (moved, failed) = res.unwrap_or_else(|e| (Vec::new(), vec![e]));
                 // Together with a batch that finished just before.
-                self.last_trashed.extend(moved);
+                if !moved.is_empty() {
+                    self.last_trashed.extend(moved);
+                    self.undo_toast();
+                }
                 if !failed.is_empty() {
                     self.toast(ToastKind::Error, "Could not move to trash", &failed.join("\n"), None);
                 }
@@ -1671,7 +1704,6 @@ impl Cinder {
                 }
                 return self.refresh_library();
             }
-            Message::DismissUndo => self.last_trashed.clear(),
             Message::MetaEdited(field, v) => match field {
                 MetaField::Title => self.meta_draft.title = v,
                 MetaField::Game => self.meta_draft.game = v,

@@ -232,11 +232,12 @@ fn tracks(app: &Cinder) -> El<'_> {
     for r in &app.config.games.rules {
         items.push(line(Icon::Gamepad2, super::hue::of(&r.name), r.name.clone(), "A game: on the Game track", space::horizontal().width(0).into()));
     }
-    let add = button(skin, Kind::Secondary, Some(Icon::Plus), "Add an app", Some(Message::OpenAppPicker(crate::app::PickerTarget::TrackOrGame)), Size::Sm);
+    let none = a.app_track_list().is_empty();
+    let add = button(skin, if none { Kind::Primary } else { Kind::Secondary }, Some(Icon::Plus), "Add an app", Some(Message::OpenAppPicker(crate::app::PickerTarget::TrackOrGame)), Size::Sm);
     column![
         rows(skin, vec![setting(skin, "Separate tracks for apps", "Off: only the game and your mic are recorded.", switch(skin, a.app_tracks_enabled, |v| edit(move |c| c.audio.app_tracks_enabled = v)))]),
         container(Column::with_children(items).spacing(skin.sp(1.5))).padding(skin.sp(2.0)).width(Length::Fill).style(skin.well()),
-        row![add, text("Pick from running or installed apps.").size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(12).align_y(Alignment::Center),
+        row![add, text(if none { "Such as Discord or Spotify, each on a track of its own." } else { "Pick from running or installed apps." }).size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(12).align_y(Alignment::Center),
         note(skin, Icon::Info, "Other apps aren't recorded, so a browser video never ends up in a clip.".into()),
     ]
     .spacing(skin.sp(1.5))
@@ -545,7 +546,7 @@ fn mic(app: &Cinder) -> El<'_> {
             ),
         ));
     }
-    column![rows(skin, items), note(skin, Icon::Info, "Removes fan, keyboard and background noise.".into())].spacing(skin.sp(1.5)).into()
+    rows(skin, items)
 }
 
 fn keys(app: &Cinder) -> El<'_> {
