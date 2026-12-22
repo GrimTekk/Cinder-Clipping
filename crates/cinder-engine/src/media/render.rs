@@ -582,9 +582,11 @@ fn copy_plan(tl: &Timeline, output: &Path) -> RenderPlan {
     args.extend(["-f", "concat", "-safe", "0", "-i"].map(OsString::from));
     args.push(list_path.clone().into_os_string());
     args.extend(["-map", "0:v:0"].map(OsString::from));
-    // An untouched copy keeps Master as recorded (it is still the exact
-    // mix), minus muted and silent tracks.
-    let lanes: Vec<usize> = tl.lanes.iter().enumerate().filter(|(_, l)| !l.muted && !l.silent).map(|(i, _)| i).collect();
+    // Master is kept as recorded only while it is still the exact mix: with
+    // any track muted it would bring that track's sound along.
+    let muted = tl.shown_lanes().into_iter().any(|i| tl.lanes[i].muted);
+    let lanes: Vec<usize> =
+        tl.lanes.iter().enumerate().filter(|(i, l)| !l.muted && !l.silent && !(muted && cinder_core::timeline::is_master(&tl.lanes, *i))).map(|(i, _)| i).collect();
     for k in &lanes {
         args.extend(["-map".into(), format!("0:a:{k}?").into()]);
     }
@@ -812,12 +814,15 @@ mod tests {
         t.set_audio_names(id4, ["Master", "Game", "Mic", "External"].map(String::from).to_vec());
         ExportPreset::Original.apply(&mut t.export);
         t.export.audio = AudioMode::Tracks;
+        let maps = |p: &RenderPlan| p.args.windows(2).filter(|a| a[0] == "-map").map(|a| a[1].to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let p = plan(&t, Path::new("/tmp/out.mkv")).unwrap();
+        assert_eq!(maps(&p), ["0:v:0", "0:a:0?", "0:a:1?", "0:a:2?", "0:a:3?"], "untouched, everything is copied");
         t.lanes[2].muted = true;
         let p = plan(&t, Path::new("/tmp/out.mkv")).unwrap();
         assert_eq!(p.graph, "copy");
+        assert_eq!(maps(&p), ["0:v:0", "0:a:1?", "0:a:3?"], "Master still has the muted Mic in it");
         let list = &p.concat_list.as_ref().unwrap().1;
         assert!(list.contains("file '/v/b.mkv'\ninpoint 0.000000\noutpoint 8.000000"), "{list}");
-        assert_eq!(p.args.iter().filter(|a| *a == "-map").count(), 4);
         // A speed change needs an encode.
         let id = t.clips[0].id;
         t.set_speed(id, 2.0);
