@@ -171,7 +171,7 @@ Spilled buffer files are deleted when Cinder closes.
 
 ## Known limits
 
-- Capture copies frames through shared memory. Zero-copy DMA-BUF capture needs real GPU hardware to build and test, so it is not in this build.
+- Capture stays on the graphics card (DMA-BUF) where the desktop and encoder allow it, and otherwise copies frames through memory. If your driver misbehaves, turn it off in Settings.
 - Editor exports encode in software (x264, x265, SVT-AV1). Hardware export encoding is planned.
 - Settings that change a file's streams (video settings, or adding a track)
   wait for a recording in progress to finish.

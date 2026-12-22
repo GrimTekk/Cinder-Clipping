@@ -352,7 +352,9 @@ fn qa_screens_transitions() {
     let length = s.app.editor.timeline.duration();
     // The first cut, at 2 s.
     let y = 755.0;
-    let x = 652.0;
+    // (The lanes start at 419; one picture first, to know their scale.)
+    s.shoot("transition-plus");
+    let x = 419.0 + 2.0 * s.app.editor.pps();
     s.to(Point::new(x - 14.0, y));
     s.shoot("transition-plus");
     s.click(Point::new(x, y));

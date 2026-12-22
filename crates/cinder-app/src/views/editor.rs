@@ -74,10 +74,13 @@ fn ed(m: EdMsg) -> Message {
     Message::Ed(m)
 }
 
+/// Kept free on the right for the page's scrollbar, as on every page.
+const SCROLLBAR_ROOM: f32 = 14.0;
+
 /// Width of the page content area.
 fn content_width(app: &Cinder) -> f32 {
     let sidebar = if app.window_width < COMPACT_BELOW { 76.0 } else { 232.0 };
-    (app.window_width - sidebar - app.skin.sp(3.5) * 2.0).max(320.0)
+    (app.window_width - sidebar - app.skin.sp(3.5) * 2.0 - SCROLLBAR_ROOM).max(320.0)
 }
 
 pub fn view(app: &Cinder) -> El<'_> {
@@ -108,7 +111,7 @@ pub fn view(app: &Cinder) -> El<'_> {
     ];
     let header = page_header(skin, "Editor", subtitle(skin, sub), actions);
 
-    let mut page = Column::new().spacing(skin.sp(2.0)).push(header);
+    let mut page = Column::new().spacing(skin.sp(2.0)).padding(iced::Padding { right: SCROLLBAR_ROOM, ..Default::default() }).push(header);
     if let Some(job) = &e.export {
         page = page.push(export_banner(skin, job.progress, &job.output));
     }
