@@ -54,11 +54,14 @@ impl SourceAssets {
     }
 }
 
+/// How narrow and how wide the options go.
+pub const PANEL_MIN: f32 = 300.0;
+pub const PANEL_MAX: f32 = 560.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
     Clip,
     Audio,
-    Export,
 }
 
 pub struct ExportJob {
@@ -70,11 +73,25 @@ pub struct ExportJob {
     pub over: bool,
 }
 
+/// Where an edit is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Over the clip being edited.
+    Over,
+    /// As a new clip in the Library.
+    Cinder,
+    /// To a file somewhere else.
+    Elsewhere,
+}
+
 /// The Save popup: where the edit goes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SaveDraft {
-    /// Over the clip being edited, rather than as a new one.
-    pub over: bool,
+    pub place: Place,
+    /// What was picked before, folding away.
+    pub was: Place,
+    /// A MOV rather than an MP4, for a file somewhere else.
+    pub mov: bool,
     pub name: String,
     pub folder: Option<String>,
     /// The name of a folder being made for it.
@@ -86,6 +103,8 @@ pub struct SaveDraft {
 pub struct Saved {
     pub path: PathBuf,
     pub original: Option<library::Trashed>,
+    /// It was saved outside the Library.
+    pub elsewhere: bool,
     pub folder: Option<String>,
 }
 
@@ -218,7 +237,9 @@ pub struct EditorState {
     pub lanes_key: std::cell::Cell<(u64, u64, u32, u32, u32)>,
     pub assets: HashMap<PathBuf, SourceAssets>,
     assets_pending: HashSet<PathBuf>,
-    pub export: Option<ExportJob>,
+    pub export: crate::transitions::Layer<ExportJob>,
+    /// How wide the options are, once dragged; as wide as they go until then.
+    pub panel_w: Option<f32>,
     pub save: crate::transitions::Layer<SaveDraft>,
     /// The edit last saved over its clip, for when the original comes back.
     overwritten: Option<(PathBuf, Timeline)>,
@@ -265,7 +286,8 @@ impl Default for EditorState {
             lanes_key: std::cell::Cell::new((u64::MAX, 0, 0, 0, 0)),
             assets: HashMap::new(),
             assets_pending: HashSet::new(),
-            export: None,
+            export: crate::transitions::Layer::new(240, 220),
+            panel_w: None,
             save: crate::transitions::Layer::dialog(),
             overwritten: None,
             reopened: None,
@@ -322,9 +344,6 @@ impl EditorState {
     /// Something was added to the selection by hand.
     fn selection_grew(&mut self) {
         self.track = None;
-        if self.panel == Panel::Export {
-            self.panel = Panel::Clip;
-        }
     }
 
     fn lane_mut(&mut self, track: Track) -> Option<&mut cinder_core::timeline::Lane> {
@@ -636,7 +655,8 @@ pub enum ExportSet {
     Codec(ExportCodec),
     Quality(ExportQuality),
     Container(Container),
-    Audio(AudioMode),
+    /// `None`: whatever suits the mix.
+    Audio(Option<AudioMode>),
     Blur(bool),
     Keys(bool),
     Shutter(f32),
@@ -762,13 +782,17 @@ pub enum EdMsg {
     Set(ExportSet),
     /// The Save popup: open, change, close.
     SaveOpen,
-    SaveOver(bool),
+    SavePlace(Place),
+    /// The kind of file: MKV or not, MOV or not.
+    SaveFormat(Container, bool),
     SaveName(String),
     SaveFolder(Option<String>),
     SaveNewFolder(Option<String>),
     SaveClose,
     /// Save as the popup says.
     Export,
+    /// The place chosen for a file outside the Library.
+    ExportTo(Result<Option<PathBuf>, String>),
     ExportProgress(f32),
     Exported(Result<Saved, String>),
     CancelExport,
@@ -796,6 +820,7 @@ fn edits(msg: &EdMsg) -> bool {
             | EdMsg::RestoreSound(..)
             | EdMsg::Clear
             | EdMsg::Preset(_)
+            | EdMsg::SaveFormat(..)
             | EdMsg::Set(_)
     )
 }
@@ -871,27 +896,32 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
     let task = apply(app, msg);
     app.editor.settle();
     app.editor.sync_typing();
+    // What unfolds follows what is on.
+    use crate::app::Drawer;
+    let e = &app.editor;
+    let open = [(Drawer::AddClip, e.add_open), (Drawer::Blur, e.timeline.export.motion_blur.enabled), (Drawer::SaveFolder, e.save.as_ref().is_some_and(|d| d.new_folder.is_some()))];
+    for (d, on) in open {
+        app.set_drawer(d, on);
+    }
     task
 }
 
 fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
     match msg {
         EdMsg::PanelGrab => {
-            app.editor.panel_drag = Some((app.config.editor.panel_width, None));
+            app.editor.panel_drag = Some((crate::views::editor::panel_width(app), None));
             return Task::none();
         }
         EdMsg::PanelMove(x) => {
             if let Some((w0, x0)) = app.editor.panel_drag.as_mut() {
                 let start = *x0.get_or_insert(x);
                 // The panel is on the right: moving left widens it.
-                app.config.editor.panel_width = (*w0 - (x - start)).clamp(*cinder_core::config::EditorPrefs::PANEL_WIDTH.start(), *cinder_core::config::EditorPrefs::PANEL_WIDTH.end());
+                app.editor.panel_w = Some((*w0 - (x - start)).clamp(PANEL_MIN, PANEL_MAX));
             }
             return Task::none();
         }
         EdMsg::PanelRelease => {
-            if app.editor.panel_drag.take().is_some() {
-                app.save_config();
-            }
+            app.editor.panel_drag = None;
             return Task::none();
         }
         _ => {}
@@ -971,9 +1001,6 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             }
             if again {
                 e.reopened = Some(e.timeline.clone());
-            }
-            if e.panel == Panel::Export {
-                e.panel = Panel::Clip;
             }
             save(&e.timeline);
             Task::batch([load_assets(e), want_frame(e, e.playhead)])
@@ -1105,9 +1132,6 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
 
         EdMsg::Select(id) => {
             e.select_only(id);
-            if id.is_some() && e.panel == Panel::Export {
-                e.panel = Panel::Clip;
-            }
             Task::none()
         }
         EdMsg::SelectToggle(id) => {
@@ -1376,9 +1400,6 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             // Like the last one added or changed.
             let Some(id) = e.timeline.add_transition(i, e.transition_kind) else { return Task::none() };
             e.select_only(Some(id));
-            if e.panel == Panel::Export {
-                e.panel = Panel::Clip;
-            }
             show_transition(e)
         }
         EdMsg::TransitionKind(kind) => {
@@ -1553,12 +1574,20 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
 
         EdMsg::Preset(p) => {
             p.apply(&mut e.timeline.export);
+            // Its settings are there to be changed.
+            if p == ExportPreset::Custom {
+                app.set_drawer(crate::app::Drawer::Save, true);
+            }
+            // The sound alone can't take the clip's place.
+            if app.editor.save.as_ref().is_some_and(|d| d.place == Place::Over) && over_target(app).is_err() {
+                return update(app, EdMsg::SavePlace(Place::Cinder));
+            }
             Task::none()
         }
         EdMsg::Set(s) => {
             let x = &mut e.timeline.export;
             // Hand-picked picture settings are no longer the preset's.
-            if matches!(s, ExportSet::Resolution(_) | ExportSet::Fps(_) | ExportSet::Codec(_) | ExportSet::Quality(_) | ExportSet::Blur(true)) && x.preset != ExportPreset::AudioOnly {
+            if matches!(s, ExportSet::Resolution(_) | ExportSet::Fps(_) | ExportSet::Codec(_) | ExportSet::Quality(_)) && x.preset != ExportPreset::AudioOnly {
                 x.preset = ExportPreset::Custom;
             }
             match s {
@@ -1567,7 +1596,7 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
                 ExportSet::Codec(v) => x.codec = v,
                 ExportSet::Quality(v) => x.quality = v,
                 ExportSet::Container(v) => x.container = v,
-                ExportSet::Audio(v) => x.audio = v,
+                ExportSet::Audio(v) => x.sound = v,
                 ExportSet::Blur(v) => x.motion_blur.enabled = v,
                 ExportSet::Keys(v) => x.keys = v,
                 ExportSet::Shutter(v) => x.motion_blur.shutter = v,
@@ -1585,13 +1614,24 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Edit".into());
             let base = library::sibling_path(&app.config.storage.clips_dir.join(format!("{stem}.x")), Some("edit"), render::extension(&e.timeline));
             let name = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(stem);
-            e.save.open(SaveDraft { over: false, name, folder: item.and_then(|i| i.folder.clone()), new_folder: None }, app.skin);
+            app.drawers.remove(&crate::app::Drawer::Save);
+            e.save.open(SaveDraft { place: Place::Cinder, was: Place::Cinder, mov: false, name, folder: item.and_then(|i| i.folder.clone()), new_folder: None }, app.skin);
             iced::widget::operation::focus(iced::widget::Id::new("save-name"))
         }
-        EdMsg::SaveOver(over) => {
-            let can = over_target(app).is_ok();
-            if let Some(d) = app.editor.save.as_mut() {
-                d.over = over && can;
+        EdMsg::SavePlace(place) => {
+            if place == Place::Over && over_target(app).is_err() {
+                return Task::none();
+            }
+            if let Some(d) = app.editor.save.as_mut().filter(|d| d.place != place) {
+                (d.was, d.place) = (d.place, place);
+                app.kick(crate::app::Anim::SavePlace, 240);
+            }
+            Task::none()
+        }
+        EdMsg::SaveFormat(container, mov) => {
+            e.timeline.export.container = container;
+            if let Some(d) = e.save.as_mut() {
+                d.mov = mov;
             }
             Task::none()
         }
@@ -1624,51 +1664,45 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             if e.export.is_some() || e.timeline.clips.is_empty() || save_problem(app).is_some() {
                 return Task::none();
             }
-            let over = over_target(app).ok();
-            let e = &mut app.editor;
-            let Some(d) = e.save.take(app.skin) else { return Task::none() };
-            e.stop();
-            let mut tl = e.timeline.clone();
-            let over = over.filter(|_| d.over);
-            // Saved over a clip, it stays the same kind of file.
-            if let Some(p) = &over {
-                tl.export.container = if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mkv")) { Container::Mkv } else { Container::Mp4 };
+            let Some(d) = app.editor.save.as_ref() else { return Task::none() };
+            if d.place != Place::Elsewhere {
+                return start_export(app, None);
             }
-            let output = over.clone().unwrap_or_else(|| new_clip_path(&app.config, &d.name, &tl));
-            // Made aside, so the original is untouched until all of it is there.
-            let made = match &over {
-                Some(p) => p.with_file_name(format!(".cinder-save-{}.{}", std::process::id(), render::extension(&tl))),
-                None => output.clone(),
-            };
-            let a = app.skin.accent;
-            let accent = ((a.r * 255.0) as u32) << 16 | ((a.g * 255.0) as u32) << 8 | (a.b * 255.0) as u32;
-            let overlay = app.config.overlay.clone();
-            // Of the first clip: an edit is still of that game.
-            let game = app.library.iter().find(|i| i.path == tl.clips[0].source).map(|i| i.game.clone()).unwrap_or_default();
-            let new_folder = d.new_folder.as_ref().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-            // One that is there already, whatever its capitals, is that one.
-            let folder = new_folder.map(|n| app.folders.iter().find(|f| f.eq_ignore_ascii_case(&n)).cloned().unwrap_or(n)).or(d.folder);
-            let config = app.config.clone();
-            let cancel = Arc::new(AtomicBool::new(false));
-            e.export = Some(ExportJob { progress: 0.0, cancel: cancel.clone(), output: output.clone(), over: over.is_some() });
-            let (keep, to) = (tl.clone(), made.clone());
-            // Off the UI thread: it reads key tracks and looks through fonts.
-            let plan = move || {
-                let burn = render::Burn { overlay, accent, titles: crate::titles::for_export(&tl) };
-                render::plan_with(&tl, &to, Some(&burn))
-            };
-            run_export(plan, cancel, move || finish_save(&config, &keep, &made, &output, over.is_some(), folder, game))
+            // The popup waits for a place: without one, nothing happened.
+            let name = format!("{}.{}", cinder_core::template::sanitize(d.name.trim()), save_extension(d, &app.editor.timeline));
+            Task::perform(pick_save("Save the edit", name), |r| ed(EdMsg::ExportTo(r)))
+        }
+        EdMsg::ExportTo(Ok(Some(to))) => {
+            if e.export.is_some() || e.timeline.clips.is_empty() {
+                return Task::none();
+            }
+            let Some(d) = e.save.as_ref() else { return Task::none() };
+            match file_for(&to, save_extension(d, &e.timeline), &e.timeline) {
+                Ok(to) => return start_export(app, Some(to)),
+                Err(why) => app.toast(ToastKind::Error, "Choose another name", &why, None),
+            }
+            Task::none()
+        }
+        EdMsg::ExportTo(Ok(None)) => Task::none(),
+        EdMsg::ExportTo(Err(err)) => {
+            app.toast(ToastKind::Error, "Could not open the file picker", &err, None);
+            Task::none()
         }
         EdMsg::ExportProgress(p) => {
-            if let Some(job) = &mut e.export {
+            if let Some(job) = e.export.as_mut() {
                 job.progress = p;
             }
             Task::none()
         }
         EdMsg::Exported(res) => {
-            e.export = None;
+            e.export.close(app.skin);
             match res {
-                Ok(Saved { path, original: None, folder }) => {
+                Ok(Saved { path, elsewhere: true, .. }) => {
+                    app.toast(ToastKind::Clip, "Edit saved", &path.display().to_string(), Some(path));
+                    // (It may be a folder Cinder watches.)
+                    return app.refresh_library();
+                }
+                Ok(Saved { path, original: None, folder, .. }) => {
                     let place = folder.map(|f| format!(" in {f}")).unwrap_or_default();
                     app.toast(ToastKind::Clip, "Saved as a new clip", &format!("{}{place}", library::file_name(&path)), Some(path));
                     return app.refresh_library();
@@ -1692,7 +1726,7 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             Task::none()
         }
         EdMsg::CancelExport => {
-            if let Some(job) = &e.export {
+            if let Some(job) = e.export.as_ref() {
                 job.cancel.store(true, Ordering::Relaxed);
             }
             Task::none()
@@ -1930,11 +1964,89 @@ fn new_clip_path(config: &Config, name: &str, tl: &Timeline) -> PathBuf {
     config.storage.clips_dir.join(format!("{}.{}", cinder_core::template::sanitize(name.trim()), render::extension(tl)))
 }
 
+/// The ending of the file the popup would make.
+fn save_extension(d: &SaveDraft, tl: &Timeline) -> &'static str {
+    match render::extension(tl) {
+        "mp4" if d.mov && d.place == Place::Elsewhere => "mov",
+        ext => ext,
+    }
+}
+
+/// The file chosen in the desktop's dialog, with the ending of its kind. Not
+/// one the edit is made from, nor one the dialog didn't ask about.
+fn file_for(chosen: &Path, ext: &str, tl: &Timeline) -> Result<PathBuf, String> {
+    let to = if chosen.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+        chosen.to_path_buf()
+    } else {
+        // Another kind's ending makes way; "v1.2" has none.
+        let other = chosen.extension().is_some_and(|e| ["mp4", "mkv", "mov", "m4a"].iter().any(|k| e.eq_ignore_ascii_case(k)));
+        let mut to = if other { chosen.with_extension("") } else { chosen.to_path_buf() }.into_os_string();
+        to.push(format!(".{ext}"));
+        let to = PathBuf::from(to);
+        if to.exists() {
+            return Err(format!("{} already exists.", library::file_name(&to)));
+        }
+        to
+    };
+    let same = |p: &PathBuf| *p == to || p.canonicalize().is_ok_and(|p| to.canonicalize().is_ok_and(|t| p == t));
+    if tl.clips.iter().map(|c| &c.source).chain(tl.music.iter().map(|m| &m.source)).any(same) {
+        return Err("This edit is made from that file, so it can't be saved over it here.".into());
+    }
+    Ok(to)
+}
+
+/// Make the edit as the popup says; `to` is the file, for one somewhere else.
+fn start_export(app: &mut Cinder, to: Option<PathBuf>) -> Task<Message> {
+    let over = over_target(app).ok();
+    let e = &mut app.editor;
+    let Some(d) = e.save.take(app.skin) else { return Task::none() };
+    e.stop();
+    let mut tl = e.timeline.clone();
+    let over = over.filter(|_| d.place == Place::Over);
+    // Saved over a clip, it stays the same kind of file.
+    if let Some(p) = &over {
+        tl.export.container = if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mkv")) { Container::Mkv } else { Container::Mp4 };
+    }
+    let elsewhere = to.is_some();
+    let output = over.clone().or(to).unwrap_or_else(|| new_clip_path(&app.config, &d.name, &tl));
+    // Made aside, so the original is untouched until all of it is there.
+    let made = match &over {
+        Some(p) => p.with_file_name(format!(".cinder-save-{}.{}", std::process::id(), render::extension(&tl))),
+        None => output.clone(),
+    };
+    let a = app.skin.accent;
+    let accent = ((a.r * 255.0) as u32) << 16 | ((a.g * 255.0) as u32) << 8 | (a.b * 255.0) as u32;
+    let overlay = app.config.overlay.clone();
+    // Of the first clip: an edit is still of that game.
+    let game = app.library.iter().find(|i| i.path == tl.clips[0].source).map(|i| i.game.clone()).unwrap_or_default();
+    let new_folder = d.new_folder.as_ref().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    // One that is there already, whatever its capitals, is that one.
+    let folder = new_folder.map(|n| app.folders.iter().find(|f| f.eq_ignore_ascii_case(&n)).cloned().unwrap_or(n)).or(d.folder);
+    let config = app.config.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    e.export.open(ExportJob { progress: 0.0, cancel: cancel.clone(), output: output.clone(), over: over.is_some() }, app.skin);
+    let (keep, to) = (tl.clone(), made.clone());
+    // Off the UI thread: it reads key tracks and looks through fonts.
+    let plan = move || {
+        let burn = render::Burn { overlay, accent, titles: crate::titles::for_export(&tl) };
+        render::plan_with(&tl, &to, Some(&burn))
+    };
+    run_export(plan, cancel, move || {
+        if elsewhere {
+            return Ok(Saved { path: output, original: None, elsewhere: true, folder: None });
+        }
+        finish_save(&config, &keep, &made, &output, over.is_some(), folder, game)
+    })
+}
+
 /// What keeps the Save popup from saving, if anything does.
 pub fn save_problem(app: &Cinder) -> Option<&'static str> {
     let d = app.editor.save.as_ref()?;
-    if d.over {
-        return over_target(app).err();
+    match d.place {
+        Place::Over => return over_target(app).err(),
+        // Its name is asked for next.
+        Place::Elsewhere => return None,
+        Place::Cinder => {}
     }
     if cinder_core::template::sanitize(d.name.trim()).is_empty() {
         return Some("Give it a name.");
@@ -1996,7 +2108,7 @@ fn finish_save(config: &Config, tl: &Timeline, made: &Path, output: &Path, over:
             tracing::warn!("the saved edit's details: {e}");
         }
     }
-    Ok(Saved { path: output.to_path_buf(), original, folder: folder.filter(|_| !over) })
+    Ok(Saved { path: output.to_path_buf(), original, elsewhere: false, folder: folder.filter(|_| !over) })
 }
 
 /// The file at `path` is another one now: nothing about the old one is kept.
@@ -2204,5 +2316,23 @@ mod tests {
         assert_eq!(file_uri_to_path("file:///home/u/My%20Clip.mkv"), Some(PathBuf::from("/home/u/My Clip.mkv")));
         assert_eq!(file_uri_to_path("file:///a/%E2%9C%93.flac"), Some(PathBuf::from("/a/✓.flac")));
         assert_eq!(file_uri_to_path("https://x"), None);
+    }
+
+    #[test]
+    fn a_file_somewhere_else_is_never_one_of_the_edits_own() {
+        let dir = std::env::temp_dir().join(format!("cinder-save-elsewhere-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("clip.mkv");
+        std::fs::write(&clip, "x").unwrap();
+        std::fs::write(dir.join("taken.mp4"), "x").unwrap();
+        let mut tl = Timeline::default();
+        tl.add_clip(clip.clone(), 5.0, 1280, 720, 60.0, 1);
+        assert!(file_for(&clip, "mkv", &tl).is_err());
+        assert!(file_for(&dir.join(".").join("clip.mkv"), "mkv", &tl).is_err());
+        assert_eq!(file_for(&clip, "mov", &tl).unwrap(), dir.join("clip.mov"));
+        assert_eq!(file_for(&dir.join("v1.2"), "mov", &tl).unwrap(), dir.join("v1.2.mov"));
+        assert!(file_for(&dir.join("taken"), "mp4", &tl).is_err(), "nobody was asked about that one");
+        assert!(file_for(&dir.join("taken.mp4"), "mp4", &tl).is_ok(), "this one they were");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

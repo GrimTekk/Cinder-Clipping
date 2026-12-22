@@ -190,7 +190,7 @@ impl SettingsPage {
     }
 }
 
-/// The "Advanced" section of each page that has one.
+/// What folds open and shut: mostly each page's "Advanced" section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Drawer {
     General,
@@ -200,6 +200,12 @@ pub enum Drawer {
     Games,
     Appearance,
     Audio,
+    /// In the Editor: the Save popup's Advanced and its new folder, the
+    /// motion blur settings, and the clips to add.
+    Save,
+    SaveFolder,
+    Blur,
+    AddClip,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1229,6 +1235,7 @@ impl Cinder {
             || self.viewer.is_animating(now)
             || self.viewer.as_ref().is_some_and(|v| v.is_animating(now))
             || self.editor.save.is_animating(now)
+            || self.editor.export.is_animating(now)
     }
 
     /// Let go of the ones that have left the screen.
@@ -1246,6 +1253,7 @@ impl Cinder {
             v.sweep(now);
         }
         self.editor.save.sweep(now);
+        self.editor.export.sweep(now);
     }
 
     /// Start `a`'s reveal over `ms` milliseconds (scaled by the motion
@@ -1259,6 +1267,17 @@ impl Cinder {
     /// 0.0 (just appeared) to 1.0 (settled).
     pub fn anim_progress(&self, a: Anim) -> f32 {
         self.anims.get(&a).map(|x| x.interpolate(0.0, 1.0, self.now)).unwrap_or(1.0)
+    }
+
+    /// Unfold it or fold it away; nothing if it is that already.
+    pub fn set_drawer(&mut self, d: Drawer, open: bool) {
+        if self.drawers.get(&d).is_some_and(|a| a.value()) == open {
+            return;
+        }
+        self.now = Instant::now();
+        let ms = self.skin.ms(220);
+        let anim = self.drawers.entry(d).or_insert_with(|| Animation::new(false).easing(Easing::EaseOutCubic));
+        *anim = anim.clone().duration(ms).go(open, self.now);
     }
 
     /// 0.0 (closed) to 1.0 (open), eased.
@@ -1375,6 +1394,8 @@ impl Cinder {
                     if self.tab.is_library() {
                         self.marked.clear();
                     }
+                    // The options are as wide as they go each time.
+                    self.editor.panel_w = None;
                     if self.tab == Tab::Editor {
                         // Leaving the Editor stops playback and frees its
                         // decoders and frames; they come back on return.
@@ -1406,11 +1427,8 @@ impl Cinder {
                 self.settings_page = page;
             }
             Message::ToggleDrawer(d) => {
-                self.now = Instant::now();
-                let ms = self.skin.ms(220);
-                let anim = self.drawers.entry(d).or_insert_with(|| Animation::new(false).easing(Easing::EaseOutCubic));
-                let open = !anim.value();
-                *anim = anim.clone().duration(ms).go(open, self.now);
+                let open = !self.drawers.get(&d).is_some_and(|a| a.value());
+                self.set_drawer(d, open);
             }
 
             Message::EngineReady(handle) => {
@@ -3079,6 +3097,8 @@ pub enum Anim {
     LibraryView,
     WizardStep,
     EditorPanel,
+    /// The Save popup, another place picked.
+    SavePlace,
     SettingsPage,
 }
 

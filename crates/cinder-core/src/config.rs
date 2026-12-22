@@ -126,17 +126,11 @@ pub struct EditorPrefs {
     /// How loud the preview plays, 0 to 1. Exports are not affected.
     pub preview_volume: f32,
     pub preview_muted: bool,
-    /// How wide the side panel (Clip, Audio, Export) is, in pixels.
-    pub panel_width: f32,
-}
-
-impl EditorPrefs {
-    pub const PANEL_WIDTH: std::ops::RangeInclusive<f32> = 300.0..=560.0;
 }
 
 impl Default for EditorPrefs {
     fn default() -> Self {
-        Self { preview_volume: 0.8, preview_muted: false, panel_width: 340.0 }
+        Self { preview_volume: 0.8, preview_muted: false }
     }
 }
 

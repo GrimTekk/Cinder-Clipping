@@ -56,7 +56,7 @@ fn renders_a_timeline() {
 
     for (container, audio, ext) in [(Container::Mp4, AudioMode::Tracks, "mp4"), (Container::Mkv, AudioMode::Mix, "mkv")] {
         tl.export.container = container;
-        tl.export.audio = audio;
+        tl.export.sound = Some(audio);
         let out = dir.join(format!("out.{ext}"));
         let plan = render::plan(&tl, &out).unwrap();
         let mut last = 0.0;
@@ -77,7 +77,7 @@ fn renders_a_timeline() {
         let mut k = tl.clone();
         k.export.keys = true;
         k.export.container = Container::Mkv;
-        k.export.audio = AudioMode::Mix;
+        k.export.sound = Some(AudioMode::Mix);
         let out = dir.join("keys.mkv");
         let burn = render::Burn { overlay: Overlay { enabled: true, ..Overlay::default() }, accent: 0xFF5A2C, titles: Vec::new() };
         let plan = render::plan_with(&k, &out, Some(&burn)).unwrap();
@@ -207,7 +207,7 @@ fn transitions_keep_time_and_loudness() {
         tl.set_transition(t, 0.4, 0.4);
     }
     tl.export.container = Container::Mkv;
-    tl.export.audio = AudioMode::Mix;
+    tl.export.sound = Some(AudioMode::Mix);
     let out = dir.join("out.mkv");
     let plan = render::plan(&tl, &out).unwrap();
     render::run(&plan, |_| {}, &AtomicBool::new(false)).unwrap_or_else(|e| panic!("{e}\n{}", plan.graph));
@@ -319,7 +319,7 @@ fn a_track_cut_up_is_heard_the_same_in_preview_and_export() {
     tl.set_piece_fade(last, false, 1.0);
     // Track 2 silent, so only the first is measured.
     tl.lanes[1].muted = true;
-    tl.export.audio = AudioMode::Mix;
+    tl.export.sound = Some(AudioMode::Mix);
     tl.export.container = Container::Mkv;
     for speed in [1.0, 2.0] {
         tl.set_speed(clip, speed);

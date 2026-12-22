@@ -307,11 +307,11 @@ pub fn plan_with(tl: &Timeline, output: &Path, burn: Option<&Burn>) -> Result<Re
 
     // Lanes heard in a downmix (see `mix_lanes`), and lanes kept as their
     // own tracks; a lane can be both.
-    let mixed: Vec<usize> = match tl.export.audio {
+    let mixed: Vec<usize> = match tl.audio_mode() {
         AudioMode::Mix | AudioMode::MixAndTracks => tl.mix_lanes(),
         AudioMode::Tracks => Vec::new(),
     };
-    let separate: Vec<usize> = match tl.export.audio {
+    let separate: Vec<usize> = match tl.audio_mode() {
         // Master is rebuilt from the tracks (or left out), never copied as
         // it was recorded: it would not follow their edits.
         AudioMode::Tracks | AudioMode::MixAndTracks => tl.shown_lanes().into_iter().filter(|&i| !tl.lanes[i].muted).collect(),
@@ -483,7 +483,7 @@ pub fn plan_with(tl: &Timeline, output: &Path, burn: Option<&Burn>) -> Result<Re
 
     // Final audio tracks: (label, title).
     let mut tracks: Vec<(String, String)> = Vec::new();
-    match tl.export.audio {
+    match tl.audio_mode() {
         AudioMode::Mix | AudioMode::MixAndTracks => {
             // With the tracks beside it, it is their Master, as in Cinder's
             // own recordings: opened again, nothing is heard twice. Music
@@ -627,6 +627,7 @@ fn run_to(plan: &RenderPlan, output: &Path, mut progress: impl FnMut(f32), cance
     let format = match plan.output.extension().and_then(|e| e.to_str()) {
         Some("mkv") => "matroska",
         Some("m4a") => "ipod",
+        Some("mov") => "mov",
         _ => "mp4",
     };
     // (The plan's last argument is the finished file.)
@@ -711,7 +712,7 @@ mod tests {
         t.set_audio_names(id4, ["Master", "Game", "Mic", "External"].map(String::from).to_vec());
         t.add_clip("/v/b.mp4".into(), 6.0, 1280, 720, 60.0, 1);
         t.export.fps = Some(60);
-        t.export.audio = AudioMode::Tracks;
+        t.export.sound = Some(AudioMode::Tracks);
         t
     }
 
@@ -742,7 +743,7 @@ mod tests {
         t.lanes[2].muted = true;
         t.lanes[3].muted = true;
         t.add_music("/m/song.flac".into(), 30.0, 2.5);
-        t.export.audio = AudioMode::Mix;
+        t.export.sound = Some(AudioMode::Mix);
         let p = plan(&t, Path::new("/tmp/out.mkv")).unwrap();
         // Every track muted: Master does not stand in, only the music is heard.
         assert!(!p.graph.contains("[acat0]"), "{}", p.graph);
@@ -777,7 +778,7 @@ mod tests {
     #[test]
     fn mix_and_tracks_balance_and_offset() {
         let mut t = tl();
-        t.export.audio = AudioMode::MixAndTracks;
+        t.export.sound = Some(AudioMode::MixAndTracks);
         t.lanes[2].pan = -0.5;
         t.lanes[2].offset_ms = 120;
         t.lanes[3].offset_ms = -80;
@@ -801,7 +802,7 @@ mod tests {
     fn audio_only_and_stream_copy() {
         let mut t = tl();
         ExportPreset::AudioOnly.apply(&mut t.export);
-        t.export.audio = AudioMode::Mix;
+        t.export.sound = Some(AudioMode::Mix);
         let p = plan(&t, Path::new("/tmp/out.m4a")).unwrap();
         assert!(!p.graph.contains("[vout]"));
         assert!(p.args.iter().any(|a| a == "-vn"));
@@ -813,7 +814,7 @@ mod tests {
         let id4 = t.add_clip("/v/b.mkv".into(), 8.0, 1920, 1080, 60.0, 4);
         t.set_audio_names(id4, ["Master", "Game", "Mic", "External"].map(String::from).to_vec());
         ExportPreset::Original.apply(&mut t.export);
-        t.export.audio = AudioMode::Tracks;
+        t.export.sound = Some(AudioMode::Tracks);
         let maps = |p: &RenderPlan| p.args.windows(2).filter(|a| a[0] == "-map").map(|a| a[1].to_string_lossy().into_owned()).collect::<Vec<_>>();
         let p = plan(&t, Path::new("/tmp/out.mkv")).unwrap();
         assert_eq!(maps(&p), ["0:v:0", "0:a:0?", "0:a:1?", "0:a:2?", "0:a:3?"], "untouched, everything is copied");

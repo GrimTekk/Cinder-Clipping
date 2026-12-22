@@ -453,10 +453,8 @@ fn qa_screens_sound() {
     s.key("s", Modifiers::empty());
     assert_eq!(s.app.editor.timeline.clips.len(), clips + 1);
     s.send(Message::Ed(EdMsg::Undo));
-    for (p, name) in [(crate::editor::Panel::Export, "editor-export"), (crate::editor::Panel::Clip, "editor-clip")] {
-        s.send(Message::Ed(EdMsg::Panel(p)));
-        s.shoot(name);
-    }
+    s.send(Message::Ed(EdMsg::Panel(crate::editor::Panel::Clip)));
+    s.shoot("editor-clip");
     // Moved to the trash: a toast, not a banner.
     s.send(Message::SelectTab(crate::app::Tab::Clips));
     s.app.toasts.clear();
@@ -482,6 +480,8 @@ fn qa_screens_text() {
     use cinder_engine::media::render;
     use iced::keyboard::Modifiers;
     let mut s = editor_stage();
+    // The picture is where the pointer goes for it below.
+    s.app.editor.panel_w = Some(340.0);
     s.send(Message::Ed(EdMsg::Seek(1.0)));
     s.key("t", Modifiers::empty());
     let id = s.app.editor.selected.expect("the new text is selected");
@@ -1024,7 +1024,7 @@ fn qa_screens_trim_and_rename() {
 #[test]
 #[ignore = "draws pictures to look at"]
 fn qa_screens_save() {
-    use crate::editor::{EdMsg, Panel};
+    use crate::editor::{EdMsg, Place};
     use iced::keyboard::{key::Named, Key, Modifiers};
     let clip = library_with_clip();
     // Keys noted with it: W down from 1 to 5 s.
@@ -1041,11 +1041,41 @@ fn qa_screens_save() {
     s.send(Message::KeyPressed(Key::Named(Named::Delete), Modifiers::empty()));
     let kept = s.app.editor.timeline.duration();
     s.app.toasts.clear();
-    s.send(Message::Ed(EdMsg::Panel(Panel::Export)));
+    s.send(Message::Ed(EdMsg::Set(crate::editor::ExportSet::Blur(true))));
+    s.send(Message::Ed(EdMsg::Select(None)));
     s.shoot("save-panel");
+    s.send(Message::Ed(EdMsg::Set(crate::editor::ExportSet::Blur(false))));
+    // Dragged narrower, the options are as wide as they go the next time.
+    s.send(Message::Ed(EdMsg::PanelGrab));
+    s.send(Message::Ed(EdMsg::PanelMove(900.0)));
+    s.send(Message::Ed(EdMsg::PanelMove(1050.0)));
+    s.send(Message::Ed(EdMsg::PanelRelease));
+    let narrow = crate::views::editor::panel_width(&s.app);
+    s.shoot("save-panel-narrow");
+    s.send(Message::SelectTab(crate::app::Tab::Home));
+    s.send(Message::SelectTab(crate::app::Tab::Editor));
+    assert!(crate::views::editor::panel_width(&s.app) > narrow + 100.0);
 
     s.key("s", Modifiers::CTRL);
     s.shoot("save-new");
+    s.send(Message::Ed(EdMsg::SavePlace(Place::Elsewhere)));
+    s.shoot_after("save-turning", Duration::from_millis(60));
+    s.shoot("save-elsewhere");
+    s.send(Message::Ed(EdMsg::Preset(cinder_core::timeline::ExportPreset::Custom)));
+    s.shoot("save-advanced");
+    s.send(Message::Ed(EdMsg::Preset(cinder_core::timeline::ExportPreset::High)));
+    s.send(Message::Ed(EdMsg::SaveFormat(cinder_core::config::Container::Mkv, false)));
+    // (As if chosen in the desktop's dialog, without its ending.)
+    let away = clip.parent().unwrap().parent().unwrap().join("away");
+    s.send(Message::Ed(EdMsg::ExportTo(Ok(Some(clip.clone())))));
+    assert!(s.app.editor.save.is_some(), "never over what it is made from");
+    s.send(Message::Ed(EdMsg::SaveFormat(cinder_core::config::Container::Mp4, true)));
+    s.send(Message::Ed(EdMsg::ExportTo(Ok(Some(away.clone())))));
+    let away = away.with_extension("mov");
+    assert!((cinder_engine::media::thumbs::info(&away).unwrap().duration - kept).abs() < 0.2);
+    assert!(!s.app.library.iter().any(|i| i.path == away) && s.app.editor.export.is_none());
+    s.app.toasts.clear();
+    s.send(Message::Ed(EdMsg::SaveOpen));
     let taken = s.app.editor.save.as_ref().unwrap().name.clone();
     s.send(Message::Ed(EdMsg::SaveName(crate::library::file_name(&clip).rsplit_once('.').unwrap().0.into())));
     s.send(Message::Ed(EdMsg::Set(crate::editor::ExportSet::Container(cinder_core::config::Container::Mkv))));
@@ -1067,7 +1097,7 @@ fn qa_screens_save() {
     s.send(Message::ToggleStar(clip.clone()));
     let steps = s.app.editor.timeline.clone();
     s.send(Message::Ed(EdMsg::SaveOpen));
-    s.send(Message::Ed(EdMsg::SaveOver(true)));
+    s.send(Message::Ed(EdMsg::SavePlace(Place::Over)));
     s.shoot("save-over");
     s.send(Message::Ed(EdMsg::Export));
     assert_ne!(std::fs::read(&clip).unwrap(), was);
@@ -1089,7 +1119,7 @@ fn qa_screens_save() {
 
     // Worked on after saving over it: Undo keeps that work and its clip.
     s.send(Message::Ed(EdMsg::SaveOpen));
-    s.send(Message::Ed(EdMsg::SaveOver(true)));
+    s.send(Message::Ed(EdMsg::SavePlace(Place::Over)));
     s.send(Message::Ed(EdMsg::Export));
     s.send(Message::Ed(EdMsg::Seek(1.0)));
     s.key("s", Modifiers::empty());
@@ -1102,9 +1132,9 @@ fn qa_screens_save() {
     // The trash was emptied: Undo leaves the edit alone.
     s.send(Message::Ed(EdMsg::Clear));
     s.send(Message::Ed(EdMsg::Add(clip.clone())));
-    s.send(Message::Ed(EdMsg::Set(crate::editor::ExportSet::Audio(cinder_core::timeline::AudioMode::Mix))));
+    s.send(Message::Ed(EdMsg::Set(crate::editor::ExportSet::Audio(Some(cinder_core::timeline::AudioMode::Mix)))));
     s.send(Message::Ed(EdMsg::SaveOpen));
-    s.send(Message::Ed(EdMsg::SaveOver(true)));
+    s.send(Message::Ed(EdMsg::SavePlace(Place::Over)));
     s.send(Message::Ed(EdMsg::Export));
     let edit = std::fs::read(&clip).unwrap();
     assert_ne!(edit, was);
@@ -1115,6 +1145,30 @@ fn qa_screens_save() {
     // Two clips joined: nothing to overwrite.
     s.send(Message::Ed(EdMsg::Add(new)));
     assert!(crate::editor::over_target(&s.app).is_err());
+    s.send(Message::Ed(EdMsg::SaveOpen));
+    s.send(Message::Ed(EdMsg::SavePlace(Place::Over)));
+    assert_eq!(s.app.editor.save.as_ref().unwrap().place, Place::Cinder);
+    s.shoot("save-several");
+}
+
+/// The Editor and its Save popup in the smallest window.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_editor_small() {
+    use crate::editor::EdMsg;
+    let clip = library_with_clip();
+    let mut s = Stage::new(Size::new(900.0, 640.0));
+    s.send(Message::WizardClose);
+    s.send(Message::RefreshLibrary);
+    s.send(Message::OpenInEditor(clip));
+    s.app.toasts.clear();
+    s.shoot("small-editor");
+    s.send(Message::Ed(EdMsg::SaveOpen));
+    s.send(Message::ToggleDrawer(crate::app::Drawer::Save));
+    s.shoot("small-save");
+    s.send(Message::Ed(EdMsg::SaveClose));
+    s.send(Message::Ed(EdMsg::ToggleAddMenu));
+    s.shoot_after("small-adding", Duration::from_millis(60));
 }
 
 /// Shortcuts turned off, and what is greyed out with them.

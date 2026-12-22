@@ -5,7 +5,7 @@
 mod about;
 pub mod dropdown;
 mod audio;
-mod editor;
+pub mod editor;
 mod home;
 mod library;
 pub mod menu;

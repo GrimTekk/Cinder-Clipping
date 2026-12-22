@@ -422,7 +422,7 @@ impl ExportPreset {
     }
     pub fn description(self) -> &'static str {
         match self {
-            ExportPreset::Custom => "Your own settings below.",
+            ExportPreset::Custom => "Your own settings, under Advanced.",
             ExportPreset::Original => "Copies the footage untouched when the edit is only cuts: instant and lossless, but each cut snaps to the keyframe before it. Speed, mixing or music changes fall back to a high quality encode.",
             ExportPreset::High => "Frame-exact cuts at near-original quality.",
             ExportPreset::Balanced => "1080p at good quality: a sensible size to keep.",
@@ -431,7 +431,8 @@ impl ExportPreset {
         }
     }
 
-    /// Set the export up for this preset.
+    /// Set the export up for this preset. The sound and the look of the edit
+    /// (motion blur, keys) are not its business.
     pub fn apply(self, x: &mut ExportSettings) {
         x.preset = self;
         match self {
@@ -441,7 +442,6 @@ impl ExportPreset {
                 x.fps = None;
                 x.codec = ExportCodec::H264;
                 x.quality = ExportQuality::High;
-                x.motion_blur.enabled = false;
             }
             ExportPreset::High => {
                 x.resolution = Resolution::Source;
@@ -460,8 +460,6 @@ impl ExportPreset {
                 x.fps = Some(60);
                 x.codec = ExportCodec::H264;
                 x.quality = ExportQuality::Draft;
-                x.audio = AudioMode::Mix;
-                x.motion_blur.enabled = false;
             }
         }
     }
@@ -504,7 +502,9 @@ pub struct ExportSettings {
     pub codec: ExportCodec,
     pub quality: ExportQuality,
     pub container: Container,
-    pub audio: AudioMode,
+    /// How the sound is written. `None` picks what suits the mix (see
+    /// [`Timeline::audio_mode`]).
+    pub sound: Option<AudioMode>,
     pub motion_blur: MotionBlur,
     /// The preset these settings came from, or `Custom`.
     pub preset: ExportPreset,
@@ -519,9 +519,9 @@ impl Default for ExportSettings {
             resolution: Resolution::Source,
             fps: None,
             codec: ExportCodec::H264,
-            quality: ExportQuality::Good,
+            quality: ExportQuality::High,
             container: Container::Mp4,
-            audio: AudioMode::MixAndTracks,
+            sound: None,
             motion_blur: MotionBlur::default(),
             preset: ExportPreset::High,
             keys: false,
@@ -980,13 +980,40 @@ impl Timeline {
     /// Whether an export can copy the footage as it is, without encoding:
     /// cuts only, nothing remixed, every clip shaped alike.
     pub fn can_stream_copy(&self) -> bool {
+        self.audio_mode() == AudioMode::Tracks && self.copyable()
+    }
+
+    /// How the sound is written: as picked, or what suits the mix.
+    pub fn audio_mode(&self) -> AudioMode {
+        self.export.sound.unwrap_or_else(|| self.suited_audio().0)
+    }
+
+    /// The way of writing the sound that suits the mix, and why.
+    pub fn suited_audio(&self) -> (AudioMode, &'static str) {
+        let shown = self.shown_lanes();
+        let muted = shown.iter().any(|&i| self.lanes[i].muted);
+        let heard = shown.iter().filter(|&&i| !self.lanes[i].muted).count() + usize::from(!self.music.is_empty() && !self.music_lane.muted);
+        match self.export.preset {
+            ExportPreset::AudioOnly => (AudioMode::Mix, "One track, so it plays anywhere."),
+            // (With a track taken out, players that play only the first of
+            // the others would leave out sound that was kept.)
+            ExportPreset::Original if (!muted || heard <= 1) && self.copyable() => (AudioMode::Tracks, "The sound is copied as it is."),
+            _ if heard <= 1 => (AudioMode::Mix, "There is only one track to save."),
+            _ if muted => (AudioMode::Mix, "A track is muted, so only what you hear is saved."),
+            ExportPreset::Small => (AudioMode::Mix, "One track keeps the file small."),
+            _ => (AudioMode::MixAndTracks, "The mix plays right everywhere, and every track is kept for editing later."),
+        }
+    }
+
+    /// Whether nothing but the way the sound is written keeps this from
+    /// being copied.
+    fn copyable(&self) -> bool {
         let x = &self.export;
         let Some(first) = self.clips.first() else { return false };
         let ext = |c: &Clip| c.source.extension().map(|e| e.to_ascii_lowercase());
         x.resolution == Resolution::Source
             && x.fps.is_none()
             && !x.motion_blur.enabled
-            && x.audio == AudioMode::Tracks
             && !x.keys
             && self.texts.is_empty()
             && self.transitions().is_empty()
@@ -1371,7 +1398,7 @@ mod tests {
     fn texts_move_trim_and_stack() {
         let mut t = Timeline::default();
         t.add_clip("/v/a.mkv".into(), 10.0, 1920, 1080, 60.0, 1);
-        assert!(t.can_stream_copy() || t.export.resolution != Resolution::Source || t.export.audio != AudioMode::Tracks);
+        assert!(t.can_stream_copy() || t.export.resolution != Resolution::Source || t.audio_mode() != AudioMode::Tracks);
         let a = t.add_text("GG", 2.0);
         let b = t.add_text("Late", 10.0);
         assert!(!t.can_stream_copy());
@@ -1436,5 +1463,27 @@ mod tests {
         t.move_to(mid, 0);
         assert!(t.transitions().iter().all(|s| s.id != a), "first now: nothing to come from");
         assert!(t.remove(b) && !t.has(b) && t.has(a));
+    }
+
+    #[test]
+    fn the_sound_is_written_to_suit_the_mix() {
+        let lane = |n: &str| Lane { name: n.into(), ..Lane::default() };
+        let mut t = Timeline { lanes: vec![lane("Master"), lane("Game"), lane("Mic")], ..Timeline::default() };
+        assert_eq!(t.audio_mode(), AudioMode::MixAndTracks);
+        t.lanes[2].gain_db = -6.0;
+        assert_eq!(t.audio_mode(), AudioMode::MixAndTracks, "levels are in the tracks too");
+        t.lanes.push(lane("Discord"));
+        t.lanes[3].muted = true;
+        assert_eq!(t.audio_mode(), AudioMode::Mix, "what was muted is not wanted");
+        t.export.preset = ExportPreset::Original;
+        assert_eq!(t.audio_mode(), AudioMode::Mix);
+        t.export.sound = Some(AudioMode::Tracks);
+        assert_eq!(t.audio_mode(), AudioMode::Tracks, "unless it was picked");
+        // A preset leaves the look of the edit alone.
+        t.export.motion_blur.enabled = true;
+        for p in ExportPreset::ALL {
+            p.apply(&mut t.export);
+            assert!(t.export.motion_blur.enabled && t.export.sound.is_some());
+        }
     }
 }
