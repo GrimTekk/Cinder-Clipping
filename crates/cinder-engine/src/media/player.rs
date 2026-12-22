@@ -22,9 +22,9 @@
 //!   per frame.
 
 use super::ffmpeg::{self, format::Pixel, software::scaling, sys as ff};
-use super::frame::{BufPool, FrameBuf, Layout, Matrix, Transfer, VideoFrame, Yuv};
+use super::frame::{BufPool, FrameBuf, Layout, Matrix, Mix, Transfer, VideoFrame, Yuv};
 use super::video_enc::EncodeError;
-use cinder_core::timeline::Timeline;
+use cinder_core::timeline::{Timeline, TransitionKind};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -43,24 +43,94 @@ pub struct Segment {
     pub speed: f64,
     /// Where it starts on the timeline.
     pub start: f64,
+    /// Length of the whole file, in seconds.
+    pub source_len: f64,
+    /// The transition it comes in with.
+    pub enter: Option<Enter>,
+    /// How long it goes on past its end, under the next one's transition.
+    pub tail: f64,
+    /// Tells apart the decoders of two clips from one file that play at once.
+    slot: u8,
+}
+
+/// A transition into a clip, in timeline seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Enter {
+    pub kind: TransitionKind,
+    pub start: f64,
+    pub end: f64,
+    /// The exported picture's size.
+    pub size: (u32, u32),
+}
+
+impl Enter {
+    pub fn progress(&self, t: f64) -> f64 {
+        ((t - self.start) / (self.end - self.start)).clamp(0.0, 1.0)
+    }
+    fn covers(&self, t: f64) -> bool {
+        t >= self.start - 1e-9 && t < self.end
+    }
 }
 
 impl Segment {
     fn len(&self) -> f64 {
         (self.out_s - self.in_s) / self.speed
     }
+    pub fn end(&self) -> f64 {
+        self.start + self.len()
+    }
+    /// The first moment it is seen or heard.
+    pub fn first(&self) -> f64 {
+        self.enter.map_or(self.start, |e| e.start.min(self.start))
+    }
+    /// The last one.
+    pub fn last(&self) -> f64 {
+        self.end() + self.tail
+    }
+    /// Source time at timeline time `t`, which may be past either end of the
+    /// clip under a transition; its file's first or last picture is held
+    /// where the footage runs out.
+    fn source_time(&self, t: f64) -> f64 {
+        (self.in_s + (t - self.start) * self.speed).clamp(0.0, (self.source_len.max(self.out_s) - 1e-3).max(0.0))
+    }
+    fn key(&self) -> Key {
+        (self.path.clone(), self.slot)
+    }
+}
+
+/// One open decoder: the file, and which of its uses.
+type Key = (PathBuf, u8);
+
+/// `segments` without their transitions: each clip's own picture up to its
+/// edges, as when one is being trimmed.
+pub fn plain(mut segments: Vec<Segment>) -> Vec<Segment> {
+    for s in &mut segments {
+        (s.enter, s.tail) = (None, 0.0);
+    }
+    segments
+}
+
+/// The clip whose transition is under way at `t`.
+fn entering(segments: &[Segment], t: f64) -> Option<usize> {
+    segments.iter().position(|s| s.enter.is_some_and(|e| e.covers(t))).filter(|i| *i > 0)
 }
 
 pub fn segments(tl: &Timeline) -> Vec<Segment> {
+    let spans = tl.transitions();
+    let size = tl.output_size();
+    let mut out: Vec<Segment> = Vec::with_capacity(tl.clips.len());
     let mut start = 0.0;
-    tl.clips
-        .iter()
-        .map(|c| {
-            let s = Segment { path: c.source.clone(), in_s: c.in_s, out_s: c.out_s, speed: c.speed, start };
-            start += c.duration();
-            s
-        })
-        .collect()
+    for (i, c) in tl.clips.iter().enumerate() {
+        let enter = spans.iter().find(|s| s.index == i).map(|s| Enter { kind: s.kind, start: s.start, end: s.end, size });
+        let tail = spans.iter().find(|s| s.index == i + 1).map_or(0.0, |s| s.end - s.cut);
+        let slot = match out.last() {
+            Some(p) if enter.is_some() && p.path == c.source => 1 - p.slot,
+            _ => 0,
+        };
+        out.push(Segment { path: c.source.clone(), in_s: c.in_s, out_s: c.out_s, speed: c.speed, start, source_len: c.source_duration, enter, tail, slot });
+        start += c.duration();
+    }
+    out
 }
 
 /// What the previewer is asked to do. Each request carries a token that the
@@ -493,7 +563,7 @@ impl Converter {
         let (y, ys) = self.copy_plane(f.data(0), f.stride(0), w as usize * bytes, h as usize);
         let cw = w.div_ceil(2) as usize * 2 * bytes;
         let (uv, uvs) = self.copy_plane(f.data(1), f.stride(1), cw, h.div_ceil(2) as usize);
-        VideoFrame { id: VideoFrame::next_id(), width: w, height: h, layout, planes: vec![y, uv], strides: vec![ys, uvs], at }
+        VideoFrame { id: VideoFrame::next_id(), width: w, height: h, layout, planes: vec![y, uv], strides: vec![ys, uvs], at, mix: None }
     }
 
     fn interleave_i420(&self, f: &ffmpeg::frame::Video, w: u32, h: u32, layout: Layout, at: f64) -> VideoFrame {
@@ -509,7 +579,7 @@ impl Converter {
                 px[1] = vr[i];
             }
         }
-        VideoFrame { id: VideoFrame::next_id(), width: w, height: h, layout, planes: vec![y, uv], strides: vec![ys, cw * 2], at }
+        VideoFrame { id: VideoFrame::next_id(), width: w, height: h, layout, planes: vec![y, uv], strides: vec![ys, cw * 2], at, mix: None }
     }
 
     /// Planar 10-bit (values in the low bits) to P010 (high bits,
@@ -536,7 +606,7 @@ impl Converter {
                 px[2..4].copy_from_slice(&up(vr[2 * i], vr[2 * i + 1]));
             }
         }
-        VideoFrame { id: VideoFrame::next_id(), width: w, height: h, layout, planes: vec![y, uv], strides: vec![wb, cw * 4], at }
+        VideoFrame { id: VideoFrame::next_id(), width: w, height: h, layout, planes: vec![y, uv], strides: vec![wb, cw * 4], at, mix: None }
     }
 }
 
@@ -582,8 +652,9 @@ struct Worker<E: FnMut(Output) -> bool> {
     hw_tried: bool,
     /// Files whose hardware decode failed; they use software from then on.
     sw_only: std::collections::HashSet<PathBuf>,
-    sources: HashMap<PathBuf, Source>,
-    order: Vec<PathBuf>,
+    sources: HashMap<Key, Source>,
+    /// The open ones, the one used longest ago first.
+    order: Vec<Key>,
     conv: Converter,
     /// The PipeWire output for preview sound, opened on first use.
     audio_out: Option<Arc<super::preview_audio::AudioOut>>,
@@ -606,6 +677,22 @@ impl Drop for SoundGuard {
             o.clear();
         }
     }
+}
+
+/// Decoding ahead for a transition starts this long before it...
+const WARM_UP: f64 = 2.5;
+/// ...a few frames at a time, between those on their way to the screen.
+const WARM_STEP: u32 = 3;
+
+/// One of the two clips of a transition, decoded in step with the other.
+struct Reel {
+    key: Key,
+    /// The picture on screen, kept while the next is not due.
+    shown: Option<Arc<VideoFrame>>,
+    /// Decoded and due, but not converted yet.
+    due: Option<ffmpeg::frame::Video>,
+    /// The first frame that is not due yet.
+    ahead: Option<(ffmpeg::frame::Video, f64)>,
 }
 
 /// At most this many files stay open.
@@ -660,8 +747,9 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
         }
     }
 
-    fn source(&mut self, path: &Path) -> Result<&mut Source, EncodeError> {
-        if !self.sources.contains_key(path) {
+    fn source(&mut self, key: &Key) -> Result<&mut Source, EncodeError> {
+        let path = &key.0;
+        if !self.sources.contains_key(key) {
             if !self.hw_tried {
                 self.hw_tried = true;
                 self.hw = open_hw_device();
@@ -676,25 +764,40 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
                 }
                 Err(e) => return Err(e),
             };
-            self.sources.insert(path.to_path_buf(), src);
-            self.order.retain(|p| p != path);
-            self.order.push(path.to_path_buf());
+            self.sources.insert(key.clone(), src);
+        }
+        if self.order.last() != Some(key) {
+            self.order.retain(|k| k != key);
+            self.order.push(key.clone());
             while self.order.len() > OPEN_FILES {
                 let old = self.order.remove(0);
                 self.sources.remove(&old);
             }
         }
-        Ok(self.sources.get_mut(path).expect("opened above"))
+        Ok(self.sources.get_mut(key).expect("opened above"))
     }
 
     /// Close files no longer on the timeline.
     fn forget_unused(&mut self, segments: &[Segment]) {
-        self.sources.retain(|p, _| segments.iter().any(|s| &s.path == p));
-        self.order.retain(|p| segments.iter().any(|s| &s.path == p));
+        let used = |k: &Key| segments.iter().any(|s| s.path == k.0 && s.slot == k.1);
+        self.sources.retain(|k, _| used(k));
+        self.order.retain(used);
+    }
+
+    /// After a decode error on the GPU: use software for this file from now
+    /// on. False when it already did.
+    fn fall_back(&mut self, key: &Key, e: &EncodeError) -> bool {
+        if !self.sources.get(key).is_some_and(|s| s.hw) {
+            return false;
+        }
+        tracing::info!("hardware decode failed for {} ({e}); switching to software", key.0.display());
+        self.sw_only.insert(key.0.clone());
+        self.sources.retain(|k, _| k.0 != key.0);
+        true
     }
 
     /// Decode and convert, retrying once in software if the GPU path fails.
-    fn decode_at(&mut self, path: &Path, t: f64, at: f64, rx: &Receiver<Request>, next: &mut Option<Request>) -> Result<Option<VideoFrame>, EncodeError> {
+    fn decode_at(&mut self, key: &Key, t: f64, at: f64, rx: &Receiver<Request>, next: &mut Option<Request>) -> Result<Option<VideoFrame>, EncodeError> {
         for attempt in 0..2 {
             let mut cancelled = || {
                 if next.is_none()
@@ -703,15 +806,9 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
                     }
                 next.is_some()
             };
-            let src = self.source(path)?;
-            let hw = src.hw;
-            let result = src.frame_at(t, &mut cancelled).and_then(|f| f.map(|f| self.conv.convert(&f, at)).transpose());
+            let result = self.source(key)?.frame_at(t, &mut cancelled).and_then(|f| f.map(|f| self.conv.convert(&f, at)).transpose());
             match result {
-                Err(e) if hw && attempt == 0 => {
-                    tracing::info!("hardware decode failed for {} ({e}); switching to software", path.display());
-                    self.sw_only.insert(path.to_path_buf());
-                    self.sources.remove(path);
-                }
+                Err(e) if attempt == 0 && self.fall_back(key, &e) => {}
                 other => return other,
             }
         }
@@ -720,16 +817,87 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
 
     fn show(&mut self, segments: &[Segment], at: f64, token: u64, rx: &Receiver<Request>, next: &mut Option<Request>) -> bool {
         self.forget_unused(segments);
-        let Some(seg) = segments.iter().find(|s| at >= s.start - 1e-9 && at < s.start + s.len()).or_else(|| segments.last().filter(|s| at >= s.start + s.len() - 1e-6)) else {
-            return (self.emit)(Output::Empty { token });
+        let found = match entering(segments, at) {
+            Some(i) => {
+                let e = segments[i].enter.expect("entering");
+                let (a, b) = (&segments[i - 1], &segments[i]);
+                self.decode_at(&a.key(), a.source_time(at), at, rx, next).and_then(|from| {
+                    let Some(from) = from else { return Ok(None) };
+                    let to = self.decode_at(&b.key(), b.source_time(at), at, rx, next)?;
+                    Ok(to.map(|to| VideoFrame::mixed(Mix { from: Arc::new(from), to: Arc::new(to), kind: e.kind, progress: e.progress(at) as f32 }, e.size, at)))
+                })
+            }
+            None => {
+                let Some(seg) = segments.iter().find(|s| at >= s.start - 1e-9 && at < s.end()).or_else(|| segments.last().filter(|s| at >= s.end() - 1e-6)) else {
+                    return (self.emit)(Output::Empty { token });
+                };
+                let t = (seg.in_s + (at - seg.start).max(0.0) * seg.speed).min(seg.out_s - 1e-3).max(seg.in_s);
+                self.decode_at(&seg.key(), t, at, rx, next)
+            }
         };
-        let t = (seg.in_s + (at - seg.start).max(0.0) * seg.speed).min(seg.out_s - 1e-3).max(seg.in_s);
-        match self.decode_at(&seg.path.clone(), t, at, rx, next) {
+        match found {
             Ok(Some(f)) => (self.emit)(Output::Frame { token, frame: Arc::new(f) }),
             Ok(None) if next.is_some() => true,
             Ok(None) => (self.emit)(Output::Empty { token }),
             Err(e) => (self.emit)(Output::Error { token, message: e.to_string() }),
         }
+    }
+
+    // ---- transitions while playing ----
+
+    /// Start a reel at source time `t`, seeking unless it is just ahead.
+    fn reel(&mut self, seg: &Segment, t: f64) -> Result<Reel, EncodeError> {
+        let key = seg.key();
+        let src = self.source(&key)?;
+        if !src.last_t.is_some_and(|last| t >= last - 1e-6 && t - last < 1.5) {
+            src.seek(t)?;
+        }
+        Ok(Reel { key, shown: None, due: None, ahead: None })
+    }
+
+    /// Decode a reel up to the frame showing at source time `t`, at most
+    /// `limit` frames now. True once it is there.
+    fn wind(&mut self, reel: &mut Reel, t: f64, limit: u32) -> Result<bool, EncodeError> {
+        let src = self.source(&reel.key)?;
+        let by = t + src.frame_dur * 0.5;
+        for _ in 0..limit {
+            if reel.ahead.is_none() {
+                reel.ahead = src.next()?;
+            }
+            match &reel.ahead {
+                None => return Ok(true), // the file's end: hold its last frame
+                Some((_, ft)) if *ft > by => {
+                    // The very first frame may start a little late.
+                    if reel.due.is_none() && reel.shown.is_none() {
+                        reel.due = reel.ahead.take().map(|f| f.0);
+                    }
+                    return Ok(true);
+                }
+                Some(_) => reel.due = reel.ahead.take().map(|f| f.0),
+            }
+        }
+        Ok(false)
+    }
+
+    /// The reel's picture at source time `t`.
+    fn picture(&mut self, reel: &mut Reel, t: f64, at: f64) -> Result<Option<Arc<VideoFrame>>, EncodeError> {
+        self.wind(reel, t, u32::MAX)?;
+        if let Some(f) = reel.due.take() {
+            reel.shown = Some(Arc::new(self.conv.convert(&f, at)?));
+        }
+        Ok(reel.shown.clone())
+    }
+
+    /// A reel at `t`, falling back to software decoding if the GPU fails.
+    fn reel_ready(&mut self, seg: &Segment, t: f64) -> Result<Reel, EncodeError> {
+        for attempt in 0..2 {
+            let made = self.reel(seg, t).and_then(|mut r| self.wind(&mut r, t, u32::MAX).map(|_| r));
+            match made {
+                Err(e) if attempt == 0 && self.fall_back(&seg.key(), &e) => {}
+                other => return other,
+            }
+        }
+        unreachable!("second attempt always returns")
     }
 
     /// Real-time playback. Frames are decoded a few ahead into the shared
@@ -766,8 +934,20 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
         let mut _sound = SoundGuard { cancel: cancel.clone(), out: None };
         let mut audio = audio;
         let due = |clock: Instant, at: f64| clock + Duration::from_secs_f64((at - from).max(0.0));
-        let mut seg_i = segments.iter().position(|s| s.start + s.len() > from);
+        let mut seg_i = segments.iter().position(|s| s.end() > from);
         let mut positioned = false;
+        // A transition being played: the clip it leads into and both reels.
+        let mut fading: Option<(usize, Reel, Reel)> = None;
+        // The next one's incoming clip, on its way to its first frame.
+        let mut warm: Option<(usize, Reel, bool)> = None;
+        if let Some(i) = entering(&segments, from) {
+            let (a, b) = (&segments[i - 1], &segments[i]);
+            let reels = self.reel_ready(a, a.source_time(from)).and_then(|ra| Ok((i, ra, self.reel_ready(b, b.source_time(from))?)));
+            match reels {
+                Ok(r) => fading = Some(r),
+                Err(e) => return (self.emit)(Output::Error { token, message: e.to_string() }),
+            }
+        }
         let mut last_queued = f64::NEG_INFINITY;
         let mut finished = seg_i.is_none();
 
@@ -785,7 +965,54 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
             // a 125 fps clip on a 60 Hz screen keeps every other frame (a
             // full 1/60 s gap kept every third: 42 fps) and 60 fps keeps all.
             let min_gap = (display_interval() * 0.75).max(1.0 / self.max_fps.max(1.0));
-            if !finished && self.queue.waiting(now) < LOOKAHEAD {
+            if self.queue.waiting(now) < LOOKAHEAD
+                && let Some((i, ra, rb)) = &mut fading {
+                    let i = *i;
+                    let e = segments[i].enter.expect("a transition");
+                    let (a, b) = (&segments[i - 1], &segments[i]);
+                    // As often as the livelier clip has frames, or the screen.
+                    let frame = |w: &Self, s: &Segment| w.sources.get(&s.key()).map_or(1.0 / 60.0, |x| x.frame_dur) / s.speed;
+                    let step = frame(self, a).min(frame(self, b)).max(min_gap);
+                    let mut at = if last_queued.is_finite() { (last_queued + step).max(e.start) } else { from.max(e.start) };
+                    if let Some(c) = clock {
+                        // Behind: go on from the present.
+                        let behind = now.saturating_duration_since(due(c, at)).as_secs_f64();
+                        if behind > 0.02 {
+                            at += behind;
+                        }
+                    }
+                    if at >= e.end {
+                        // The next clip plays on alone.
+                        let (_, _, rb) = fading.take().expect("fading");
+                        let Some(src) = self.sources.get_mut(&rb.key) else { return (self.emit)(Output::Ended { token }) };
+                        src.pending = rb.ahead.map(|f| f.0);
+                        seg_i = Some(i);
+                        positioned = true;
+                        continue;
+                    }
+                    let pictures = self.picture(ra, a.source_time(at), at).and_then(|pa| Ok(pa.zip(self.picture(rb, b.source_time(at), at)?)));
+                    match pictures {
+                        Ok(Some((pa, pb))) => {
+                            let c = *clock.get_or_insert_with(|| {
+                                let c = Instant::now() + Duration::from_millis(60);
+                                self.start_sound(audio.take(), &segments, from, c, &cancel, &mut _sound);
+                                c
+                            });
+                            last_queued = at;
+                            self.queue.push(due(c, at), VideoFrame::mixed(Mix { from: pa, to: pb, kind: e.kind, progress: e.progress(at) as f32 }, e.size, at));
+                        }
+                        // A clip without a single frame: skip the transition.
+                        Ok(None) => {
+                            fading = None;
+                            seg_i = Some(i);
+                            positioned = false;
+                            last_queued = last_queued.max(e.end);
+                        }
+                        Err(e) => return (self.emit)(Output::Error { token, message: e.to_string() }),
+                    }
+                    continue;
+                }
+            if fading.is_none() && !finished && self.queue.waiting(now) < LOOKAHEAD {
                 let Some(i) = seg_i else {
                     finished = true;
                     continue;
@@ -793,8 +1020,9 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
                 let seg = segments[i].clone();
                 if !positioned {
                     positioned = true;
-                    let src_from = seg.in_s + (from - seg.start).max(0.0) * seg.speed;
-                    match self.decode_at(&seg.path, src_from, from.max(seg.start), rx, next) {
+                    let begin = from.max(seg.start);
+                    let src_from = seg.in_s + (begin - seg.start) * seg.speed;
+                    match self.decode_at(&seg.key(), src_from, begin, rx, next) {
                         Ok(Some(f)) => {
                             let c = *clock.get_or_insert_with(|| {
                                 let c = Instant::now() + Duration::from_millis(60);
@@ -810,11 +1038,29 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
                     }
                     continue;
                 }
-                let decoded = match self.sources.get_mut(&seg.path).map(|s| s.next()) {
+                let decoded = match self.sources.get_mut(&seg.key()).map(|s| s.next()) {
                     Some(Ok(Some(v))) => Some(v),
                     Some(Ok(None)) | None => None,
                     Some(Err(e)) => return (self.emit)(Output::Error { token, message: e.to_string() }),
                 };
+                // Up to its end, or to the next clip's transition.
+                let turn = segments.get(i + 1).and_then(|n| n.enter).map(|e| e.start);
+                let timeline = |src_t: f64| seg.start + (src_t - seg.in_s) / seg.speed;
+                if let Some(turn) = turn
+                    && decoded.as_ref().is_none_or(|(_, t)| timeline(*t) >= turn) {
+                        let b = &segments[i + 1];
+                        // Where this clip has come to, so it needn't seek.
+                        let ra = Reel { key: seg.key(), shown: None, due: None, ahead: decoded };
+                        let ready = match warm.take().filter(|w| w.0 == i + 1) {
+                            Some((_, mut r, _)) => self.wind(&mut r, b.source_time(turn), u32::MAX).map(|_| r).or_else(|_| self.reel_ready(b, b.source_time(turn))),
+                            None => self.reel_ready(b, b.source_time(turn)),
+                        };
+                        match ready {
+                            Ok(rb) => fading = Some((i + 1, ra, rb)),
+                            Err(e) => return (self.emit)(Output::Error { token, message: e.to_string() }),
+                        }
+                        continue;
+                    }
                 let Some((raw, src_t)) = decoded.filter(|(_, t)| *t < seg.out_s) else {
                     // This clip is done; the next starts at its in point.
                     seg_i = (i + 1 < segments.len()).then_some(i + 1);
@@ -822,7 +1068,7 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
                     finished = seg_i.is_none();
                     continue;
                 };
-                let at = seg.start + (src_t - seg.in_s) / seg.speed;
+                let at = timeline(src_t);
                 if at - last_queued < min_gap - 1e-4 {
                     continue; // faster than the screen can show
                 }
@@ -839,6 +1085,32 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
                 }
                 continue;
             }
+            // Time to spare: get the next transition's incoming clip ready.
+            if let (None, Some(i), Some(c)) = (&fading, seg_i, clock)
+                && let Some(b) = segments.get(i + 1)
+                && let Some(e) = b.enter
+                && now + Duration::from_secs_f64(WARM_UP) > due(c, e.start) {
+                    let t = b.source_time(e.start);
+                    let mut w = match warm.take().filter(|w| w.0 == i + 1) {
+                        Some(w) => w,
+                        None => match self.reel(b, t) {
+                            Ok(r) => (i + 1, r, false),
+                            Err(_) => (i + 1, Reel { key: b.key(), shown: None, due: None, ahead: None }, true),
+                        },
+                    };
+                    if !w.2 {
+                        // (An error shows up again, and is handled, at the cut.)
+                        w.2 = self.wind(&mut w.1, t, WARM_STEP).unwrap_or(true);
+                        // The clip on screen stays the most recently used.
+                        let _ = self.source(&segments[i].key());
+                        warm = Some(w);
+                        if self.queue.waiting(Instant::now()) < LOOKAHEAD {
+                            continue;
+                        }
+                    } else {
+                        warm = Some(w);
+                    }
+                }
             // Everything decoded: done once the last frame has had its turn.
             if finished && self.queue.last_due().is_none_or(|d| now > d + Duration::from_secs_f64(display_interval() * 2.0)) {
                 break;

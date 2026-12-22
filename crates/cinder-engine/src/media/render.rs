@@ -11,7 +11,7 @@
 //! system has, and a crash in a filter cannot take the app down.
 
 use cinder_core::config::Container;
-use cinder_core::timeline::{atempo_chain, AudioMode, BlurQuality, ExportCodec, ExportPreset, ExportQuality, Timeline};
+use cinder_core::timeline::{atempo_chain, AudioMode, BlurQuality, ExportCodec, ExportPreset, ExportQuality, Timeline, TransitionKind, TransitionSpan};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -94,7 +94,7 @@ fn title_filters(tl: &Timeline, titles: &[Title], w: u32, h: u32, dir: &Path) ->
         let top = t.y * h as f32 - height / 2.0;
         let when = format!("enable='gte(t,{:.4})*lt(t,{:.4})'", t.at, t.end());
         if t.backing == TextBacking::Box {
-            let bw = title.lines.iter().map(|l| l.width).fold(0.0, f32::max) * size + 2.0 * TextItem::PAD_X * size;
+            let bw = title.lines.iter().map(|l| l.width).fold(TextItem::MIN_WIDTH, f32::max) * size + 2.0 * TextItem::PAD_X * size;
             // Cut to the picture: drawbox can't start outside it.
             let (x0, y0) = ((cx - bw / 2.0).max(0.0), (top - TextItem::PAD_Y * size).max(0.0));
             let (x1, y1) = ((cx + bw / 2.0).min(w as f32), (top + height + TextItem::PAD_Y * size).min(h as f32));
@@ -194,6 +194,45 @@ fn lane_chain(lane: &cinder_core::timeline::Lane, total: f64) -> String {
     f
 }
 
+/// FFmpeg's name for a transition. The viewer's shader draws the same ones.
+fn xfade_name(k: TransitionKind) -> &'static str {
+    match k {
+        TransitionKind::Crossfade => "fade",
+        TransitionKind::Black => "fadeblack",
+        TransitionKind::Slide => "slideleft",
+        TransitionKind::Wipe => "wipeleft",
+        TransitionKind::Zoom => "zoomin",
+    }
+}
+
+/// Join the clips of `run` with their transitions, picture or one lane's
+/// sound, and return the label of the result. `lane` is `v` or `a_<lane>`.
+fn join_run(g: &mut Vec<String>, run: &[usize], kind: &str, lane: &str, tl: &Timeline, spans: &[TransitionSpan], video: bool) -> String {
+    let label = |i: usize| if video { format!("[v{i}]") } else { format!("[a{i}{}]", &lane[1..]) };
+    let mut whole = label(run[0]);
+    if run.len() == 1 {
+        return whole;
+    }
+    let start = tl.start_of(run[0]);
+    for &i in &run[1..] {
+        let Some(s) = spans.iter().find(|s| s.index == i) else { continue };
+        let out = format!("[{kind}j{i}{}]", if video { "" } else { &lane[1..] });
+        let next = label(i);
+        g.push(if video {
+            format!("{whole}{next}xfade=transition={}:duration={}:offset={}{out}", xfade_name(s.kind), secs(s.len()), secs(s.start - start))
+        } else {
+            // Equal power, so two unlike sounds keep their loudness.
+            format!("{whole}{next}acrossfade=d={}:c1=qsin:c2=qsin{out}", secs(s.len()))
+        });
+        whole = out;
+    }
+    // Exactly as long as its clips, so picture and sound stay together.
+    let len: f64 = run.iter().map(|&i| tl.clips[i].duration()).sum();
+    let out = format!("[{kind}r{}{}]", run[0], if video { "" } else { &lane[1..] });
+    g.push(if video { format!("{whole}tpad=stop_mode=clone:stop_duration=0.5,trim=duration={},setpts=PTS-STARTPTS{out}", secs(len)) } else { format!("{whole}apad,atrim=duration={}{out}", secs(len)) });
+    out
+}
+
 /// Quote a path for an FFmpeg concat list.
 fn concat_quote(p: &Path) -> String {
     format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"))
@@ -254,15 +293,30 @@ pub fn plan_with(tl: &Timeline, output: &Path, burn: Option<&Burn>) -> Result<Re
     };
     let live: Vec<usize> = (0..tl.lanes.len()).filter(|k| mixed.contains(k) || separate.contains(k)).collect();
 
+    // Clips under a transition go on past their cuts, with footage that was
+    // trimmed away; where the file has none, the edge picture is held and
+    // the sound is silent.
+    let spans = tl.transitions();
+    let into = |i: usize| spans.iter().find(|s| s.index == i);
     for (i, c) in tl.clips.iter().enumerate() {
-        args.extend(["-ss".into(), secs(c.in_s).into(), "-t".into(), secs(c.out_s - c.in_s).into(), "-i".into(), c.source.clone().into_os_string()]);
-        let d = c.duration();
+        let lead = into(i).map_or(0.0, |s| s.cut - s.start);
+        let tail = into(i + 1).map_or(0.0, |s| s.end - s.cut);
+        let from = (c.in_s - lead * c.speed).max(0.0);
+        let to = (c.out_s + tail * c.speed).min(c.source_duration.max(c.out_s));
+        let (hold_before, hold_after) = ((lead - (c.in_s - from) / c.speed).max(0.0), (tail - (to - c.out_s) / c.speed).max(0.0));
+        args.extend(["-ss".into(), secs(from).into(), "-t".into(), secs(to - from).into(), "-i".into(), c.source.clone().into_os_string()]);
+        let d = c.duration() + lead + tail;
         if !audio_only {
             let mut v = format!("[{i}:v:0]setpts=(PTS-STARTPTS)/{:.6},scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1", c.speed);
             if blur && tl.export.motion_blur.quality == BlurQuality::Interpolated {
                 v.push_str(&format!(",minterpolate=fps={work_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"));
             } else {
                 v.push_str(&format!(",fps={work_fps}"));
+            }
+            if lead + tail > 0.0 {
+                // (A little more is held at the end, for files that stop a
+                // frame short of their stated length.)
+                v.push_str(&format!(",tpad=start_mode=clone:start_duration={}:stop_mode=clone:stop_duration={}", secs(hold_before), secs(hold_after + 0.5)));
             }
             v.push_str(&format!(",trim=duration={},format=yuv420p[v{i}]", secs(d)));
             g.push(v);
@@ -271,8 +325,11 @@ pub fn plan_with(tl: &Timeline, output: &Path, burn: Option<&Burn>) -> Result<Re
             if (k as u32) < c.audio_tracks {
                 let tempo: Vec<String> = atempo_chain(c.speed).iter().map(|t| format!("atempo={t:.6}")).collect();
                 g.push(format!(
-                    "[{i}:a:{k}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS,{},apad,atrim=duration={}[a{i}_{k}]",
+                    "[{i}:a:{k}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS,{}{},apad,atrim=duration={}[a{i}_{k}]",
                     tempo.join(","),
+                    // (`apad` after `atempo` and `adelay` loses the delay unless the
+                    // samples are counted afresh.)
+                    if hold_before > 0.0005 { format!(",adelay={:.0}:all=1,asetpts=N/SR/TB", hold_before * 1000.0) } else { String::new() },
                     secs(d)
                 ));
             } else {
@@ -283,20 +340,28 @@ pub fn plan_with(tl: &Timeline, output: &Path, burn: Option<&Burn>) -> Result<Re
 
     let has_video = !audio_only;
     if has_video || !live.is_empty() {
-        let mut pads = String::new();
+        // Clips joined by transitions become one piece each run.
+        let mut pieces: Vec<Vec<usize>> = Vec::new();
         for i in 0..tl.clips.len() {
+            match pieces.last_mut() {
+                Some(run) if into(i).is_some() => run.push(i),
+                _ => pieces.push(vec![i]),
+            }
+        }
+        let mut pads = String::new();
+        for run in &pieces {
             if has_video {
-                pads.push_str(&format!("[v{i}]"));
+                pads.push_str(&join_run(&mut g, run, "v", "v", tl, &spans, true));
             }
             for &k in &live {
-                pads.push_str(&format!("[a{i}_{k}]"));
+                pads.push_str(&join_run(&mut g, run, "a", &format!("a_{k}"), tl, &spans, false));
             }
         }
         let mut outs = if has_video { String::from("[vcat]") } else { String::new() };
         for &k in &live {
             outs.push_str(&format!("[acat{k}]"));
         }
-        g.push(format!("{pads}concat=n={}:v={}:a={}{outs}", tl.clips.len(), has_video as u8, live.len()));
+        g.push(format!("{pads}concat=n={}:v={}:a={}{outs}", pieces.len(), has_video as u8, live.len()));
     }
 
     // The keystroke overlay, as a subtitle script over the finished picture.
@@ -327,7 +392,8 @@ pub fn plan_with(tl: &Timeline, output: &Path, burn: Option<&Burn>) -> Result<Re
         _ => Default::default(),
     };
     if let Some((path, _)) = &ass_file {
-        over.push(format!("ass=filename={}", filter_quote(path)));
+        // Under the texts, as in the viewer.
+        over.insert(0, format!("ass=filename={}", filter_quote(path)));
     }
     let vout = if over.is_empty() { "[vout]" } else { "[vfin]" };
     if has_video {

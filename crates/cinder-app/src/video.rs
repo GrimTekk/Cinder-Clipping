@@ -20,6 +20,7 @@
 //!   the first frame in which it is not drawn, so a tab that isn't showing
 //!   holds no GPU memory.
 
+use cinder_core::timeline::TransitionKind;
 use cinder_engine::media::frame::{Layout, Matrix, Transfer, VideoFrame, Yuv};
 use iced::mouse;
 use iced::widget::shader::{self, Viewport};
@@ -34,6 +35,8 @@ pub enum Surface {
     #[allow(dead_code)]
     HomePreview,
     EditorViewer,
+    /// The incoming clip's picture during a transition in the Editor.
+    EditorIncoming,
     ClipViewer,
 }
 
@@ -85,6 +88,9 @@ struct Slot {
 pub struct Pipeline {
     bgrx: wgpu::RenderPipeline,
     yuv: wgpu::RenderPipeline,
+    mix: wgpu::RenderPipeline,
+    mix_params: wgpu::Buffer,
+    mix_bind: wgpu::BindGroup,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// Stand-in second plane for single-plane (BGRx) frames.
@@ -285,7 +291,7 @@ fn bt2020_to_709(c: vec3<f32>) -> vec3<f32> {
 // Light relative to SDR white (1.0 = 203 nits) to SDR: below 80 % it passes
 // unchanged, above it an extended Reinhard shoulder on the largest channel
 // takes the peak to white, keeping hues. The same curve as media::color.
-fn tone_map(l: vec3<f32>) -> vec3<f32> {
+fn tone_map(l: vec3<f32>, white2: f32) -> vec3<f32> {
     let knee = 0.8;
     let c = max(l, vec3<f32>(0.0));
     let m = max(c.r, max(c.g, c.b));
@@ -293,18 +299,17 @@ fn tone_map(l: vec3<f32>) -> vec3<f32> {
         return c;
     }
     let x = (m - knee) / (1.0 - knee);
-    let s = knee + (1.0 - knee) * min(x * (1.0 + x / params.white2) / (1.0 + x), 1.0);
+    let s = knee + (1.0 - knee) * min(x * (1.0 + x / white2) / (1.0 + x), 1.0);
     return c * (s / m);
 }
 
-fn yuv_to_rgb(y: f32, u: f32, v: f32) -> vec3<f32> {
-    let k = params.coef;
+fn yuv_to_rgb(k: vec4<f32>, y: f32, u: f32, v: f32) -> vec3<f32> {
     return vec3<f32>(y + k.x * v, y - k.y * u - k.z * v, y + k.w * u);
 }
 
 // Video RGB to the screen's (gamma-encoded BT.709 / sRGB).
-fn to_screen(rgb: vec3<f32>) -> vec3<f32> {
-    let flags = params.flags;
+fn to_screen(k: Params, rgb: vec3<f32>) -> vec3<f32> {
+    let flags = k.flags;
     if ((flags & (PQ | HLG)) != 0u) {
         var nits: vec3<f32>;
         if ((flags & PQ) != 0u) {
@@ -316,7 +321,7 @@ fn to_screen(rgb: vec3<f32>) -> vec3<f32> {
         if ((flags & WIDE_GAMUT) != 0u) {
             l = bt2020_to_709(l);
         }
-        return to_srgb(clamp(tone_map(l), vec3<f32>(0.0), vec3<f32>(1.0)));
+        return to_srgb(clamp(tone_map(l, k.white2), vec3<f32>(0.0), vec3<f32>(1.0)));
     }
     if ((flags & WIDE_GAMUT) != 0u) {
         // BT.2020 SDR: into light, into the smaller gamut, and back.
@@ -332,27 +337,113 @@ fn fs_bgrx(in: VsOut) -> @location(0) vec4<f32> {
     return finish(plane(plane0, in.uv, d).rgb);
 }
 
-@fragment
-fn fs_yuv(in: VsOut) -> @location(0) vec4<f32> {
-    let d = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
-    let ys = plane(plane0, in.uv, d);
-    let cs = plane(plane1, in.uv + params.chroma_shift, d);
+// The screen colour of a decoded picture described by `k`.
+fn decoded(k: Params, luma: texture_2d<f32>, chroma: texture_2d<f32>, uv: vec2<f32>, d: vec4<f32>) -> vec3<f32> {
+    let ys = plane(luma, uv, d);
+    let cs = plane(chroma, uv + k.chroma_shift, d);
     var y: f32;
     var u: f32;
     var v: f32;
-    if ((params.flags & PACKED16) != 0u) {
+    if ((k.flags & PACKED16) != 0u) {
         // Low byte, high byte: (lo * 255 + hi * 255 * 256) / 65535.
-        let k = vec2<f32>(255.0, 65280.0) / 65535.0;
-        y = dot(ys.rg, k);
-        u = dot(cs.rg, k);
-        v = dot(cs.ba, k);
+        let w = vec2<f32>(255.0, 65280.0) / 65535.0;
+        y = dot(ys.rg, w);
+        u = dot(cs.rg, w);
+        v = dot(cs.ba, w);
     } else {
         y = ys.r;
         u = cs.r;
         v = cs.g;
     }
-    let r = params.range;
-    return finish(to_screen(yuv_to_rgb((y - r.x) * r.y, (u - r.z) * r.w, (v - r.z) * r.w)));
+    let r = k.range;
+    return to_screen(k, yuv_to_rgb(k.coef, (y - r.x) * r.y, (u - r.z) * r.w, (v - r.z) * r.w));
+}
+
+@fragment
+fn fs_yuv(in: VsOut) -> @location(0) vec4<f32> {
+    let d = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
+    return finish(decoded(params, plane0, plane1, in.uv, d));
+}
+
+// ---- transitions between two pictures ----------------------------------------
+// The same sums as FFmpeg's `xfade`, which exports use.
+
+struct Mix {
+    kind: u32,
+    // 0 is all of the first picture, 1 all of the second.
+    progress: f32,
+    // The exported picture's size: FFmpeg moves pictures by whole pixels.
+    size: vec2<f32>,
+    // How much of the frame each picture fills.
+    fit_a: vec2<f32>,
+    fit_b: vec2<f32>,
+};
+
+@group(1) @binding(0) var<uniform> params_b: Params;
+@group(1) @binding(1) var plane0_b: texture_2d<f32>;
+@group(1) @binding(2) var plane1_b: texture_2d<f32>;
+@group(2) @binding(0) var<uniform> mixing: Mix;
+
+fn inside(p: vec2<f32>) -> bool {
+    return all(p >= vec2<f32>(0.0)) && all(p <= vec2<f32>(1.0));
+}
+
+fn first_at(uv: vec2<f32>, d: vec4<f32>) -> vec3<f32> {
+    let p = (uv - 0.5) / mixing.fit_a + 0.5;
+    if (!inside(p)) {
+        return vec3<f32>(0.0);
+    }
+    return decoded(params, plane0, plane1, p, d / mixing.fit_a.xyxy);
+}
+
+fn second_at(uv: vec2<f32>, d: vec4<f32>) -> vec3<f32> {
+    let p = (uv - 0.5) / mixing.fit_b + 0.5;
+    if (!inside(p)) {
+        return vec3<f32>(0.0);
+    }
+    return decoded(params_b, plane0_b, plane1_b, p, d / mixing.fit_b.xyxy);
+}
+
+@fragment
+fn fs_mix(in: VsOut) -> @location(0) vec4<f32> {
+    let d = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
+    let uv = in.uv;
+    // What is left of the first picture.
+    let left = 1.0 - mixing.progress;
+    switch mixing.kind {
+        case 1u: {
+            // To black and back. FFmpeg's black is luma 0, a little under
+            // video black (16 of 16 to 235), so it is here too.
+            let black = vec3<f32>(-16.0 / 219.0);
+            let a = mix(black, first_at(uv, d), smoothstep(0.8, 1.0, left));
+            let b = mix(second_at(uv, d), black, smoothstep(0.2, 1.0, left));
+            return finish(mix(b, a, left));
+        }
+        case 2u: {
+            // The second pushes the first out to the left.
+            let x = uv.x - floor(left * mixing.size.x) / mixing.size.x;
+            if (x >= 0.0) {
+                return finish(second_at(vec2<f32>(x, uv.y), d));
+            }
+            return finish(first_at(vec2<f32>(x + 1.0, uv.y), d));
+        }
+        case 3u: {
+            if (uv.x > (floor(left * mixing.size.x) + 1.0) / mixing.size.x) {
+                return finish(second_at(uv, d));
+            }
+            return finish(first_at(uv, d));
+        }
+        case 4u: {
+            let zoom = smoothstep(0.5, 1.0, left);
+            // One pixel fills the picture at the closest: the same one.
+            let at = (ceil(((uv - 0.5) * zoom + 0.5) * (mixing.size - 1.0)) + 0.5) / mixing.size;
+            let a = first_at(at, d * zoom);
+            return finish(mix(second_at(uv, d), a, smoothstep(0.0, 0.5, left)));
+        }
+        default: {
+            return finish(mix(second_at(uv, d), first_at(uv, d), left));
+        }
+    }
 }
 "#;
 
@@ -379,11 +470,33 @@ impl shader::Pipeline for Pipeline {
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             ],
         });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("cinder video"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
-        let make = |fs: &str| {
+        let mix_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cinder transition"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let mix_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cinder transition"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mix_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cinder transition"),
+            layout: &mix_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: mix_params.as_entire_binding() }],
+        });
+        let laid_out = |groups: &[&wgpu::BindGroupLayout]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("cinder video"), bind_group_layouts: groups, push_constant_ranges: &[] });
+        let pl = laid_out(&[&layout]);
+        let pl_mix = laid_out(&[&layout, &layout, &mix_layout]);
+        let make = |fs: &str, pl: &wgpu::PipelineLayout| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("cinder video"),
-                layout: Some(&pl),
+                layout: Some(pl),
                 vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
@@ -423,8 +536,11 @@ impl shader::Pipeline for Pipeline {
             wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
         Self {
-            bgrx: make("fs_bgrx"),
-            yuv: make("fs_yuv"),
+            bgrx: make("fs_bgrx", &pl),
+            yuv: make("fs_yuv", &pl),
+            mix: make("fs_mix", &pl_mix),
+            mix_params,
+            mix_bind,
             layout,
             sampler,
             blank: blank_tex.create_view(&Default::default()),
@@ -567,16 +683,14 @@ impl Pipeline {
     }
 }
 
-impl shader::Primitive for Primitive {
-    type Pipeline = Pipeline;
-
-    fn prepare(&self, pipeline: &mut Pipeline, device: &wgpu::Device, queue: &wgpu::Queue, bounds: &Rectangle, _viewport: &Viewport) {
-        let f = &*self.frame;
+impl Pipeline {
+    /// Put a picture in its surface's textures, unless it is there already.
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, which: Surface, f: &VideoFrame, scale: [f32; 2]) {
         if f.width == 0 || f.height == 0 || f.planes.is_empty() {
             return;
         }
-        let srgb = pipeline.srgb_target;
-        let slot = pipeline.slot_for(device, self.which, f);
+        let srgb = self.srgb_target;
+        let slot = self.slot_for(device, which, f);
         slot.used = true;
         if slot.frame_id != f.id {
             for (i, (tex, (_, w, h, bpp))) in slot.planes.iter().zip(planes_of(f.layout, f.width, f.height)).enumerate() {
@@ -593,17 +707,59 @@ impl shader::Primitive for Primitive {
             }
             slot.frame_id = f.id;
         }
-        let scale = fit_scale(f.width, f.height, bounds);
         queue.write_buffer(&slot.uniform, 0, &params(f, scale, srgb));
         slot.scale = scale;
+    }
+}
+
+impl shader::Primitive for Primitive {
+    type Pipeline = Pipeline;
+
+    fn prepare(&self, pipeline: &mut Pipeline, device: &wgpu::Device, queue: &wgpu::Queue, bounds: &Rectangle, _viewport: &Viewport) {
+        let f = &*self.frame;
+        if f.width == 0 || f.height == 0 {
+            return;
+        }
+        let scale = fit_scale(f.width, f.height, bounds);
+        let Some(m) = &f.mix else {
+            pipeline.upload(device, queue, self.which, f, scale);
+            return;
+        };
+        // The exported picture's shape, with both clips fitted into it.
+        let shape = Rectangle { width: f.width as f32, height: f.height as f32, ..Rectangle::default() };
+        pipeline.upload(device, queue, self.which, &m.from, scale);
+        pipeline.upload(device, queue, Surface::EditorIncoming, &m.to, scale);
+        let mut b = [0u8; 32];
+        let kind: u32 = match m.kind {
+            TransitionKind::Crossfade => 0,
+            TransitionKind::Black => 1,
+            TransitionKind::Slide => 2,
+            TransitionKind::Wipe => 3,
+            TransitionKind::Zoom => 4,
+        };
+        b[0..4].copy_from_slice(&kind.to_le_bytes());
+        b[4..8].copy_from_slice(&m.progress.to_le_bytes());
+        b[8..12].copy_from_slice(&(f.width as f32).to_le_bytes());
+        b[12..16].copy_from_slice(&(f.height as f32).to_le_bytes());
+        for (i, v) in fit_scale(m.from.width, m.from.height, &shape).into_iter().chain(fit_scale(m.to.width, m.to.height, &shape)).enumerate() {
+            b[16 + i * 4..20 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        queue.write_buffer(&pipeline.mix_params, 0, &b);
     }
 
     fn draw(&self, pipeline: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
         let Some(slot) = pipeline.slots.get(&self.which) else { return true };
-        pass.set_pipeline(match slot.layout {
-            Layout::Bgrx => &pipeline.bgrx,
-            Layout::Nv12(_) | Layout::P010(_) => &pipeline.yuv,
-        });
+        if self.frame.mix.is_some() {
+            let Some(to) = pipeline.slots.get(&Surface::EditorIncoming) else { return true };
+            pass.set_pipeline(&pipeline.mix);
+            pass.set_bind_group(1, &to.bind, &[]);
+            pass.set_bind_group(2, &pipeline.mix_bind, &[]);
+        } else {
+            pass.set_pipeline(match slot.layout {
+                Layout::Bgrx => &pipeline.bgrx,
+                Layout::Nv12(_) | Layout::P010(_) => &pipeline.yuv,
+            });
+        }
         pass.set_bind_group(0, &slot.bind, &[]);
         pass.draw(0..4, 0..1);
         true
@@ -630,13 +786,13 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
             .validate(&module)
             .unwrap_or_else(|e| panic!("{e:?}"));
-        for entry in ["vs", "fs_bgrx", "fs_yuv"] {
+        for entry in ["vs", "fs_bgrx", "fs_yuv", "fs_mix"] {
             assert!(module.entry_points.iter().any(|e| e.name == entry), "missing {entry}");
         }
     }
 
     fn copy(f: &VideoFrame) -> VideoFrame {
-        VideoFrame { id: VideoFrame::next_id(), width: f.width, height: f.height, layout: f.layout, planes: f.planes.clone(), strides: f.strides.clone(), at: f.at }
+        VideoFrame { id: VideoFrame::next_id(), width: f.width, height: f.height, layout: f.layout, planes: f.planes.clone(), strides: f.strides.clone(), at: f.at, mix: None }
     }
 
     /// Render frames through the real pipeline on whatever Vulkan/GL device
@@ -664,6 +820,7 @@ mod tests {
             planes: vec![FrameBuf::owned(vec![63; (w * h) as usize]), FrameBuf::owned([102u8, 240].repeat((w * h / 4) as usize))],
             strides: vec![w as usize, w as usize],
             at: 0.0,
+            mix: None,
         };
         let bgrx = VideoFrame {
             id: 2,
@@ -673,6 +830,7 @@ mod tests {
             planes: vec![FrameBuf::owned([10u8, 200, 50, 0].repeat((w * h) as usize))],
             strides: vec![(w * 4) as usize],
             at: 0.0,
+            mix: None,
         };
         // 10-bit (P010: 16-bit words, value in the top bits) from 10-bit codes.
         let p010 = |id: u64, yuv: Yuv, y: u16, u: u16, v: u16| {
@@ -686,6 +844,7 @@ mod tests {
                 planes: vec![FrameBuf::owned(yw.repeat((w * h) as usize)), FrameBuf::owned([uw, vw].concat().repeat((w * h / 4) as usize))],
                 strides: vec![(w * 2) as usize, (w * 2) as usize],
                 at: 0.0,
+            mix: None,
             }
         };
         // The same red in 10 bits: every code times four.
@@ -794,7 +953,7 @@ mod tests {
                 px.extend_from_slice(&[v, v, v, 0]);
             }
         }
-        let frame = VideoFrame { id: 9, width: sw, height: sh, layout: Layout::Bgrx, planes: vec![FrameBuf::owned(px)], strides: vec![(sw * 4) as usize], at: 0.0 };
+        let frame = VideoFrame { id: 9, width: sw, height: sh, layout: Layout::Bgrx, planes: vec![FrameBuf::owned(px)], strides: vec![(sw * 4) as usize], at: 0.0, mix: None };
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut pipeline = Pipeline::new(&device, &queue, format);
         let prim = Primitive { which: Surface::EditorViewer, frame: Arc::new(frame) };

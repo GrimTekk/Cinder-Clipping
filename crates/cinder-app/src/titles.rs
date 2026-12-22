@@ -14,7 +14,9 @@ use iced::advanced::text::{Paragraph as _, Shaping, Text, Wrapping};
 use iced::font::Weight;
 use iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Path, Stroke};
 use iced::{mouse, Color, Font, Length, Pixels, Point, Rectangle, Renderer, Size, Theme};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Pixels within which a dragged text snaps to the middle or the margins.
@@ -76,6 +78,11 @@ fn draws(face: &ttf_parser::Face, c: char) -> bool {
     c.is_whitespace() || face.glyph_index(c).is_some_and(|g| face.outline_glyph(g, &mut Nothing).is_some())
 }
 
+/// Joiners and variation marks: nothing to see on their own.
+fn unseen(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200d}' | '\u{fe00}'..='\u{fe0f}')
+}
+
 /// The font to draw a line with in exports, and the letters no font has a
 /// shape for, which are left out. (The preview picks fonts letter by letter;
 /// FFmpeg takes one for the line.)
@@ -83,51 +90,75 @@ fn export_font(line: &str, w: TextWeight) -> (TitleFont, Vec<char>) {
     let (name, bytes) = file(w);
     let own = TitleFont::Own(name, bytes);
     let Ok(face) = ttf_parser::Face::parse(bytes, 0) else { return (own, Vec::new()) };
-    let lacks: Vec<char> = line.chars().filter(|c| !draws(&face, *c)).collect();
-    if lacks.is_empty() {
-        return (own, lacks);
+    let mut lacks: Vec<char> = line.chars().filter(|c| !unseen(*c) && !draws(&face, *c)).collect();
+    lacks.sort_unstable();
+    lacks.dedup();
+    // Emoji are pictures in practically every font: not worth a search.
+    let (emoji, wanted): (Vec<char>, Vec<char>) = lacks.into_iter().partition(|c| matches!(*c as u32, 0x1F000..=0x1FAFF));
+    if wanted.is_empty() {
+        return (own, emoji);
     }
-    let mut fonts = font_system().write().expect("font system");
-    let db = fonts.raw().db();
-    let want = font(w);
-    let want = match want.weight {
-        Weight::Normal => 400i32,
+    // Looking through every installed font takes a while, so once per set of
+    // letters.
+    type Found = HashMap<(Vec<char>, u16), (Option<PathBuf>, Vec<char>)>;
+    static FOUND: Mutex<Option<Found>> = Mutex::new(None);
+    let want = font(w).weight;
+    let want = match want {
+        Weight::Normal => 400u16,
         Weight::Semibold => 600,
         _ => 700,
     };
+    let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+    let (path, mut lacks) = found.get_or_insert_default().entry((wanted, want)).or_insert_with_key(|(wanted, _)| installed_font(wanted, want)).clone();
+    lacks.extend(emoji);
+    (path.map_or(own, TitleFont::File), lacks)
+}
+
+/// The installed font that draws the most of `wanted` (and plain letters),
+/// and what it still lacks.
+fn installed_font(wanted: &[char], weight: u16) -> (Option<PathBuf>, Vec<char>) {
+    let mut fonts = font_system().write().expect("font system");
+    let db = fonts.raw().db();
     let mut faces: Vec<_> = db
         .faces()
         .filter_map(|f| match &f.source {
-            fontdb::Source::File(p) | fontdb::Source::SharedFile(p, _) if f.index == 0 && f.style == fontdb::Style::Normal && !f.monospaced => Some((f, p.clone())),
+            fontdb::Source::File(p) | fontdb::Source::SharedFile(p, _) if f.index == 0 && f.style == fontdb::Style::Normal && f.stretch == fontdb::Stretch::Normal && !f.monospaced => Some((f, p.clone())),
             _ => None,
         })
         .collect();
     // Plain sans fonts first, then the nearest weight.
-    faces.sort_by_key(|(f, _)| (!f.families.iter().any(|(n, _)| n.contains("Sans")), (f.weight.0 as i32 - want).abs()));
-    let mut best: Option<(Vec<char>, PathBuf)> = None;
+    faces.sort_by_key(|(f, _)| (!f.families.iter().any(|(n, _)| n.contains("Sans")), f.weight.0.abs_diff(weight)));
+    let mut best: (Option<PathBuf>, Vec<char>) = (None, wanted.to_vec());
     for (f, path) in faces {
-        let still = db.with_face_data(f.id, |data, i| ttf_parser::Face::parse(data, i).map(|face| line.chars().filter(|c| !draws(&face, *c)).collect::<Vec<char>>()).ok()).flatten();
-        if let Some(still) = still
-            && still.len() < best.as_ref().map_or(lacks.len(), |b| b.0.len()) {
-                let all = still.is_empty();
-                best = Some((still, path));
-                if all {
-                    break;
-                }
+        let still = db
+            .with_face_data(f.id, |data, i| {
+                let face = ttf_parser::Face::parse(data, i).ok()?;
+                "Az09".chars().all(|c| draws(&face, c)).then(|| wanted.iter().copied().filter(|c| !draws(&face, *c)).collect::<Vec<char>>())
+            })
+            .flatten();
+        if let Some(still) = still.filter(|s| s.len() < best.1.len()) {
+            best = (Some(path), still);
+            if best.1.is_empty() {
+                break;
             }
+        }
     }
-    match best {
-        Some((still, path)) => (TitleFont::File(path), still),
-        None => (own, lacks),
-    }
+    best
+}
+
+/// Width of a line set in a font file, in letter sizes.
+fn width_in(path: &std::path::Path, line: &str) -> Option<f32> {
+    let data = std::fs::read(path).ok()?;
+    let face = ttf_parser::Face::parse(&data, 0).ok()?;
+    let sum: u32 = line.chars().filter_map(|c| face.glyph_hor_advance(face.glyph_index(c)?)).map(u32::from).sum();
+    Some(sum as f32 / face.units_per_em() as f32)
 }
 
 /// Letters of `t` that exports can't draw (colour emoji, mostly).
 pub fn undrawable(t: &TextItem) -> String {
     let mut out = String::new();
     for c in t.lines().into_iter().flat_map(|l| export_font(l, t.weight).1) {
-        // Joiners and variation marks mean nothing alone.
-        if !out.contains(c) && !matches!(c, '\u{200d}' | '\u{fe00}'..='\u{fe0f}') {
+        if !out.contains(c) {
             out.push(c);
         }
     }
@@ -144,8 +175,12 @@ pub fn for_export(tl: &Timeline) -> Vec<Title> {
                 .into_iter()
                 .map(|l| {
                     let (font, lacks) = export_font(l, t.weight);
-                    let text: String = l.chars().filter(|c| !lacks.contains(c)).collect();
-                    TitleLine { width: width(&text, t.weight), text, font }
+                    let text: String = l.chars().filter(|c| !lacks.contains(c) && !unseen(*c)).collect();
+                    let set = match &font {
+                        TitleFont::File(p) => width_in(p, &text),
+                        TitleFont::Own(..) => None,
+                    };
+                    TitleLine { width: set.unwrap_or_else(|| width(&text, t.weight)), text, font }
                 })
                 .collect(),
         })
@@ -161,7 +196,7 @@ fn color(rgb: u32) -> Color {
 fn block(t: &TextItem, pic: Rectangle) -> Rectangle {
     let size = t.size * pic.height;
     let lines = t.lines();
-    let w = lines.iter().map(|l| width(l, t.weight)).fold(0.4, f32::max) * size;
+    let w = lines.iter().map(|l| width(l, t.weight)).fold(TextItem::MIN_WIDTH, f32::max) * size;
     let h = lines.len() as f32 * TextItem::LINE * size;
     Rectangle { x: pic.x + t.x * pic.width - w / 2.0, y: pic.y + t.y * pic.height - h / 2.0, width: w, height: h }
 }

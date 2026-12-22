@@ -183,6 +183,18 @@ pub struct VideoFrame {
     pub strides: Vec<usize>,
     /// Timeline or capture time of this frame, in seconds.
     pub at: f64,
+    /// Two pictures part way through a transition, instead of `planes`.
+    pub mix: Option<Mix>,
+}
+
+/// A moment of a transition between two clips.
+#[derive(Debug, Clone)]
+pub struct Mix {
+    pub from: Arc<VideoFrame>,
+    pub to: Arc<VideoFrame>,
+    pub kind: cinder_core::timeline::TransitionKind,
+    /// 0 is all `from`, 1 all `to`.
+    pub progress: f32,
 }
 
 impl std::fmt::Debug for VideoFrame {
@@ -197,9 +209,14 @@ impl VideoFrame {
         NEXT.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Two pictures in one of `size` (the exported picture's shape).
+    pub fn mixed(mix: Mix, size: (u32, u32), at: f64) -> Self {
+        Self { id: Self::next_id(), width: size.0, height: size.1, layout: mix.from.layout, planes: Vec::new(), strides: Vec::new(), at, mix: Some(mix) }
+    }
+
     /// Bytes held by the planes.
     pub fn bytes(&self) -> usize {
-        self.planes.iter().map(|p| p.len()).sum()
+        self.planes.iter().map(|p| p.len()).sum::<usize>() + self.mix.as_ref().map_or(0, |m| m.from.bytes() + m.to.bytes())
     }
 }
 

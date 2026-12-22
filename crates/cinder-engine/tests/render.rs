@@ -176,3 +176,65 @@ fn renders_a_timeline() {
     assert!(!out.exists());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Transitions keep the length, cross the sound over at a steady loudness,
+/// and hold the edge where a clip has nothing left.
+#[test]
+fn transitions_keep_time_and_loudness() {
+    use cinder_core::timeline::TransitionKind;
+    use cinder_engine::media::preview_audio::{AudioPlan, TimelineMixer};
+    use std::sync::Arc;
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        eprintln!("ffmpeg not installed, skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("cinder-transitions-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (dir.join("a.mkv"), dir.join("b.mkv"));
+    for (f, hz) in [(&a, 440), (&b, 1130)] {
+        make(f, &["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60:duration=4", "-f", "lavfi", "-i", &format!("sine=frequency={hz}:duration=4"), "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le"]);
+    }
+    let mut tl = Timeline::default();
+    let first = tl.add_clip(a.clone(), 4.0, 320, 180, 60.0, 1);
+    let second = tl.add_clip(b.clone(), 4.0, 320, 180, 60.0, 1);
+    let third = tl.add_clip(a, 4.0, 320, 180, 60.0, 1);
+    tl.set_out(first, 2.0);
+    tl.set_in(second, 1.0);
+    tl.set_out(second, 3.0);
+    tl.set_speed(third, 2.0); // 2 s, from its file's very start: held, and silent, before it
+    for (i, kind) in [(1, TransitionKind::Crossfade), (2, TransitionKind::Slide)] {
+        let t = tl.add_transition(i, kind).unwrap();
+        tl.set_transition(t, 0.4, 0.4);
+    }
+    tl.export.container = Container::Mkv;
+    tl.export.audio = AudioMode::Mix;
+    let out = dir.join("out.mkv");
+    let plan = render::plan(&tl, &out).unwrap();
+    render::run(&plan, |_| {}, &AtomicBool::new(false)).unwrap_or_else(|e| panic!("{e}\n{}", plan.graph));
+    let info = thumbs::info(&out).unwrap();
+    assert!((tl.duration() - 6.0).abs() < 1e-9 && (info.duration - 6.0).abs() < 0.05, "{}", info.duration);
+
+    let pcm = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&out).args(["-f", "f32le", "-ac", "2", "-ar", "48000", "-"]).output().unwrap().stdout;
+    let export: Vec<f32> = pcm.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    let mut mixer = TimelineMixer::new(Arc::new(AudioPlan::of(&tl, 1.0)), Arc::new(player::segments(&tl)), 0.0);
+    let preview: Vec<f32> = std::iter::from_fn(|| mixer.next_block()).flatten().collect();
+    assert!((preview.len() as f64 / 96000.0 - 6.0).abs() < 0.01);
+    let loud = |v: &[f32], t: f64| {
+        let w = &v[(t * 48000.0) as usize * 2..((t + 0.1) * 48000.0) as usize * 2];
+        (w.iter().map(|x| x * x).sum::<f32>() / w.len() as f32).sqrt()
+    };
+    let plain = loud(&export, 1.0);
+    for t in [1.65, 1.95, 2.25, 3.0, 5.0] {
+        let (e, p) = (loud(&export, t), loud(&preview, t));
+        assert!((e / plain - 1.0).abs() < 0.08, "the export at {t}: {e} against {plain}");
+        assert!((p / e - 1.0).abs() < 0.08, "the preview at {t}: {p} against {e}");
+    }
+    // The third clip has no sound before its start; the second fades out.
+    let (e, p) = (loud(&export, 3.85), loud(&preview, 3.85));
+    assert!(e < plain * 0.95 && (p / e - 1.0).abs() < 0.1, "{p} {e}");
+    // Started in the middle of one, the preview has both sounds too.
+    let mut mid = TimelineMixer::new(Arc::new(AudioPlan::of(&tl, 1.0)), Arc::new(player::segments(&tl)), 1.95);
+    let late: Vec<f32> = std::iter::from_fn(|| mid.next_block()).take(12).flatten().collect();
+    assert!((loud(&late, 0.0) / plain - 1.0).abs() < 0.1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

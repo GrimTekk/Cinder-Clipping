@@ -108,8 +108,9 @@ impl Stage {
         let theme = self.app.theme(iced::window::Id::unique());
         let at = mouse::Cursor::Available(Point::new(-1.0, -1.0));
         let mut ui = UserInterface::build(self.app.view(iced::window::Id::unique()), self.size, self.cache.take().unwrap(), &mut self.renderer);
-        let redraw = Event::Window(iced::window::Event::RedrawRequested(Instant::now() + Duration::from_secs(3)));
-        let _ = ui.update(&[redraw], at, &mut self.renderer, &mut clipboard::Null, &mut Vec::new());
+        // One to start the animations, one after they end.
+        let redraw = [0, 3].map(|s| Event::Window(iced::window::Event::RedrawRequested(Instant::now() + Duration::from_secs(s))));
+        let _ = ui.update(&redraw, at, &mut self.renderer, &mut clipboard::Null, &mut Vec::new());
         ui.draw(&mut self.renderer, &theme, &Style { text_color: self.app.skin.text }, at);
         self.cache = Some(ui.into_cache());
         let size = Size::new(self.size.width as u32, self.size.height as u32);
@@ -274,6 +275,26 @@ fn qa_screens_text() {
     s.send(Message::Ed(EdMsg::Undo));
     assert!(s.app.editor.timeline.texts.is_empty() && s.app.editor.typing.is_none());
 
+    // A slider that first snaps to where it was still gets its own step.
+    let (tl, steps) = (s.app.editor.timeline.clone(), s.app.editor.can_undo());
+    for p in [0.01, 0.03, 0.2, 0.5] {
+        s.send(Message::Ed(EdMsg::LanePan(0, p)));
+    }
+    assert_eq!(s.app.editor.timeline.lanes[0].pan, 0.5);
+    s.send(Message::Ed(EdMsg::Undo));
+    assert!(s.app.editor.timeline == tl && s.app.editor.can_undo() == steps);
+    // Words ending in an empty line stay in step with their field.
+    s.key("t", Modifiers::empty());
+    let id = s.app.editor.selected.unwrap();
+    let edit = |s: &mut Stage, e| s.send(Message::Ed(EdMsg::Typed(iced::widget::text_editor::Action::Edit(e))));
+    edit(&mut s, iced::widget::text_editor::Edit::Insert('G'));
+    edit(&mut s, iced::widget::text_editor::Edit::Enter);
+    edit(&mut s, iced::widget::text_editor::Edit::Enter);
+    s.send(Message::Ed(EdMsg::Select(None)));
+    s.send(Message::Ed(EdMsg::EditText(id)));
+    edit(&mut s, iced::widget::text_editor::Edit::Insert('W'));
+    assert_eq!(s.app.editor.timeline.text(id).unwrap().text, "W", "the words were selected, so typing replaced them");
+
     // The exporter against the viewer, on a black clip.
     let black = s.out.join("black.mkv");
     let ok = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "color=black:s=1280x720:r=30:d=1", "-c:v", "libx264"]).arg(&black).status().unwrap();
@@ -286,7 +307,7 @@ fn qa_screens_text() {
         TextItem { id: 92, text: "Shadow, Größe".into(), x: 0.72, y: 0.2, size: 0.07, backing: TextBacking::Shadow, weight: TextWeight::SemiBold, color: 0xFFD84D, ..base.clone() },
         TextItem { id: 93, text: "Two lines\nin a box: 100%".into(), x: 0.3, y: 0.6, size: 0.09, backing: TextBacking::Box, weight: TextWeight::Regular, ..base.clone() },
         TextItem { id: 94, text: "It's 'plain' \\ %{n}".into(), x: 0.75, y: 0.6, size: 0.05, backing: TextBacking::None, color: 0x4DA3FF, ..base.clone() },
-        TextItem { id: 95, text: "日本語".into(), x: 0.75, y: 0.85, size: 0.08, backing: TextBacking::None, ..base },
+        TextItem { id: 95, text: "GG 日本語".into(), x: 0.75, y: 0.85, size: 0.08, backing: TextBacking::None, ..base },
     ];
     s.app.editor.timeline = tl;
     s.app.editor.playhead = 0.5;
@@ -317,4 +338,78 @@ fn qa_screens_text() {
         let far = [(a.0, b.0), (a.1, b.1), (a.2, b.2), (a.3, b.3)].into_iter().map(|(p, q)| p.abs_diff(q)).max().unwrap();
         assert!(far <= if name == "japanese" { 12 } else { 3 }, "{name} is {far} px off");
     }
+}
+
+/// Transitions on the timeline: added from the + on a cut, resized, slid,
+/// changed and removed, each one undo.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_transitions() {
+    use crate::editor::EdMsg;
+    use cinder_core::timeline::TransitionKind;
+    let mut s = editor_stage();
+    let find = |s: &Stage| s.app.editor.timeline.transitions();
+    let length = s.app.editor.timeline.duration();
+    // The first cut, at 2 s.
+    let y = 755.0;
+    let x = 652.0;
+    s.to(Point::new(x - 14.0, y));
+    s.shoot("transition-plus");
+    s.click(Point::new(x, y));
+    let t = find(&s)[0];
+    assert_eq!((t.index, t.cut), (1, 2.0));
+    assert_eq!(s.app.editor.selected, Some(t.id));
+    assert!((t.start..t.end).contains(&s.app.editor.playhead), "the playhead goes there to show it");
+    s.to(Point::new(x + 330.0, y));
+    s.shoot("transition");
+    // Longer from the panel, then its end dragged further.
+    s.send(Message::Ed(EdMsg::TransitionLen(1.0)));
+    assert!((find(&s)[0].len() - 1.0).abs() < 1e-6);
+    let edge = x + 0.5 * s.app.editor.pps() - 3.0;
+    let was = find(&s)[0];
+    s.press(Point::new(edge, y));
+    s.to(Point::new(edge + 60.0, y));
+    s.shoot("transition-resize");
+    s.release(Point::new(edge + 60.0, y));
+    let now = find(&s)[0];
+    assert!(now.end > was.end + 0.1 && now.start == was.start, "its end can be dragged: {was:?} {now:?}");
+    let wide = find(&s)[0];
+    s.send(Message::Ed(EdMsg::Undo));
+    assert!((find(&s)[0].len() - 1.0).abs() < 1e-6, "one undo for the drag");
+    s.send(Message::Ed(EdMsg::Redo));
+    assert_eq!(find(&s)[0], wide);
+    // Slid along the cut: same length.
+    s.press(Point::new(edge - 40.0, y));
+    s.to(Point::new(edge - 60.0, y));
+    s.to(Point::new(edge - 80.0, y));
+    s.release(Point::new(edge - 80.0, y));
+    let slid = find(&s)[0];
+    assert!(slid.start < wide.start && (slid.len() - wide.len()).abs() < 1e-6, "{wide:?} {slid:?}");
+    s.send(Message::Ed(EdMsg::TransitionKind(TransitionKind::Slide)));
+    s.shoot("transition-kind");
+    // The next one starts out the same kind; both selected at once.
+    let third = s.app.editor.timeline.clips[2].id;
+    s.send(Message::Ed(EdMsg::AddTransition(third)));
+    assert_eq!(find(&s)[1].kind, TransitionKind::Slide);
+    s.send(Message::Ed(EdMsg::SelectToggle(slid.id)));
+    s.send(Message::Ed(EdMsg::TransitionKind(TransitionKind::Zoom)));
+    assert!(find(&s).iter().all(|t| t.kind == TransitionKind::Zoom));
+    s.shoot("transition-both");
+    // The clips' edges can still be trimmed above a transition.
+    let first = s.app.editor.timeline.clips[0].id;
+    s.press(Point::new(x - 4.0, 730.0));
+    s.to(Point::new(x - 60.0, 730.0));
+    s.shoot("transition-trim");
+    s.release(Point::new(x - 60.0, 730.0));
+    assert_eq!(s.app.editor.selected, Some(first));
+    assert!(s.app.editor.timeline.duration() < length - 0.3);
+    s.send(Message::Ed(EdMsg::Undo));
+    s.send(Message::Ed(EdMsg::Select(Some(find(&s)[0].id))));
+    let other = find(&s)[1].id;
+    s.send(Message::Ed(EdMsg::SelectToggle(other)));
+    assert_eq!(s.app.editor.timeline.duration(), length, "nothing moved");
+    s.send(Message::Ed(EdMsg::Delete));
+    assert!(find(&s).is_empty() && s.app.editor.timeline.clips.len() == 3);
+    s.send(Message::Ed(EdMsg::Undo));
+    assert_eq!(find(&s).len(), 2);
 }

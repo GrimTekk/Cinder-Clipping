@@ -25,6 +25,7 @@ pub enum MenuTarget {
     EditorClip(u64),
     EditorMusic(u64),
     EditorText(u64),
+    EditorTransition(u64),
     EditorTrack(crate::editor::Track),
     /// A Library video offered in the Editor's "Add from Library".
     EditorSource(PathBuf),
@@ -156,6 +157,7 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
                 keyed(Icon::StepBack, "Trim start to playhead", "Q", under.then(|| ed(EdMsg::TrimStartToPlayhead))),
                 keyed(Icon::StepForward, "Trim end to playhead", "W", under.then(|| ed(EdMsg::TrimEndToPlayhead))),
                 keyed(Icon::CopyPlus, "Duplicate", "Ctrl D", Some(sel(EdMsg::Duplicate))),
+                keyed(Icon::Combine, "Add transition before it", "", (i > 0 && !tl.transitions().iter().any(|s| s.index == i)).then(|| ed(EdMsg::AddTransition(*id)))),
                 Entry::Separator,
                 speed(0.5),
                 speed(1.0),
@@ -218,6 +220,18 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
                 }
                 _ => v.push(item(Icon::Upload, "Import music…", ed(EdMsg::Import))),
             }
+            v
+        }
+        MenuTarget::EditorTransition(id) => {
+            use cinder_core::timeline::TransitionKind;
+            let Some((_, t)) = app.editor.timeline.transition(*id) else { return vec![Entry::Header("That transition is gone".into())] };
+            let sel = |m: EdMsg| ed(EdMsg::Batch(vec![EdMsg::Focus(*id), m]));
+            let n = app.editor.selected_count();
+            let many = n > 1 && app.editor.is_selected(*id);
+            let mut v = vec![Entry::Header(if many { format!("{n} selected") } else { "Transition".into() })];
+            v.extend(TransitionKind::ALL.map(|k| keyed(if t.kind == k { Icon::Check } else { Icon::Combine }, k.name(), "", (t.kind != k || many).then(|| sel(EdMsg::TransitionKind(k))))));
+            v.push(Entry::Separator);
+            v.push(danger(Icon::Trash2, if many { format!("Delete {n}") } else { "Delete".into() }, "Del", sel(EdMsg::Delete)));
             v
         }
         MenuTarget::EditorText(id) => {

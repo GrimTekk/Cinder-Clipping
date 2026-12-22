@@ -583,14 +583,14 @@ struct ClipVoice {
     readers: Vec<(usize, Reader)>,
     tempo: Option<Tempo>,
     out: VecDeque<f32>,
-    /// Timeline frames this clip still owes.
-    left: u64,
 }
 
 impl ClipVoice {
+    /// From timeline time `from`, which is before the clip's own start when
+    /// it comes in under a transition.
     fn open(seg: &Segment, plan: &AudioPlan, from: f64) -> Self {
-        let offset = (from - seg.start).max(0.0);
-        let src_from = seg.in_s + offset * seg.speed;
+        let src_from = seg.in_s + (from - seg.start) * seg.speed;
+        let src_to = seg.out_s + seg.tail * seg.speed;
         let readers = plan
             .lanes
             .iter()
@@ -599,7 +599,7 @@ impl ClipVoice {
                 let shift = plan.offsets.get(k).copied().unwrap_or(0.0) * seg.speed;
                 let start = src_from - shift;
                 let lead = ((-start).max(0.0) * RATE as f64) as usize;
-                Reader::open(&seg.path, k, start.max(0.0), (seg.out_s - shift).max(0.0)).ok().map(|mut r| {
+                Reader::open(&seg.path, k, start.max(0.0), (src_to - shift).max(0.0)).ok().map(|mut r| {
                     r.lead(lead);
                     (k, r)
                 })
@@ -610,8 +610,7 @@ impl ClipVoice {
         } else {
             None
         };
-        let len = ((seg.out_s - seg.in_s) / seg.speed - offset).max(0.0);
-        Self { readers, tempo, out: VecDeque::new(), left: (len * RATE as f64).round() as u64 }
+        Self { readers, tempo, out: VecDeque::new() }
     }
 
     /// Exactly `frames` frames of this clip (silence where it has none).
@@ -653,7 +652,6 @@ impl ClipVoice {
         }
         let mut v: Vec<f32> = self.out.drain(..want.min(self.out.len())).collect();
         v.resize(want, 0.0);
-        self.left = self.left.saturating_sub(frames as u64);
         v
     }
 }
@@ -667,9 +665,12 @@ struct MusicVoice {
 pub struct TimelineMixer {
     plan: Arc<AudioPlan>,
     segments: Arc<Vec<Segment>>,
-    seg_i: Option<usize>,
-    voice: Option<ClipVoice>,
+    /// The clips sounding now, by index: two under a transition.
+    voices: Vec<(usize, ClipVoice)>,
     music: Vec<MusicVoice>,
+    from: f64,
+    /// Frames mixed since `from`.
+    done: u64,
     t: f64,
     end: f64,
 }
@@ -681,10 +682,8 @@ impl TimelineMixer {
         let music_end = plan.music.iter().map(|m| m.at + (m.out_s - m.in_s)).fold(0.0, f64::max);
         // The preview stops with the picture, like the export.
         let end = if video_end > 0.0 { video_end } else { music_end };
-        let seg_i = segments.iter().position(|s| s.start + (s.out_s - s.in_s) / s.speed > from);
-        let voice = seg_i.map(|i| ClipVoice::open(&segments[i], &plan, from));
         let music = plan.music.iter().map(|m| MusicVoice { reader: None, clip: m.clone() }).collect();
-        Self { plan, segments, seg_i, voice, music, t: from, end }
+        Self { plan, segments, voices: Vec::new(), music, from, done: 0, t: from, end }
     }
 
     /// The next block of interleaved stereo samples, or None at the end.
@@ -696,21 +695,44 @@ impl TimelineMixer {
         let mut block = vec![0f32; frames * CHANNELS];
         let params = self.plan.live.get();
 
-        // The clip under the playhead, moving on to the next as each ends.
-        let mut filled = 0;
-        while filled < frames {
-            let Some(v) = self.voice.as_mut() else { break };
-            if v.left == 0 {
-                self.seg_i = self.seg_i.map(|i| i + 1).filter(|&i| i < self.segments.len());
-                self.voice = self.seg_i.map(|i| ClipVoice::open(&self.segments[i], &self.plan, self.segments[i].start));
+        // The clips heard in this block, each to the sample: one, or two
+        // fading into each other. Files are opened as their clip begins.
+        let sample = |t: f64| ((t - self.from) * RATE as f64).round().max(0.0) as u64;
+        let (first, last) = (self.done, self.done + frames as u64);
+        for (i, seg) in self.segments.iter().enumerate() {
+            let (a, b) = (sample(seg.first()), sample(seg.last()));
+            if b <= first || a >= last || a >= b {
                 continue;
             }
-            let n = (frames - filled).min(v.left as usize);
-            for (b, s) in block[filled * CHANNELS..].iter_mut().zip(v.read(n, &params)) {
-                *b += s;
+            let (a, b) = (a.max(first), b.min(last));
+            let k = match self.voices.iter().position(|v| v.0 == i) {
+                Some(k) => k,
+                None => {
+                    self.voices.push((i, ClipVoice::open(seg, &self.plan, self.from + a as f64 / RATE as f64)));
+                    self.voices.len() - 1
+                }
+            };
+            let sound = self.voices[k].1.read((b - a) as usize, &params);
+            let leave = self.segments.get(i + 1).and_then(|n| n.enter);
+            let at = (a - first) as usize;
+            for (f, (out, v)) in block[at * CHANNELS..].as_chunks_mut::<CHANNELS>().0.iter_mut().zip(sound.as_chunks::<CHANNELS>().0).enumerate() {
+                let t = self.from + (a + f as u64) as f64 / RATE as f64;
+                // Equal power, like the export's `acrossfade`.
+                let mut g = 1.0f32;
+                if let Some(e) = seg.enter.filter(|e| t < e.end) {
+                    g *= (e.progress(t) * std::f64::consts::FRAC_PI_2).sin() as f32;
+                }
+                if let Some(e) = leave.filter(|e| t >= e.start) {
+                    g *= (e.progress(t) * std::f64::consts::FRAC_PI_2).cos() as f32;
+                }
+                for (o, v) in out.iter_mut().zip(v) {
+                    *o += v * g;
+                }
             }
-            filled += n;
         }
+        // Clips that are over: close their files.
+        self.voices.retain(|(i, _)| sample(self.segments[*i].last()) > last);
+        self.done = last;
 
         // Music clips that overlap this block.
         let (t0, t1) = (self.t, self.t + frames as f64 / RATE as f64);
@@ -739,7 +761,7 @@ impl TimelineMixer {
         for v in &mut block {
             *v = (*v * self.plan.volume).clamp(-1.0, 1.0);
         }
-        self.t = t1;
+        self.t = self.from + self.done as f64 / RATE as f64;
         Some(block)
     }
 }

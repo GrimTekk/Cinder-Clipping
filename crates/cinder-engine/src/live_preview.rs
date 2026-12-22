@@ -168,6 +168,7 @@ fn scale(frame: &RawVideoFrame, size: PreviewSize, pool: &Arc<BufPool>, scaler: 
         planes: vec![out],
         strides: vec![stride],
         at: frame.pts_us as f64 / 1e6,
+        mix: None,
     })
 }
 

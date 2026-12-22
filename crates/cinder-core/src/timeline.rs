@@ -39,6 +39,9 @@ pub struct Clip {
     /// the file has them.
     #[serde(default)]
     pub audio_names: Vec<String>,
+    /// How the clip before this one turns into it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<Transition>,
 }
 
 impl Clip {
@@ -81,6 +84,72 @@ impl AudioClip {
         file_label(&self.source)
     }
 }
+
+/// How one clip turns into the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    #[default]
+    Crossfade,
+    /// Down to black and up again.
+    Black,
+    /// The next clip pushes in from the right.
+    Slide,
+    /// The next clip is uncovered from the right.
+    Wipe,
+    /// Into the picture and out into the next.
+    Zoom,
+}
+
+impl TransitionKind {
+    pub const ALL: [TransitionKind; 5] = [Self::Crossfade, Self::Black, Self::Slide, Self::Wipe, Self::Zoom];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Crossfade => "Crossfade",
+            Self::Black => "Fade to black",
+            Self::Slide => "Slide",
+            Self::Wipe => "Wipe",
+            Self::Zoom => "Zoom",
+        }
+    }
+}
+
+/// A transition over a cut. It takes no time of its own: while it lasts both
+/// clips play, each going on past its end of the cut with footage that was
+/// trimmed away (or its last picture when there is none), so nothing after it
+/// moves.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Transition {
+    pub id: u64,
+    pub kind: TransitionKind,
+    /// Seconds it reaches before and after the cut.
+    pub before: f64,
+    pub after: f64,
+}
+
+/// A transition where it plays, cut to what its clips have room for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransitionSpan {
+    pub id: u64,
+    pub kind: TransitionKind,
+    /// The clip it leads into.
+    pub index: usize,
+    pub start: f64,
+    pub cut: f64,
+    pub end: f64,
+}
+
+impl TransitionSpan {
+    pub fn len(&self) -> f64 {
+        self.end - self.start
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() <= 0.0
+    }
+}
+
+/// Lengths a transition can have, in seconds.
+pub const TRANSITION_LEN: std::ops::RangeInclusive<f64> = 0.1..=3.0;
 
 /// How heavy a text's letters are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -133,6 +202,8 @@ impl Default for TextItem {
 impl TextItem {
     /// Line height, outline, shadow and box padding, in letter sizes.
     pub const LINE: f32 = 1.2;
+    /// The narrowest a text's box or frame gets.
+    pub const MIN_WIDTH: f32 = 0.4;
     pub const OUTLINE: f32 = 0.07;
     pub const SHADOW: f32 = 0.05;
     pub const PAD_X: f32 = 0.35;
@@ -148,7 +219,7 @@ impl TextItem {
     }
     /// The lines to draw. (A box or selection needs one even when empty.)
     pub fn lines(&self) -> Vec<&str> {
-        self.text.split('\n').map(|l| l.trim_end_matches('\r')).collect()
+        self.text.trim_end_matches(['\n', '\r']).split('\n').map(|l| l.trim_end_matches('\r')).collect()
     }
     /// One line, for lists and the timeline.
     pub fn label(&self) -> String {
@@ -534,10 +605,11 @@ impl Timeline {
 
     /// Whether anything on the timeline has this id.
     pub fn has(&self, id: u64) -> bool {
-        self.ids().any(|i| i == id)
+        self.ids().any(|i| i == id) || self.transition(id).is_some()
     }
 
-    /// Everything that can be selected: clips, music and texts.
+    /// Clips, music and texts: what stands on its own (transitions belong to
+    /// their clips).
     pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.clips.iter().map(|c| c.id).chain(self.music.iter().map(|m| m.id)).chain(self.texts.iter().map(|t| t.id))
     }
@@ -545,6 +617,98 @@ impl Timeline {
     /// How far anything reaches: the video, music or a text.
     pub fn reach(&self) -> f64 {
         self.music.iter().map(AudioClip::end).chain(self.texts.iter().map(TextItem::end)).fold(self.duration(), f64::max)
+    }
+
+    /// The transition with this id and the clip it leads into.
+    pub fn transition(&self, id: u64) -> Option<(usize, &Transition)> {
+        self.clips.iter().enumerate().find_map(|(i, c)| c.transition.as_ref().filter(|t| t.id == id).map(|t| (i, t)))
+    }
+
+    /// Every transition as it plays, in order.
+    pub fn transitions(&self) -> Vec<TransitionSpan> {
+        let mut out: Vec<TransitionSpan> = Vec::new();
+        let mut cut = 0.0;
+        for (i, c) in self.clips.iter().enumerate() {
+            if let (Some(t), true) = (&c.transition, i > 0) {
+                // Room left in the clip before by its own transition.
+                let taken = out.last().filter(|p| p.index + 1 == i).map_or(0.0, |p| p.end - p.cut);
+                let before = t.before.clamp(0.0, (self.clips[i - 1].duration() - taken).max(0.0));
+                let after = t.after.clamp(0.0, c.duration());
+                if before + after > 0.02 {
+                    out.push(TransitionSpan { id: t.id, kind: t.kind, index: i, start: cut - before, cut, end: cut + after });
+                }
+            }
+            cut += c.duration();
+        }
+        out
+    }
+
+    /// Put a transition on the cut before clip `index`, half a second long
+    /// where it fits. Returns its id (the one already there, if any).
+    pub fn add_transition(&mut self, index: usize, kind: TransitionKind) -> Option<u64> {
+        if index == 0 || index >= self.clips.len() {
+            return None;
+        }
+        if let Some(id) = self.clips[index].transition.as_ref().map(|t| t.id) {
+            // One left with no room by a trim gets what there is now.
+            if !self.transitions().iter().any(|s| s.id == id) {
+                self.set_transition(id, 0.25, 0.25);
+            }
+            return Some(id);
+        }
+        let id = self.id();
+        self.clips[index].transition = Some(Transition { id, kind, before: 0.0, after: 0.0 });
+        self.set_transition(id, 0.25, 0.25);
+        Some(id)
+    }
+
+    /// How far a transition could reach before and after its cut: what its
+    /// clips and the transitions next to it leave.
+    pub fn transition_room(&self, id: u64) -> (f64, f64) {
+        let Some((i, _)) = self.transition(id).filter(|(i, _)| *i > 0) else { return (0.0, 0.0) };
+        let spans = self.transitions();
+        let taken = spans.iter().find(|s| s.index + 1 == i).map_or(0.0, |s| s.end - s.cut);
+        let next = spans.iter().find(|s| s.index == i + 1).map_or(0.0, |s| s.cut - s.start);
+        ((self.clips[i - 1].duration() - taken).max(0.0), (self.clips[i].duration() - next).max(0.0))
+    }
+
+    /// Change how far a transition reaches on each side of its cut, within
+    /// [`Self::transition_room`].
+    pub fn set_transition(&mut self, id: u64, before: f64, after: f64) {
+        let Some((i, _)) = self.transition(id) else { return };
+        if i == 0 {
+            return;
+        }
+        let (max_b, max_a) = self.transition_room(id);
+        let (mut b, mut a) = (before.clamp(0.0, max_b), after.clamp(0.0, max_a));
+        let (shortest, longest) = (*TRANSITION_LEN.start(), *TRANSITION_LEN.end());
+        if a + b < shortest {
+            a = (shortest - b).min(max_a);
+            b = (shortest - a).clamp(0.0, max_b);
+        } else if a + b > longest {
+            let k = longest / (a + b);
+            (a, b) = (a * k, b * k);
+        }
+        if let Some(t) = &mut self.clips[i].transition {
+            (t.before, t.after) = (b, a);
+        }
+    }
+
+    pub fn set_transition_kind(&mut self, id: u64, kind: TransitionKind) {
+        for t in self.clips.iter_mut().filter_map(|c| c.transition.as_mut()).filter(|t| t.id == id) {
+            t.kind = kind;
+        }
+    }
+
+    /// Make a transition `len` seconds long, keeping its balance over the cut
+    /// where there is room.
+    pub fn set_transition_len(&mut self, id: u64, len: f64) {
+        let Some(s) = self.transitions().into_iter().find(|s| s.id == id) else { return };
+        let (max_b, max_a) = self.transition_room(id);
+        let len = len.clamp(*TRANSITION_LEN.start(), *TRANSITION_LEN.end());
+        let before = (len * (s.cut - s.start) / s.len()).min(max_b);
+        let after = (len - before).min(max_a);
+        self.set_transition(id, len - after, after);
     }
 
     pub fn text(&self, id: u64) -> Option<&TextItem> {
@@ -632,7 +796,7 @@ impl Timeline {
     #[allow(clippy::too_many_arguments)]
     pub fn add_clip(&mut self, source: PathBuf, duration: f64, width: u32, height: u32, fps: f64, audio_tracks: u32) -> u64 {
         let id = self.id();
-        self.clips.push(Clip { id, source, source_duration: duration, in_s: 0.0, out_s: duration, speed: 1.0, width, height, fps, audio_tracks, audio_names: Vec::new() });
+        self.clips.push(Clip { id, source, source_duration: duration, in_s: 0.0, out_s: duration, speed: 1.0, width, height, fps, audio_tracks, audio_names: Vec::new(), transition: None });
         self.sync_lanes();
         id
     }
@@ -705,6 +869,7 @@ impl Timeline {
         let mut right = c.clone();
         right.id = self.id();
         right.in_s = hit.source;
+        right.transition = None;
         self.clips[hit.index].out_s = hit.source;
         let id = right.id;
         self.clips.insert(hit.index + 1, right);
@@ -745,6 +910,7 @@ impl Timeline {
             && x.audio == AudioMode::Tracks
             && !x.keys
             && self.texts.is_empty()
+            && self.transitions().is_empty()
             && (self.music.is_empty() || self.music_lane.muted)
             && self.lanes.iter().all(|l| l.muted || l.is_neutral())
             && self.clips.iter().all(|c| {
@@ -790,6 +956,11 @@ impl Timeline {
         self.clips.retain(|c| c.id != id);
         self.music.retain(|c| c.id != id);
         self.texts.retain(|t| t.id != id);
+        for c in &mut self.clips {
+            if c.transition.is_some_and(|t| t.id == id) {
+                c.transition = None;
+            }
+        }
         self.sync_lanes();
         had
     }
@@ -798,7 +969,8 @@ impl Timeline {
     pub fn duplicate(&mut self, id: u64) -> Option<u64> {
         if let Some(mut t) = self.text(id).cloned() {
             t.id = self.id();
-            t.at = t.end();
+            // Where it can still be seen.
+            t.at = t.end().min(self.duration() - t.len).max(0.0);
             self.texts.push(t);
             return Some(self.next_id);
         }
@@ -811,6 +983,7 @@ impl Timeline {
         let i = self.index_of(id)?;
         let mut copy = self.clips[i].clone();
         copy.id = self.id();
+        copy.transition = None;
         let new = copy.id;
         self.clips.insert(i + 1, copy);
         Some(new)
@@ -1120,5 +1293,47 @@ mod tests {
         let mut v = serde_json::to_value(&t).unwrap();
         v.as_object_mut().unwrap().remove("texts");
         assert!(serde_json::from_value::<Timeline>(v).unwrap().texts.is_empty());
+    }
+
+    #[test]
+    fn transitions_sit_on_cuts_and_take_no_time() {
+        let mut t = Timeline::default();
+        for n in 0..3 {
+            t.add_clip(format!("/v/{n}.mkv").into(), 4.0, 1920, 1080, 60.0, 1);
+        }
+        assert!(t.add_transition(0, TransitionKind::Wipe).is_none(), "nothing before the first clip");
+        let a = t.add_transition(1, TransitionKind::Crossfade).unwrap();
+        assert_eq!(t.add_transition(1, TransitionKind::Wipe), Some(a));
+        assert_eq!(t.duration(), 12.0);
+        let s = t.transitions()[0];
+        assert_eq!((s.start, s.cut, s.end), (3.75, 4.0, 4.25));
+        // Neighbours share the clip between them.
+        t.set_transition(a, 0.0, 3.0);
+        let b = t.add_transition(2, TransitionKind::Zoom).unwrap();
+        t.set_transition(b, 3.0, 0.0);
+        let s = t.transitions();
+        assert!((s[0].end - s[1].start).abs() < 1e-9, "{s:?}");
+        // Trimming the clip shortens what plays, and undoing the trim restores it.
+        let mid = t.clips[1].id;
+        t.set_out(mid, 1.0);
+        let s = t.transitions();
+        assert!(s.iter().all(|s| s.len() <= 1.0 + 1e-9) && s.windows(2).all(|w| w[0].end <= w[1].start + 1e-9), "{s:?}");
+        t.set_out(mid, 4.0);
+        assert_eq!(t.transitions().len(), 2);
+        t.set_transition(a, 0.0, 0.0);
+        assert!(t.transitions()[0].len() >= 0.1 - 1e-9, "never too short to grab");
+        // Longer than its shorter side: the rest goes to the other.
+        t.set_transition(b, 0.0, 0.0);
+        t.set_transition(a, 0.2, 0.2);
+        t.set_transition_len(a, 3.0);
+        let (s, room) = (t.transitions()[0], t.transition_room(a));
+        assert!((s.len() - 3.0).abs() < 1e-9 && s.cut - s.start <= room.0 + 1e-9 && s.end - s.cut <= room.1 + 1e-9, "{s:?}");
+        // It goes with its clip; copies and right halves start without one.
+        assert!(!t.can_stream_copy());
+        let copy = t.duplicate(mid).unwrap();
+        assert!(t.clips[t.index_of(copy).unwrap()].transition.is_none());
+        t.move_to(mid, 0);
+        assert!(t.transitions().iter().all(|s| s.id != a), "first now: nothing to come from");
+        assert!(t.remove(b) && !t.has(b) && t.has(a));
     }
 }

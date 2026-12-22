@@ -253,3 +253,112 @@ fn qa_playback() {
         cpu / wall * 100.0
     );
 }
+
+/// Every transition drawn by the viewer's shader and by the exporter, at the
+/// same moments: the same picture.
+#[test]
+#[ignore = "renders and compares videos"]
+fn qa_transitions() {
+    use cinder_core::timeline::{ExportQuality, TransitionKind};
+    let Some((device, queue)) = gpu() else { return };
+    let dir = std::env::var_os("CINDER_QA_OUT").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("transitions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ffmpeg = |args: &[&str], out: &std::path::Path| {
+        assert!(std::process::Command::new("ffmpeg").args(["-v", "error", "-y"]).args(args).arg(out).status().unwrap().success());
+    };
+    // Moving pictures of different shapes, so timing and fitting both show.
+    let (a, b) = (dir.join("a.mkv"), dir.join("b.mkv"));
+    let tags = ["-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "-c:v", "libx264", "-crf", "8", "-preset", "ultrafast"];
+    ffmpeg(&[&["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=3"][..], &tags].concat(), &a);
+    ffmpeg(&[&["-f", "lavfi", "-i", "smptehdbars=s=960x720:r=30:d=3,hue=H=t"][..], &tags].concat(), &b);
+    let mut worst = (f64::INFINITY, 0.0f64);
+    let frames = [30u64, 47, 52, 60, 68, 73, 80];
+    for kind in TransitionKind::ALL {
+        let mut tl = Timeline::default();
+        let ia = tl.add_clip(a.clone(), 3.0, 1280, 720, 30.0, 0);
+        let ib = tl.add_clip(b.clone(), 3.0, 960, 720, 30.0, 0);
+        tl.set_out(ia, 2.0);
+        tl.set_in(ib, 0.25); // less than the transition wants: held at the start
+        let t = tl.add_transition(1, kind).unwrap();
+        tl.set_transition(t, 0.5, 0.5);
+        tl.export.quality = ExportQuality::High;
+        let out = dir.join(format!("{kind:?}.mp4"));
+        let plan = cinder_engine::media::render::plan(&tl, &out).unwrap();
+        cinder_engine::media::render::run(&plan, |_| {}, &std::sync::atomic::AtomicBool::new(false)).unwrap_or_else(|e| panic!("{e}\n{}", plan.graph));
+        let made = thumbs::info(&out).unwrap();
+        assert!((made.duration - tl.duration()).abs() < 0.05, "{} is as long as its clips", made.duration);
+        let pick = frames.map(|f| format!("eq(n\\,{f})")).join("+");
+        ffmpeg(&["-i", out.to_str().unwrap(), "-vf", &format!("select={pick}"), "-fps_mode", "passthrough", "-start_number", "0"], &dir.join(format!("{kind:?}-%d-export.png")));
+        let segs = Arc::new(player::segments(&tl));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = player::Previewer::spawn(2160, 60.0, move |o| tx.send(o).is_ok());
+        for (i, frame) in frames.into_iter().enumerate() {
+            let at = frame as f64 / 30.0 + 1e-6;
+            p.send(player::Request::Show { segments: segs.clone(), at, token: frame });
+            let shown = match rx.recv_timeout(Duration::from_secs(20)).expect("decoder output") {
+                player::Output::Frame { frame, .. } => frame,
+                o => panic!("{o:?}"),
+            };
+            assert_eq!(shown.mix.is_some(), (45..75).contains(&frame));
+            let seen = render(&device, &queue, shown, 1280, 720);
+            let made = image::open(dir.join(format!("{kind:?}-{i}-export.png"))).unwrap().to_rgb8();
+            if frame == 60 {
+                image::RgbImage::from_raw(1280, 720, seen.clone()).unwrap().save(dir.join(format!("{kind:?}-{i}-viewer.png"))).unwrap();
+            }
+            let db = psnr(&seen, made.as_raw());
+            let sum = |v: &[u8]| v.iter().map(|x| *x as f64).sum::<f64>() / v.len() as f64;
+            let brighter = (sum(&seen) - sum(made.as_raw())).abs();
+            println!("{kind:?} at {frame}: {db:.1} dB, brightness {brighter:.1} off");
+            worst = (worst.0.min(db), worst.1.max(brighter));
+        }
+    }
+    // (Being a pixel off while sliding costs a test pattern's hard edges a few dB.)
+    assert!(worst.0 > 23.0 && worst.1 < 3.0, "the viewer and the export differ: {worst:?}");
+}
+
+/// Playback across transitions, two of them between pieces of one file:
+/// frames keep coming at their pace, in order, without a gap at either end.
+#[test]
+#[ignore = "plays in real time"]
+fn qa_transition_playback() {
+    use cinder_core::timeline::TransitionKind;
+    let Some(path) = clip() else { return };
+    let info = thumbs::info(&path).unwrap();
+    let mut tl = Timeline::default();
+    for (from, to) in [(0.5, 2.0), (4.0, 5.5), (2.5, 4.0)] {
+        let id = tl.add_clip(path.clone(), info.duration, info.width, info.height, info.fps, info.audio_tracks);
+        tl.set_out(id, to);
+        tl.set_in(id, from);
+    }
+    for i in [1, 2] {
+        let t = tl.add_transition(i, TransitionKind::Crossfade).unwrap();
+        tl.set_transition(t, 0.3, 0.3);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = player::Previewer::spawn(2160, 60.0, move |o| tx.send(o).is_ok());
+    p.send(player::Request::Play { segments: Arc::new(player::segments(&tl)), from: 0.0, token: 1, audio: None });
+    let queue = p.queue();
+    let began = Instant::now();
+    let (mut shown, mut late): (Vec<(f64, bool)>, f64) = (Vec::new(), 0.0);
+    let mut start = None;
+    while began.elapsed() < Duration::from_secs(10) {
+        if let Some((_, f)) = queue.take(1, Instant::now()) {
+            let t0 = *start.get_or_insert(Instant::now());
+            late = late.max(t0.elapsed().as_secs_f64() - f.at);
+            shown.push((f.at, f.mix.is_some()));
+        }
+        match rx.try_recv() {
+            Ok(player::Output::Ended { .. }) => break,
+            Ok(player::Output::Error { message, .. }) => panic!("{message}"),
+            _ => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    let gap = shown.windows(2).map(|w| w[1].0 - w[0].0).fold(0.0, f64::max);
+    println!("{} frames, {} mixed, widest gap {:.1} ms, latest {:.1} ms", shown.len(), shown.iter().filter(|s| s.1).count(), gap * 1000.0, late * 1000.0);
+    assert!(shown.windows(2).all(|w| w[1].0 > w[0].0), "in order");
+    assert!(shown.last().unwrap().0 > 4.4 && began.elapsed() < Duration::from_secs(7));
+    assert!(gap < 0.07, "a hitch of {:.0} ms", gap * 1000.0);
+    for (at, mixed) in &shown {
+        assert_eq!(*mixed, (at - 1.5).abs() < 0.299 || (at - 3.0).abs() < 0.299 || (*mixed && ((at - 1.5).abs() < 0.301 || (at - 3.0).abs() < 0.301)), "at {at}");
+    }
+}

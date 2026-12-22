@@ -10,7 +10,7 @@
 use crate::app::{blocking, Cinder, Message, Tab, ToastKind};
 use crate::library;
 use cinder_core::config::{Config, Container};
-use cinder_core::timeline::{AudioMode, BlurQuality, ExportCodec, ExportPreset, ExportQuality, Resolution, TextBacking, TextWeight, Timeline, MAX_LANE_OFFSET_MS, TEXT_SIZES};
+use cinder_core::timeline::{AudioMode, BlurQuality, ExportCodec, ExportPreset, ExportQuality, Resolution, TextBacking, TextWeight, Timeline, MAX_LANE_OFFSET_MS, TEXT_SIZES, TransitionKind};
 use cinder_engine::media::preview_audio::{AudioPlan, LiveMix, MixParams};
 use cinder_engine::media::frame::VideoFrame;
 use cinder_engine::media::{player, render, thumbs};
@@ -96,8 +96,7 @@ pub struct Typing {
 
 impl Typing {
     fn words(content: &text_editor::Content) -> String {
-        let t = content.text();
-        t.strip_suffix('\n').map(str::to_string).unwrap_or(t)
+        content.text()
     }
 }
 
@@ -134,8 +133,9 @@ pub struct EditorState {
     pub track: Option<Track>,
     /// The last header click, to tell a double click.
     track_click: Option<(Track, Instant)>,
-    /// The slider being moved and when it last did: one undo step per move.
-    slide: Option<(Slide, Instant)>,
+    /// The slider being moved, when it last did, and whether that move has
+    /// its undo step yet: one per move.
+    slide: Option<(Slide, Instant, bool)>,
     /// The timeline before the edit under way, until it is known to have
     /// changed anything (see [`Self::settle`]).
     before: Option<Timeline>,
@@ -161,6 +161,8 @@ pub struct EditorState {
     /// change under the mouse (and stays after, until the next zoom).
     span_lock: Option<f64>,
     pub snap: bool,
+    /// What the next transition added looks like.
+    transition_kind: TransitionKind,
     /// The selected text's words, being typed in the side panel.
     pub typing: Option<Typing>,
     /// A lane being renamed: (its index, the name typed so far).
@@ -219,6 +221,7 @@ impl Default for EditorState {
             trim_preview: None,
             span_lock: None,
             snap: true,
+            transition_kind: TransitionKind::default(),
             typing: None,
             renaming: None,
             panel_drag: None,
@@ -488,10 +491,23 @@ impl EditorState {
                 self.undo.remove(0);
             }
             self.redo.clear();
+            if let Some(s) = &mut self.slide {
+                s.2 = true;
+            }
+        } else if self.slide.is_some_and(|s| s.2) && self.undo.last() == Some(&self.timeline) {
+            // The slider is back where it began.
+            self.undo.pop();
+            if let Some(s) = &mut self.slide {
+                s.2 = false;
+            }
         }
     }
 
     /// Texts among the selection.
+    pub fn selected_transitions(&self) -> Vec<u64> {
+        self.timeline.transitions().iter().map(|s| s.id).filter(|id| self.selection.contains(id)).collect()
+    }
+
     fn selected_texts(&self) -> Vec<u64> {
         self.timeline.texts.iter().filter(|t| self.selection.contains(&t.id)).map(|t| t.id).collect()
     }
@@ -504,7 +520,9 @@ impl EditorState {
         };
         let same = self.typing.as_ref().filter(|y| y.id == t.id && Typing::words(&y.content) == t.text);
         if same.is_none() {
-            self.typing = Some(Typing { id: t.id, content: text_editor::Content::with_text(&t.text), odd: crate::titles::undrawable(t) });
+            let mut content = text_editor::Content::with_text(&t.text);
+            content.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+            self.typing = Some(Typing { id: t.id, content, odd: crate::titles::undrawable(t) });
         }
     }
 
@@ -615,6 +633,13 @@ pub enum EdMsg {
     TextScale(u64, f32),
     TextSize(f32),
     TextStyle(TextSet),
+    /// Put a transition on the cut before this clip and select it.
+    AddTransition(u64),
+    /// For every selected transition.
+    TransitionKind(TransitionKind),
+    TransitionLen(f64),
+    /// Dragged on the timeline: how far it reaches before and after its cut.
+    TransitionSpan(u64, f64, f64),
     MusicGain(u64, f32),
     /// Rename a lane (shown and exported; the file's name is kept).
     LaneRename(usize),
@@ -663,6 +688,8 @@ fn edits(msg: &EdMsg) -> bool {
             | EdMsg::MoveClip(..)
             | EdMsg::AddText
             | EdMsg::TextStyle(_)
+            | EdMsg::AddTransition(_)
+            | EdMsg::TransitionKind(_)
             | EdMsg::TrackMute(_)
             | EdMsg::TrackSolo(_)
             | EdMsg::ResetLane(_)
@@ -682,6 +709,9 @@ fn restarts(msg: &EdMsg) -> bool {
             | EdMsg::LaneOffset(..)
             | EdMsg::ResetLane(_)
             | EdMsg::SlideTo(..)
+            | EdMsg::AddTransition(_)
+            | EdMsg::TransitionKind(_)
+            | EdMsg::TransitionLen(_)
             | EdMsg::Delete
             | EdMsg::Duplicate
             | EdMsg::MoveClip(..)
@@ -693,7 +723,7 @@ fn restarts(msg: &EdMsg) -> bool {
 /// Edits sent continuously while dragging on the timeline: autosaved, but
 /// the undo point was taken when the drag began.
 fn drags(msg: &EdMsg) -> bool {
-    matches!(msg, EdMsg::TrimIn(..) | EdMsg::TrimOut(..) | EdMsg::SlideTo(..) | EdMsg::TextPlace(..) | EdMsg::TextScale(..))
+    matches!(msg, EdMsg::TrimIn(..) | EdMsg::TrimOut(..) | EdMsg::SlideTo(..) | EdMsg::TextPlace(..) | EdMsg::TextScale(..) | EdMsg::TransitionSpan(..))
 }
 
 /// Edits a slider sends continuously, by what they change.
@@ -706,6 +736,7 @@ enum Slide {
     Offset(usize),
     Typing,
     TextSize,
+    TransitionLen,
 }
 
 fn slides(msg: &EdMsg) -> Option<Slide> {
@@ -718,6 +749,7 @@ fn slides(msg: &EdMsg) -> Option<Slide> {
         EdMsg::LaneOffset(i, _) => Slide::Offset(*i),
         EdMsg::Typed(a) if a.is_edit() => Slide::Typing,
         EdMsg::TextSize(_) => Slide::TextSize,
+        EdMsg::TransitionLen(_) => Slide::TransitionLen,
         _ => return None,
     })
 }
@@ -774,12 +806,12 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
     let slide = slides(&msg);
     if let Some(s) = slide {
         let now = Instant::now();
-        let goes_on = e.slide.is_some_and(|(was, at)| was == s && now - at < SLIDE_PAUSE);
-        // (A move that hasn't changed anything yet has no step to join.)
-        if !goes_on || e.undo.last().is_none_or(|u| *u == e.timeline) {
+        let goes_on = e.slide.is_some_and(|(was, at, stepped)| was == s && stepped && now - at < SLIDE_PAUSE);
+        if !goes_on {
+            e.slide = None;
             e.checkpoint();
         }
-        e.slide = Some((s, now));
+        e.slide = Some((s, now, goes_on));
     } else if edits(&msg) || matches!(msg, EdMsg::Checkpoint | EdMsg::Undo | EdMsg::Redo | EdMsg::LaneRenameDone | EdMsg::Select(_) | EdMsg::SelectToggle(_) | EdMsg::SelectRange(_) | EdMsg::SelectAll) {
         e.slide = None;
     }
@@ -1063,8 +1095,9 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             e.dragging = false;
             if std::mem::take(&mut e.resume_after_drag) && e.playhead < e.timeline.duration() - 0.05 {
                 start_play(e);
+                return Task::none();
             }
-            Task::none()
+            want_frame(e, e.playhead)
         }
         EdMsg::Split => {
             e.stop();
@@ -1196,6 +1229,33 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             }
             Task::none()
         }
+        EdMsg::AddTransition(clip) => {
+            let Some(i) = e.timeline.index_of(clip) else { return Task::none() };
+            // Like the last one added or changed.
+            let Some(id) = e.timeline.add_transition(i, e.transition_kind) else { return Task::none() };
+            e.select_only(Some(id));
+            if e.panel == Panel::Export {
+                e.panel = Panel::Clip;
+            }
+            show_transition(e)
+        }
+        EdMsg::TransitionKind(kind) => {
+            e.transition_kind = kind;
+            for id in e.selected_transitions() {
+                e.timeline.set_transition_kind(id, kind);
+            }
+            show_transition(e)
+        }
+        EdMsg::TransitionLen(len) => {
+            for id in e.selected_transitions() {
+                e.timeline.set_transition_len(id, len);
+            }
+            show_transition(e)
+        }
+        EdMsg::TransitionSpan(id, before, after) => {
+            e.timeline.set_transition(id, before, after);
+            want_frame(e, e.playhead)
+        }
         EdMsg::SlideTo(id, at) => {
             e.timeline.set_at(id, at);
             Task::none()
@@ -1262,7 +1322,10 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         }
         EdMsg::Undo | EdMsg::Redo => {
             let undo = matches!(msg, EdMsg::Undo);
-            e.dragging = false;
+            // The drag's own changes would be left without a step.
+            if e.dragging {
+                return Task::none();
+            }
             e.settle();
             e.trim_preview = None;
             let (from, to) = if undo { (&mut e.undo, &mut e.redo) } else { (&mut e.redo, &mut e.undo) };
@@ -1408,6 +1471,21 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
     task
 }
 
+/// Bring the playhead into the selected transition, so it is seen; while
+/// playing, playback goes on.
+fn show_transition(e: &mut EditorState) -> Task<Message> {
+    if e.playing.is_some() {
+        return Task::none();
+    }
+    let spans = e.timeline.transitions();
+    if let Some(s) = spans.iter().find(|s| e.selected == Some(s.id))
+        && !(s.start..s.end).contains(&e.playhead) {
+            e.playhead = (s.start + s.end) / 2.0;
+            e.reveal();
+        }
+    want_frame(e, e.playhead)
+}
+
 /// Select a text and put the cursor in its field, with the words selected so
 /// that typing replaces them.
 fn edit_text(e: &mut EditorState, id: u64) -> Task<Message> {
@@ -1527,7 +1605,10 @@ fn want_frame(e: &mut EditorState, t: f64) -> Task<Message> {
     match e.previewer.clone() {
         Some(p) => {
             let token = e.next_token();
-            p.0.send(player::Request::Show { segments: Arc::new(player::segments(&e.timeline)), at: t, token });
+            // A clip being trimmed shows its own edge, not a transition's mix.
+            let segments = player::segments(&e.timeline);
+            let segments = if e.trim_preview.is_some() { player::plain(segments) } else { segments };
+            p.0.send(player::Request::Show { segments: Arc::new(segments), at: t, token });
         }
         None => e.pending_show = Some(t),
     }
@@ -1542,6 +1623,11 @@ pub fn pause(e: &mut EditorState) {
 /// Leaving the Editor: stop playback, end the previewer thread (its decoders
 /// and hardware surfaces go with it) and drop the viewer's frame.
 pub fn release(e: &mut EditorState) {
+    // A drag can't end once its canvas is gone.
+    e.dragging = false;
+    e.resume_after_drag = false;
+    e.trim_preview = None;
+    e.settle();
     e.stop();
     e.previewer = None;
     e.frame = None;
