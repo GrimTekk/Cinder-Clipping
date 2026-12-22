@@ -681,7 +681,8 @@ fn qa_screens_recording() {
         // Page changes are over, and no notification is up (the other tests
         // here share the Library, and may have caused one).
         s.app.toasts.clear();
-        s.app.now = Instant::now() + Duration::from_secs(5);
+        // (The last frame lets go of what has left the screen.)
+        s.send(Message::Frame(Instant::now() + Duration::from_secs(5)));
         assert_eq!((s.app.is_animating(), s.app.pulses()), (frames, !frames), "{tab:?}");
     }
     s.shoot("recording");
