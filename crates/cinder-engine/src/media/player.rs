@@ -438,10 +438,16 @@ impl Source {
         f.timestamp().or(f.pts()).map(|p| p as f64 * self.tb).unwrap_or(self.last_t.unwrap_or(0.0) + self.frame_dur)
     }
 
+    /// Whether decoding on gets to `t` sooner than seeking. Not once the file
+    /// has ended: there is nothing more to decode, though its last frame may
+    /// be wanted again.
+    fn reaches(&self, t: f64) -> bool {
+        !self.eof && self.last_t.is_some_and(|last| t >= last - 1e-6 && t - last < 1.5)
+    }
+
     /// Decode up to the frame showing at source time `t`.
     fn frame_at(&mut self, t: f64, cancelled: &mut dyn FnMut() -> bool) -> Result<Option<ffmpeg::frame::Video>, EncodeError> {
-        let close_ahead = self.last_t.is_some_and(|last| t >= last - 1e-6 && t - last < 1.5);
-        if !close_ahead {
+        if !self.reaches(t) {
             self.seek(t)?;
         }
         let mut best: Option<ffmpeg::frame::Video> = None;
@@ -849,7 +855,7 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
     fn reel(&mut self, seg: &Segment, t: f64) -> Result<Reel, EncodeError> {
         let key = seg.key();
         let src = self.source(&key)?;
-        if !src.last_t.is_some_and(|last| t >= last - 1e-6 && t - last < 1.5) {
+        if !src.reaches(t) {
             src.seek(t)?;
         }
         Ok(Reel { key, shown: None, due: None, ahead: None })
@@ -948,6 +954,9 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
                 Err(e) => return (self.emit)(Output::Error { token, message: e.to_string() }),
             }
         }
+        // The newest frame decoded of the clip being played: what a transition
+        // holds when the clip has no more.
+        let mut newest: Option<ffmpeg::frame::Video> = None;
         let mut last_queued = f64::NEG_INFINITY;
         let mut finished = seg_i.is_none();
 
@@ -1008,6 +1017,14 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
                             positioned = false;
                             last_queued = last_queued.max(e.end);
                         }
+                        // The GPU can't hand its frames over: decode both on
+                        // the CPU from here.
+                        Err(err) if self.fall_back(&a.key(), &err) | self.fall_back(&b.key(), &err) => {
+                            match self.reel_ready(a, a.source_time(at)).and_then(|ra| Ok((i, ra, self.reel_ready(b, b.source_time(at))?))) {
+                                Ok(r) => fading = Some(r),
+                                Err(e) => return (self.emit)(Output::Error { token, message: e.to_string() }),
+                            }
+                        }
                         Err(e) => return (self.emit)(Output::Error { token, message: e.to_string() }),
                     }
                     continue;
@@ -1020,6 +1037,7 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
                 let seg = segments[i].clone();
                 if !positioned {
                     positioned = true;
+                    newest = None;
                     let begin = from.max(seg.start);
                     let src_from = seg.in_s + (begin - seg.start) * seg.speed;
                     match self.decode_at(&seg.key(), src_from, begin, rx, next) {
@@ -1050,13 +1068,17 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
                     && decoded.as_ref().is_none_or(|(_, t)| timeline(*t) >= turn) {
                         let b = &segments[i + 1];
                         // Where this clip has come to, so it needn't seek.
-                        let ra = Reel { key: seg.key(), shown: None, due: None, ahead: decoded };
-                        let ready = match warm.take().filter(|w| w.0 == i + 1) {
+                        let ra = match (newest.take(), decoded) {
+                            (None, None) => self.reel_ready(&seg, seg.source_time(turn)),
+                            (due, ahead) => Ok(Reel { key: seg.key(), shown: None, due, ahead }),
+                        };
+                        // (One whose warm-up failed has no picture: start over.)
+                        let ready = match warm.take().filter(|w| w.0 == i + 1 && w.1.due.is_some()) {
                             Some((_, mut r, _)) => self.wind(&mut r, b.source_time(turn), u32::MAX).map(|_| r).or_else(|_| self.reel_ready(b, b.source_time(turn))),
                             None => self.reel_ready(b, b.source_time(turn)),
                         };
-                        match ready {
-                            Ok(rb) => fading = Some((i + 1, ra, rb)),
+                        match ra.and_then(|ra| Ok((ra, ready?))) {
+                            Ok((ra, rb)) => fading = Some((i + 1, ra, rb)),
                             Err(e) => return (self.emit)(Output::Error { token, message: e.to_string() }),
                         }
                         continue;
@@ -1070,14 +1092,17 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
                 };
                 let at = timeline(src_t);
                 if at - last_queued < min_gap - 1e-4 {
+                    newest = Some(raw);
                     continue; // faster than the screen can show
                 }
                 let Some(c) = clock else { continue };
                 if Instant::now() > due(c, at) + Duration::from_millis(20) {
+                    newest = Some(raw);
                     continue; // would be late: skip it without converting
                 }
                 match self.conv.convert(&raw, at) {
                     Ok(f) => {
+                        newest = Some(raw);
                         last_queued = at;
                         self.queue.push(due(c, at), f);
                     }
@@ -1100,7 +1125,10 @@ impl<E: FnMut(Output) -> bool> Worker<E> {
                     };
                     if !w.2 {
                         // (An error shows up again, and is handled, at the cut.)
-                        w.2 = self.wind(&mut w.1, t, WARM_STEP).unwrap_or(true);
+                        w.2 = self.wind(&mut w.1, t, WARM_STEP).unwrap_or_else(|_| {
+                            w.1.due = None;
+                            true
+                        });
                         // The clip on screen stays the most recently used.
                         let _ = self.source(&segments[i].key());
                         warm = Some(w);

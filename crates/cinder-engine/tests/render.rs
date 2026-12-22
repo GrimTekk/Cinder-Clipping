@@ -238,3 +238,56 @@ fn transitions_keep_time_and_loudness() {
     assert!((loud(&late, 0.0) / plain - 1.0).abs() < 0.1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Untrimmed clips have nothing past the cut: the outgoing one's last picture
+/// is held, however often it is asked for, and also while playing.
+#[test]
+fn transitions_hold_the_last_picture() {
+    use cinder_core::timeline::TransitionKind;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        eprintln!("ffmpeg not installed, skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("cinder-hold-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.mkv");
+    make(&a, &["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60:duration=1", "-c:v", "libx264", "-preset", "ultrafast"]);
+    // (before, after): across the cut, and wholly after it.
+    for (before, after) in [(0.3, 0.3), (0.0, 0.4)] {
+        let mut tl = Timeline::default();
+        tl.add_clip(a.clone(), 1.0, 320, 180, 60.0, 0);
+        tl.add_clip(a.clone(), 1.0, 320, 180, 60.0, 0);
+        let t = tl.add_transition(1, TransitionKind::Crossfade).unwrap();
+        tl.set_transition(t, before, after);
+        let segments = Arc::new(player::segments(&tl));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = player::Previewer::spawn(1080, 240.0, move |o| tx.send(o).is_ok());
+        for (token, at) in [(1, 1.1), (2, 1.1), (3, 1.2), (4, 1.25)] {
+            p.send(player::Request::Show { segments: segments.clone(), at, token });
+            match rx.recv_timeout(Duration::from_secs(20)).expect("an answer") {
+                player::Output::Frame { frame, .. } => assert!(frame.mix.is_some(), "{at}"),
+                o => panic!("nothing shown at {at}, time {token}: {o:?}"),
+            }
+        }
+        p.send(player::Request::Play { segments, from: 0.5, token: 9, audio: None });
+        let began = Instant::now();
+        let mut seen = Vec::new();
+        while began.elapsed() < Duration::from_secs(10) {
+            if let Some((_, f)) = p.queue().take(9, Instant::now()) {
+                seen.push((f.at, f.mix.is_some()));
+            }
+            match rx.try_recv() {
+                Ok(player::Output::Ended { .. }) => break,
+                Ok(player::Output::Error { message, .. }) => panic!("{message}"),
+                _ => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        // (Not every frame: other tests may be keeping the computer busy.)
+        let mixed = seen.iter().filter(|s| s.1).count();
+        assert!(mixed >= 4, "({before}, {after}): {mixed} of {} frames were in the transition", seen.len());
+        assert!(seen.iter().all(|(at, m)| !m || (*at > 0.99 - before && *at < 1.01 + after)), "{seen:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
