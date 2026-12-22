@@ -12,6 +12,8 @@ fn config(tag: &str) -> (Config, std::path::PathBuf) {
     c.storage.sessions_dir = root.join("sessions");
     c.storage.screenshots_dir = root.join("shots");
     c.games.detection_enabled = false;
+    // Three apps with a track each, as someone may have added.
+    c.audio.app_tracks = vec!["discord".into(), "vesktop".into(), "spotify".into()];
     c.capture.replay_seconds = 15;
     c.capture.screenshot_to_clipboard = false;
     (c, root)

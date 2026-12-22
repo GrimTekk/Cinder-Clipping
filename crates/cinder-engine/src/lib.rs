@@ -8,6 +8,9 @@
 //! - `Simulated`: test pattern and tones through the same encoders, muxers
 //!   and files. Used for development and tests without a GPU or desktop.
 
+// `as_chunks` is newer than the Rust version Cinder supports.
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+
 pub mod area;
 pub mod audio;
 pub mod dbus;

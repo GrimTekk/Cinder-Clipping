@@ -6,6 +6,8 @@
 //! then has to turn the `.part` it left into a proper file holding all but
 //! the last moments.
 
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+
 use cinder_core::config::Container;
 use cinder_core::preset::{Codec, EncoderBackend, EncoderProfile, Preset, RateControl};
 use cinder_engine::media::audio_enc::AudioEncoder;

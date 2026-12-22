@@ -52,6 +52,9 @@ pub struct AudioPlan {
     pub live: Arc<LiveMix>,
 }
 
+/// The lanes of one clip whose sound was cut up, each with its shape.
+pub type CutLanes = Vec<(usize, Vec<Env>)>;
+
 /// Linear gains the mixer applies, changeable while it plays.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MixParams {
@@ -60,7 +63,7 @@ pub struct MixParams {
     /// Per music clip id: its gain (zero when the music lane is silent).
     pub music: Vec<(u64, f32)>,
     /// Per clip, in order: the lanes whose sound was cut up, and how.
-    pub pieces: Arc<Vec<Vec<(usize, Vec<Env>)>>>,
+    pub pieces: Arc<Vec<CutLanes>>,
 }
 
 impl MixParams {
@@ -839,13 +842,12 @@ mod tests {
 
     #[test]
     fn built_in_cues_are_short_and_never_clip() {
-        for cue in [Cue::Saved] {
-            let s = synth_cue(cue);
-            let secs = (s.len() / CHANNELS) as f32 / RATE as f32;
-            assert!(secs > 0.05 && secs < 1.0, "{cue:?} lasts {secs}s");
-            assert!(s.iter().all(|v| v.abs() < 1.0));
-            assert!(s.iter().any(|v| v.abs() > 0.05), "{cue:?} is audible");
-        }
+        let cue = Cue::Saved;
+        let s = synth_cue(cue);
+        let secs = (s.len() / CHANNELS) as f32 / RATE as f32;
+        assert!(secs > 0.05 && secs < 1.0, "{cue:?} lasts {secs}s");
+        assert!(s.iter().all(|v| v.abs() < 1.0));
+        assert!(s.iter().any(|v| v.abs() > 0.05), "{cue:?} is audible");
     }
 
     #[test]
