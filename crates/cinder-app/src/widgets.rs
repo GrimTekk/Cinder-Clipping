@@ -5,11 +5,12 @@
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{tree, Operation, Tree};
-use iced::advanced::{mouse, overlay, Clipboard, Shell, Widget};
+use iced::advanced::{mouse, overlay, svg, Clipboard, Shell, Widget};
 use iced::animation::Easing;
 use iced::time::Instant;
 use iced::widget::button;
 use iced::{window, Animation, Background, Border, Color, Element, Event, Length, Padding, Rectangle, Shadow, Size, Theme, Vector};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 /// How far along each interaction is, 0.0 to 1.0, for styles to blend with.
@@ -454,6 +455,81 @@ impl<'a, Message: 'a, Renderer: iced::advanced::Renderer + 'a> Widget<Message, T
 impl<'a, Message: 'a, Renderer: iced::advanced::Renderer + 'a> From<PillTrack<'a, Message, Renderer>> for Element<'a, Message, Theme, Renderer> {
     fn from(p: PillTrack<'a, Message, Renderer>) -> Self {
         Element::new(p)
+    }
+}
+
+// ---- artwork ------------------------------------------------------------------
+
+/// The window's scale, as f32 bits, for [`Artwork`] to land on real pixels.
+static SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+pub fn set_scale(scale: f32) {
+    SCALE.store(scale.to_bits(), Ordering::Relaxed);
+}
+
+/// An icon or logo drawn pixel for pixel.
+///
+/// The renderer rasterises an SVG to whole pixels, then copies it without
+/// smoothing onto a box rounded to the pixel grid. At fractional scales, or
+/// between pixels, that box is often one pixel smaller than the picture, and
+/// the row or column left out is the middle one: the "i" of an info icon all
+/// but vanishes. Here the box is always exactly as large as the picture.
+pub struct Artwork {
+    handle: svg::Handle,
+    size: Size,
+    tint: Option<Color>,
+    opacity: f32,
+}
+
+pub fn artwork(handle: svg::Handle, width: f32, height: f32) -> Artwork {
+    Artwork { handle, size: Size::new(width, height), tint: None, opacity: 1.0 }
+}
+
+impl Artwork {
+    /// Draw it all in one colour, as see-through as that is.
+    pub fn tint(mut self, color: Color) -> Self {
+        // The renderer takes only the hue from a tint.
+        self.tint = Some(Color { a: 1.0, ..color });
+        self.opacity = color.a;
+        self
+    }
+
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+}
+
+/// Where `length` starting at `from` is drawn: whole pixels, centred on it.
+fn on_pixels(from: f32, length: f32, scale: f32) -> (f32, f32) {
+    let n = (length * scale).round().max(1.0);
+    let start = (from * scale + (length * scale - n) / 2.0).round();
+    // A hair under n, so the picture isn't made a pixel larger; and off the
+    // half pixels that scrolling could put it on, which round either way.
+    ((start + 0.1) / scale, (n - 0.002) / scale)
+}
+
+impl<Message, Renderer: renderer::Renderer + svg::Renderer> Widget<Message, Theme, Renderer> for Artwork {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.size.width), Length::Fixed(self.size.height))
+    }
+
+    fn layout(&mut self, _tree: &mut Tree, _renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::atomic(limits, self.size.width, self.size.height)
+    }
+
+    fn draw(&self, _tree: &Tree, renderer: &mut Renderer, _theme: &Theme, _style: &renderer::Style, layout: Layout<'_>, _cursor: mouse::Cursor, _viewport: &Rectangle) {
+        let b = layout.bounds();
+        let scale = f32::from_bits(SCALE.load(Ordering::Relaxed));
+        let ((x, width), (y, height)) = (on_pixels(b.x, b.width, scale), on_pixels(b.y, b.height, scale));
+        let bounds = Rectangle { x, y, width, height };
+        renderer.draw_svg(svg::Svg { handle: self.handle.clone(), color: self.tint, rotation: iced::Radians(0.0), opacity: self.opacity }, bounds, bounds);
+    }
+}
+
+impl<'a, Message: 'a, Renderer: renderer::Renderer + svg::Renderer + 'a> From<Artwork> for Element<'a, Message, Theme, Renderer> {
+    fn from(a: Artwork) -> Self {
+        Element::new(a)
     }
 }
 

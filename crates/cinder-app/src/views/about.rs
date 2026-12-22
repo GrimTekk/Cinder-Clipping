@@ -3,7 +3,7 @@
 use super::{badge, brand_glyph, button, card, card_titled, icon, rows, El, Kind, Size};
 use crate::app::{Cinder, Message};
 use crate::icons::Icon;
-use crate::style::{Skin, Type};
+use crate::style::Type;
 use cinder_core::Config;
 use iced::font::Weight;
 use iced::widget::{column, container, row, scrollable, space, svg, text, Row};
@@ -47,7 +47,7 @@ pub fn view(app: &Cinder) -> El<'_> {
             container(brand_glyph(112.0)).padding(skin.sp(1.0)),
             column![
                 text("Cinder").size(44.0).font(skin.weight(Weight::Semibold)).line_height(1.0),
-                svg(WORDMARK.clone()).height(14.0).width((14.0_f32 * 653.0 / 79.0).round()).style(Skin::icon_tint(Color { a: 0.8, ..skin.muted })),
+                crate::widgets::artwork(WORDMARK.clone(), (14.0_f32 * 653.0 / 79.0).round(), 14.0).tint(Color { a: 0.8, ..skin.muted }),
                 space::vertical().height(skin.sp(1.0)),
                 text("Instant replays, recordings, screenshots and quick edits for Linux.").size(skin.type_size(Type::Body)).style(skin.muted_text()),
                 version_row,

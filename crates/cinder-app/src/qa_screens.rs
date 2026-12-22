@@ -777,3 +777,64 @@ fn qa_screens_keys_off() {
     s.send(Message::SelectTab(Tab::Sessions));
     s.shoot("off-sessions");
 }
+
+/// Every icon has all its strokes at every scale, wherever it lands.
+#[test]
+#[ignore = "needs a graphics device"]
+fn qa_screens_icons_whole() {
+    use iced::widget::{pin, stack, svg};
+    let mut s = Stage::new(Size::new(640.0, 360.0));
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/icons/ui");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|x| x == "svg")).collect();
+    files.sort();
+    let icons: Vec<svg::Handle> = files.iter().map(|f| svg::Handle::from_memory(std::fs::read(f).unwrap())).collect();
+    let (cols, cell) = (16, 40.0);
+    let size = Size::new(cols as f32 * cell, icons.len().div_ceil(cols) as f32 * cell);
+    let theme = s.app.theme(iced::window::Id::unique());
+    // How much of each icon is there.
+    let mut ink = |crisp: bool, scale: f32, px: f32, shift: f32, save: Option<&str>| -> Vec<f64> {
+        crate::widgets::set_scale(scale);
+        let all = icons.iter().enumerate().map(|(i, h)| {
+            let one: iced::Element<'_, Message> = if crisp { crate::widgets::artwork(h.clone(), px, px).tint(iced::Color::WHITE).into() } else { svg(h.clone()).width(px).height(px).style(|_, _| svg::Style { color: Some(iced::Color::WHITE) }).into() };
+            pin(one).x((i % cols) as f32 * cell + 10.0 + shift).y((i / cols) as f32 * cell + 10.0 + shift).into()
+        });
+        let mut ui = UserInterface::build(stack(all), size, Cache::new(), &mut s.renderer);
+        ui.draw(&mut s.renderer, &theme, &Style { text_color: iced::Color::WHITE }, mouse::Cursor::Unavailable);
+        let (w, h) = ((size.width * scale) as u32, (size.height * scale) as u32);
+        let img = image::RgbaImage::from_raw(w, h, s.renderer.screenshot(Size::new(w, h), scale, iced::Color::BLACK)).unwrap();
+        if let Some(name) = save {
+            img.save(s.out.join(name)).unwrap();
+        }
+        let mut sums = vec![0.0; icons.len()];
+        for (x, y, p) in img.enumerate_pixels() {
+            let i = (y as f32 / scale / cell) as usize * cols + (x as f32 / scale / cell) as usize;
+            if let Some(v) = sums.get_mut(i) {
+                *v += p[0] as f64;
+            }
+        }
+        sums
+    };
+    let mut broken = [0, 0];
+    for scale in [1.0, 1.0976, 1.2, 1.25, 1.5, 1.75, 2.0] {
+        for px in [13.0, 16.0, 17.0, 18.0] {
+            let whole = ink(true, scale, px, 0.0, None);
+            for shift in [0.2, 0.5, 0.75] {
+                for crisp in [false, true] {
+                    let save = (scale == 1.0976 && px == 17.0 && shift == 0.5).then_some(if crisp { "icons-after.png" } else { "icons-before.png" });
+                    for (i, (a, b)) in ink(crisp, scale, px, shift, save).iter().zip(&whole).enumerate() {
+                        if (a / b - 1.0).abs() > 0.01 {
+                            broken[crisp as usize] += 1;
+                            if crisp {
+                                eprintln!("{} at {px} x{scale} +{shift}: {:.2} of it", files[i].display(), a / b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    crate::widgets::set_scale(1.0);
+    eprintln!("differing: {} the old way, {} now", broken[0], broken[1]);
+    assert!(broken[0] > 0, "this would notice");
+    assert_eq!(broken[1], 0);
+}

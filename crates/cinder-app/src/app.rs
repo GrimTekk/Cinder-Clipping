@@ -1246,6 +1246,7 @@ impl Cinder {
             }
             Message::ScaleFactor(s) => {
                 self.scale = s.clamp(0.5, 4.0);
+                crate::widgets::set_scale(self.scale);
                 self.sync_preview();
             }
             Message::WindowCloseRequested(id) => match self.config.general.on_close {

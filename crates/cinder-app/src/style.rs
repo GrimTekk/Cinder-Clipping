@@ -8,7 +8,7 @@ use cinder_core::theme::{Appearance, ThemeDef};
 use iced::border::Radius;
 use iced::font::{Family, Weight};
 use iced::gradient::Linear;
-use iced::widget::{button, container, scrollable, slider, svg, text, text_input};
+use iced::widget::{button, container, scrollable, slider, text, text_input};
 use iced::{Background, Border, Color, Font, Gradient, Radians, Shadow, Theme, Vector};
 
 pub fn c(x: Rgba) -> Color {
@@ -338,10 +338,6 @@ impl Skin {
 
     pub fn colored(color: Color) -> impl Fn(&Theme) -> text::Style {
         move |_| text::Style { color: Some(color) }
-    }
-
-    pub fn icon_tint(color: Color) -> impl Fn(&Theme, svg::Status) -> svg::Style {
-        move |_, _| svg::Style { color: Some(color) }
     }
 
     // ---- animated buttons (Pressable) ------------------------------------------------

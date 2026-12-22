@@ -18,7 +18,7 @@ pub mod wizard;
 use crate::app::{Cinder, Message, Tab, Toast, ToastKind};
 use crate::icons::Icon;
 use crate::style::{mix, Skin, Type};
-use crate::widgets::{pill_track, pressable, switch as anim_switch};
+use crate::widgets::{artwork, pill_track, pressable, switch as anim_switch};
 use cinder_core::brand::{APP_NAME, APP_SUBTITLE};
 use cinder_core::theme::Corner;
 use cinder_engine::RecordingState;
@@ -123,7 +123,7 @@ fn boot_layer(app: &Cinder) -> Option<El<'_>> {
     let glyph_size = 72.0 + 6.0 * breath + 10.0 * out;
     static GLYPH: std::sync::LazyLock<svg::Handle> =
         std::sync::LazyLock::new(|| svg::Handle::from_memory(include_bytes!("../../../../assets/brand/cinder-glyph.svg").as_slice()));
-    let glyph = svg(GLYPH.clone()).width(glyph_size.round()).height((glyph_size * 160.0 / 180.0).round()).opacity(arrive * fade);
+    let glyph = artwork(GLYPH.clone(), glyph_size.round(), (glyph_size * 160.0 / 180.0).round()).opacity(arrive * fade);
     let glow_r = 150.0 + 24.0 * breath;
     let glow = container(space::horizontal().width(glow_r).height(glow_r)).style(move |_: &iced::Theme| container::Style {
         background: Some(Color { a: (0.10 + 0.06 * breath) * arrive * fade, ..skin.accent }.into()),
@@ -600,7 +600,7 @@ pub fn brand_glyph<'a>(size: f32) -> El<'a> {
         std::sync::LazyLock::new(|| svg::Handle::from_memory(include_bytes!("../../../../assets/brand/cinder-glyph.svg").as_slice()));
     // Whole pixels, so the rasterised logo lands on the pixel grid and stays sharp.
     let size = size.round();
-    svg(GLYPH.clone()).width(size).height((size * 160.0 / 180.0).round()).into()
+    artwork(GLYPH.clone(), size, (size * 160.0 / 180.0).round()).into()
 }
 
 /// "Cinder" over a tracked, understated "CAPTURE".
@@ -613,7 +613,7 @@ pub fn wordmark<'a>(skin: Skin, scale: f32) -> El<'a> {
     let h = (8.0 * scale).round();
     column![
         text(APP_NAME).size((19.0 * scale).round()).font(skin.weight(Weight::Semibold)).line_height(iced::widget::text::LineHeight::Absolute((22.0 * scale).round().into())),
-        svg(CAPTURE.clone()).height(h).width((h * 653.0 / 79.0).round()).style(Skin::icon_tint(Color { a: 0.85, ..skin.muted })),
+        artwork(CAPTURE.clone(), (h * 653.0 / 79.0).round(), h).tint(Color { a: 0.85, ..skin.muted }),
     ]
     .spacing((2.0 * scale).round())
     .into()
@@ -709,9 +709,7 @@ fn toast<'a>(app: &'a Cinder, t: &'a Toast) -> El<'a> {
 // ---- the parts every page uses ----------------------------------------------------------
 
 pub fn icon<'a>(which: Icon, size: f32, color: Color) -> El<'a> {
-    // The renderer takes only the hue from a tint, so see-through icons (and
-    // fading ones) get their alpha as opacity.
-    svg(which.handle()).width(size).height(size).opacity(color.a).style(Skin::icon_tint(Color { a: 1.0, ..color })).into()
+    artwork(which.handle(), size, size).tint(color).into()
 }
 
 pub fn status_dot<'a>(skin: Skin, color: Color, size: f32) -> El<'a> {
