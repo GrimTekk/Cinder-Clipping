@@ -132,9 +132,11 @@ pub fn run(args: &[String]) -> i32 {
                 return 0;
             }
             Ok(Event::PortalToken(t)) => {
-                let mut c = Config::load(&Config::default_path()).unwrap_or_default();
-                c.capture.portal_restore_token = t;
-                let _ = c.save(&Config::default_path());
+                // Never over settings that could not be read.
+                if let Ok(mut c) = Config::load(&Config::default_path()) {
+                    c.capture.portal_restore_token = t;
+                    let _ = c.save(&Config::default_path());
+                }
             }
             Ok(Event::Error(e)) => println!("  error: {e}"),
             Ok(_) => {}

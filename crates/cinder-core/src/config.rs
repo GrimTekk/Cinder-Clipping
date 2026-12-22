@@ -770,6 +770,27 @@ impl Config {
         }
     }
 
+    /// Copy a settings file that could not be read to one beside it, so
+    /// saving can't lose what is in it. Returns the copy; the same contents
+    /// are only ever kept once.
+    pub fn keep_unreadable(path: &Path) -> std::io::Result<PathBuf> {
+        let was = std::fs::read(path)?;
+        let mut n = 1;
+        loop {
+            let to = path.with_extension(if n == 1 { "broken.toml".to_string() } else { format!("broken-{n}.toml") });
+            match std::fs::read(&to) {
+                Ok(kept) if kept == was => return Ok(to),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // (Never over a file made in the meantime.)
+                    let mut f = std::fs::File::create_new(&to)?;
+                    std::io::Write::write_all(&mut f, &was).and_then(|()| f.sync_all()).inspect_err(|_| _ = std::fs::remove_file(&to))?;
+                    return Ok(to);
+                }
+                _ => n += 1,
+            }
+        }
+    }
+
     /// Write atomically (temp file + rename) so a crash never leaves half a file.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         let err = |e| ConfigError::Write(path.into(), e);
@@ -794,6 +815,24 @@ mod tests {
         assert!(!c.audio.mic_enabled, "mic defaults to off");
         assert_eq!(c.capture.replay_seconds, 120);
         assert_eq!(c.appearance.theme, "Cinder");
+    }
+
+    #[test]
+    fn unreadable_settings_are_kept() {
+        let dir = std::env::temp_dir().join(format!("cinder-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[capture\nreplay_seconds = 300").unwrap();
+        assert!(Config::load(&path).is_err());
+        let kept = Config::keep_unreadable(&path).unwrap();
+        assert_eq!(Config::keep_unreadable(&path).unwrap(), kept, "started twice, kept once");
+        Config::default().save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "[capture\nreplay_seconds = 300");
+        std::fs::write(&path, "another = [").unwrap();
+        let second = Config::keep_unreadable(&path).unwrap();
+        assert_ne!(second, kept, "an earlier copy is never written over");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "[capture\nreplay_seconds = 300");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

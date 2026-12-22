@@ -830,7 +830,11 @@ impl Cinder {
         app.hotkeys_live = app.config.hotkeys.clone();
         crate::editor::apply_listen(&app.config);
         if let Some(e) = load_error {
-            app.toast(ToastKind::Error, "Settings file has an error", &format!("{e}. Using defaults; your file was not changed."), None);
+            let kept = match Config::keep_unreadable(&app.config_path) {
+                Ok(p) => format!("Using defaults. Your old settings are kept in {}.", p.display()),
+                Err(why) => format!("Using defaults. Your old settings could not be copied ({why}), so copy the file yourself before changing anything."),
+            };
+            app.toast(ToastKind::Error, "Settings file has an error", &format!("{e}. {kept}"), None);
         }
 
         let mut tasks = vec![app.refresh_library()];
