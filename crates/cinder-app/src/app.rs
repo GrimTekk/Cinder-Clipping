@@ -534,6 +534,8 @@ pub enum Message {
     WizardStep(usize),
     /// The clip popup.
     View(crate::viewer::ViewMsg),
+    /// Play was pressed on a save notification.
+    PlayFromNotification(PathBuf),
     /// Put the settings one setup step covers back to their defaults.
     WizardResetStep(usize),
     /// First-run setup finished or skipped.
@@ -1179,6 +1181,7 @@ impl Cinder {
                     // No window: no preview frames, decoders or textures.
                     self.sync_preview();
                     crate::editor::release(&mut self.editor);
+                    crate::viewer::window_closed(self);
                 }
             }
             Message::Frame(now) => {
@@ -1361,7 +1364,7 @@ impl Cinder {
                             let body = storage_warning_text(&sf);
                             self.toast(ToastKind::Error, "Over your storage limit", &body, None);
                             if self.window.is_none() {
-                                crate::notify::send("Over your storage limit".into(), body, None);
+                                crate::notify::send("Over your storage limit".into(), body, crate::notify::About::Nothing);
                             }
                         }
                         self.storage_warning = shortfall;
@@ -2191,6 +2194,22 @@ impl Cinder {
             }
 
             Message::View(m) => return crate::viewer::update(self, m),
+            Message::PlayFromNotification(path) => {
+                // Wayland doesn't let an app raise its own window, so one
+                // that is already open asks for attention as well.
+                let ask = match self.window {
+                    Some(id) => window::request_user_attention(id, Some(window::UserAttention::Informational)),
+                    None => Task::none(),
+                };
+                let window = self.open_window();
+                if !path.exists() {
+                    self.toast(ToastKind::Error, "Could not play the clip", "It was moved or deleted.", None);
+                    return Task::batch([window, ask]);
+                }
+                crate::editor::pause(&mut self.editor);
+                let play = crate::viewer::update(self, crate::viewer::ViewMsg::OpenWith(path, crate::viewer::Pane::Play));
+                return Task::batch([window, ask, play]);
+            }
             Message::WizardStep(i) => {
                 if self.wizard.is_none() {
                     self.kick(Anim::Wizard, 360);
@@ -2254,7 +2273,7 @@ impl Cinder {
                             let body = format!("Cinder {} is out (you have {}). See About for what's new.", release.version, crate::update::VERSION);
                             self.toast(ToastKind::Info, "Update available", &body, None);
                             if self.window.is_none() && !manual {
-                                crate::notify::send("Cinder update available".into(), body, None);
+                                crate::notify::send("Cinder update available".into(), body, crate::notify::About::Nothing);
                             }
                         }
                         UpdateState::Available(release)
@@ -2514,7 +2533,8 @@ impl Cinder {
                     self.play_cue(cinder_engine::media::preview_audio::Cue::Saved);
                 }
                 if self.notify_saves() {
-                    crate::notify::send("Clip saved".into(), format!("{}\n{body}", library::file_name(&path)), Some(path.clone()));
+                    let about = crate::notify::About::Clip { path: path.clone(), limit: self.config.storage.share_limit_bytes() };
+                    crate::notify::send("Clip saved".into(), format!("{}\n{body}", library::file_name(&path)), about);
                 }
                 return Task::batch([self.index_capture(path, game), self.refresh_library()]);
             }
@@ -2530,7 +2550,7 @@ impl Cinder {
                 let body = format!("{} long", fmt_duration(duration));
                 self.toast(ToastKind::Recording, title, &body, Some(path.clone()));
                 if self.notify_saves() {
-                    crate::notify::send(title.into(), format!("{}\n{body}", library::file_name(&path)), Some(path.clone()));
+                    crate::notify::send(title.into(), format!("{}\n{body}", library::file_name(&path)), crate::notify::About::Recording(path.clone()));
                 }
                 return Task::batch([self.index_capture(path, game), self.refresh_library()]);
             }
@@ -2540,7 +2560,7 @@ impl Cinder {
                 let body = format!("Cinder stopped while saving it. {} was kept.", fmt_duration(duration));
                 self.toast(ToastKind::Recording, &title, &body, Some(path.clone()));
                 // Shown even with save notifications off: it's news.
-                crate::notify::send(title, format!("{}\n{body}", library::file_name(&path)), Some(path.clone()));
+                crate::notify::send(title, format!("{}\n{body}", library::file_name(&path)), crate::notify::About::Recording(path.clone()));
                 return Task::batch([self.index_capture(path, game), self.refresh_library()]);
             }
             Event::ScreenshotSaved { path, copied_to_clipboard } => {
@@ -2571,6 +2591,7 @@ impl Cinder {
             Subscription::run(engine_worker),
             Subscription::run(tray::worker).map(Message::Run),
             Subscription::run(ipc::worker),
+            Subscription::run(crate::notify::worker),
             Subscription::run_with(self.hotkeys_live.clone(), crate::hotkeys::worker).map(Message::Hotkey),
             window::close_requests().map(Message::WindowCloseRequested),
             window::close_events().map(Message::WindowClosed),

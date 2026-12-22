@@ -456,11 +456,15 @@ pub const THUMB_H: u32 = 216;
 pub const POSTER_H: u32 = 720;
 
 fn thumb_cache_path(item: &LibraryItem, height: u32) -> PathBuf {
+    thumb_cache_file(&item.path, item.bytes, item.modified, height)
+}
+
+fn thumb_cache_file(path: &Path, bytes: u64, modified: SystemTime, height: u32) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    item.path.hash(&mut h);
-    item.bytes.hash(&mut h);
-    secs(item.modified).hash(&mut h);
+    path.hash(&mut h);
+    bytes.hash(&mut h);
+    secs(modified).hash(&mut h);
     let name = if height == THUMB_H { format!("{:016x}.png", h.finish()) } else { format!("{:016x}-{height}.png", h.finish()) };
     Config::cache_dir().join("thumbs").join(name)
 }
@@ -486,13 +490,41 @@ pub fn still(item: &LibraryItem, height: u32) -> Option<(u32, u32, Vec<u8>)> {
         let img = img.resize(height * 4, height, image::imageops::FilterType::Triangle).to_rgba8();
         (img.width(), img.height(), img.into_raw())
     };
-    if let Some(dir) = cache.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     if let Some(buf) = image::RgbaImage::from_raw(w, h, rgba.clone()) {
-        let _ = buf.save(&cache);
+        let _ = save_png(&buf, &cache);
     }
     Some((w, h, rgba))
+}
+
+/// Written aside and renamed, so nobody (this app or a notification daemon)
+/// reads a half-written picture.
+fn save_png(img: &image::RgbaImage, to: &Path) -> Option<()> {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    std::fs::create_dir_all(to.parent()?).ok()?;
+    let part = to.with_extension(format!("{}.part", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let done = img.save_with_format(&part, image::ImageFormat::Png).is_ok() && std::fs::rename(&part, to).is_ok();
+    if !done {
+        let _ = std::fs::remove_file(&part);
+    }
+    done.then_some(())
+}
+
+/// A video's thumbnail as a picture file, for the save notification. The
+/// clip isn't in the Library yet then, but the Library finds this one in
+/// the cache afterwards instead of making its own.
+pub fn thumbnail_file(path: &Path) -> Option<PathBuf> {
+    let meta = std::fs::metadata(path).ok()?;
+    let cache = thumb_cache_file(path, meta.len(), meta.modified().ok()?, THUMB_H);
+    if !cache.exists() {
+        let t = cinder_engine::media::thumbs::poster(path, THUMB_H).ok()?;
+        save_png(&image::RgbaImage::from_raw(t.width, t.height, t.rgba)?, &cache)?;
+    }
+    Some(cache)
+}
+
+/// A path as a `file://` address.
+pub fn file_uri(path: &Path) -> String {
+    format!("file://{}", percent_encode(&path.to_string_lossy()))
 }
 
 /// Stills for scrubbing a clip's card: about one a second (keyframes come
@@ -726,7 +758,7 @@ pub fn open_path(path: &Path) {
 
 pub fn reveal(path: &Path) {
     // Ask the file manager to select the file; fall back to opening the folder.
-    let uri = format!("file://{}", percent_encode(&path.to_string_lossy()));
+    let uri = file_uri(path);
     let ok = std::process::Command::new("dbus-send")
         .args([
             "--session",

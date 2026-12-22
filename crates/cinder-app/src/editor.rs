@@ -1252,6 +1252,11 @@ fn want_frame(e: &mut EditorState, t: f64) -> Task<Message> {
     Task::none()
 }
 
+/// Stop playing, as something else is about to.
+pub fn pause(e: &mut EditorState) {
+    e.stop();
+}
+
 /// Leaving the Editor: stop playback, end the previewer thread (its decoders
 /// and hardware surfaces go with it) and drop the viewer's frame.
 pub fn release(e: &mut EditorState) {

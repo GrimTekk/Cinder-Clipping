@@ -598,6 +598,11 @@ pub struct Storage {
 }
 
 impl Storage {
+    /// The size limit for chat copies, in bytes.
+    pub fn share_limit_bytes(&self) -> u64 {
+        self.share_limit_mb.max(1) as u64 * 1024 * 1024
+    }
+
     /// The folder a capture of `game` goes in, under `root`.
     pub fn folder_for(&self, root: &Path, game: Option<&str>) -> PathBuf {
         match game.map(crate::template::sanitize).filter(|g| !g.is_empty() && self.per_game_folders) {

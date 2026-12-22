@@ -220,7 +220,7 @@ fn general(app: &Cinder) -> El<'_> {
                 setting(skin, "Play a sound", "So you know a clip saved without leaving the game.", switch(skin, fb.sound, |v| edit(move |c| c.feedback.sound = v))),
                 setting(skin, "Sound", "OGG, Opus, WAV, MP3 or FLAC. Up to 4 seconds.", sound_controls),
                 setting(skin, "Volume", "", slide(skin, 0.0..=1.0, fb.sound_volume, 0.05, format!("{:.0}%", fb.sound_volume * 100.0), |v| edit(move |c| c.feedback.sound_volume = v))),
-                setting(skin, "Desktop notifications", "Click it to open the clip.", pick(skin, &NotifyWhen::ALL[..], Some(fb.notify), |v| edit(move |c| c.feedback.notify = v))),
+                setting(skin, "Desktop notifications", "Play a clip or copy it for Discord straight from the notification.", pick(skin, &NotifyWhen::ALL[..], Some(fb.notify), |v| edit(move |c| c.feedback.notify = v))),
             ],
         ),
     );

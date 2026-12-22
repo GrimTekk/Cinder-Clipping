@@ -34,7 +34,8 @@ pub fn save(frame: &RawVideoFrame, path: &Path, format: ImageFormat, peak_nits: 
 
 /// Put a file on the clipboard as a file (a `text/uri-list`), so it can be
 /// pasted into Discord or a file manager. Served from a background thread,
-/// as on Wayland the owner keeps the clipboard alive.
+/// as on Wayland the owner keeps the clipboard alive. Blocks for a moment to
+/// learn whether it worked.
 pub fn copy_file_to_clipboard(path: &std::path::Path) -> bool {
     let path = path.to_path_buf();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -45,6 +46,7 @@ pub fn copy_file_to_clipboard(path: &std::path::Path) -> bool {
             {
                 use arboard::SetExtLinux;
                 let _ = tx.send(true);
+                // Returns only once something else is copied, or on failure.
                 cb.set().wait().file_list(&[path])?;
             }
             #[cfg(not(target_os = "linux"))]
@@ -59,7 +61,8 @@ pub fn copy_file_to_clipboard(path: &std::path::Path) -> bool {
             let _ = tx.send(false);
         }
     });
-    rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false)
+    // The clipboard opened; a refusal to take the file follows right away.
+    rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false) && rx.recv_timeout(std::time::Duration::from_millis(200)).unwrap_or(true)
 }
 
 /// Put an image on the clipboard. On Wayland the clipboard is served by the

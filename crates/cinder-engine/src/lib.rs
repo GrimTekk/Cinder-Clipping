@@ -66,6 +66,7 @@ static ENGINE_TX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<e
 /// out or shutting down never cuts a file short. True if all finished.
 pub fn shutdown_and_wait(timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
+    media::share::abandon_all();
     if let Some(tx) = ENGINE_TX.get() {
         let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(engine::EngineMsg::Cmd(Command::Shutdown));
     }

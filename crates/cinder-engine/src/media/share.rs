@@ -8,7 +8,8 @@ use super::thumbs::MediaInfo;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// How a copy will look: what to tell the user before they make it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -110,7 +111,34 @@ fn audio_args(info: &MediaInfo, picked: Option<&[usize]>) -> Vec<String> {
 /// (decode, scale and encode all there: several times faster than the CPU),
 /// otherwise two passes on the CPU. Retries a little smaller if a result is
 /// over the limit. `audio` picks which tracks to keep (see `audio_args`).
-pub fn make(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio: Option<&[usize]>, cancel: &AtomicBool, mut progress: impl FnMut(f32)) -> Result<u64, String> {
+/// `output` appears only once complete.
+pub fn make(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio: Option<&[usize]>, cancel: &AtomicBool, progress: impl FnMut(f32)) -> Result<u64, String> {
+    // Its own name for each copy: a cancelled one may still be stopping.
+    static COPIES: AtomicU32 = AtomicU32::new(0);
+    let mut part = output.as_os_str().to_owned();
+    part.push(format!(".{}.part", COPIES.fetch_add(1, Ordering::Relaxed)));
+    let part = PathBuf::from(part);
+    UNFINISHED.lock().unwrap_or_else(|e| e.into_inner()).push(part.clone());
+    let made = make_at(input, &part, info, max_bytes, audio, cancel, progress).and_then(|bytes| std::fs::rename(&part, output).map(|()| bytes).map_err(|e| e.to_string()));
+    if made.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    UNFINISHED.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != &part);
+    made
+}
+
+/// Copies being made right now.
+static UNFINISHED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Cinder is quitting: drop the copies being made. They can be made again,
+/// so quitting doesn't wait for them; their ffmpeg ends with Cinder.
+pub fn abandon_all() {
+    for part in UNFINISHED.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        let _ = std::fs::remove_file(part);
+    }
+}
+
+fn make_at(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio: Option<&[usize]>, cancel: &AtomicBool, mut progress: impl FnMut(f32)) -> Result<u64, String> {
     let fit = plan(info.duration, info.height, info.fps, max_bytes);
     if std::env::var_os("CINDER_SHARE_CPU").is_none() && std::path::Path::new(&super::video_enc::vaapi_device()).exists() {
         match make_gpu(input, output, info, max_bytes, audio, fit, cancel, &mut progress) {
@@ -163,7 +191,7 @@ fn make_gpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio
             ]
             .map(String::from),
         );
-        a.push(output.display().to_string());
+        a.extend(["-f".into(), "mp4".into(), output.display().to_string()]);
         run(&a, info.duration, cancel, &mut *progress)?;
         let bytes = std::fs::metadata(output).map(|m| m.len()).map_err(|e| e.to_string())?;
         if bytes <= max_bytes {
@@ -179,7 +207,9 @@ fn make_gpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio
 
 #[allow(clippy::too_many_arguments)]
 fn make_cpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio: Option<&[usize]>, mut fit: Fit, cancel: &AtomicBool, progress: &mut impl FnMut(f32)) -> Result<u64, String> {
-    let log_base: PathBuf = std::env::temp_dir().join(format!("cinder-share-{}", std::process::id()));
+    // Its own for each copy: two can run at once.
+    static LOGS: AtomicU32 = AtomicU32::new(0);
+    let log_base: PathBuf = std::env::temp_dir().join(format!("cinder-share-{}-{}", std::process::id(), LOGS.fetch_add(1, Ordering::Relaxed)));
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -224,7 +254,7 @@ fn make_cpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio
                 a.extend(["-an", "-f", "null", "-"].map(String::from));
             } else {
                 a.extend(["-c:a", "aac", "-b:a", &format!("{}k", fit.audio_kbps), "-ac", "2", "-movflags", "+faststart"].map(String::from));
-                a.push(output.display().to_string());
+                a.extend(["-f".into(), "mp4".into(), output.display().to_string()]);
             }
             a
         };
@@ -245,7 +275,17 @@ fn make_cpu(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio
 }
 
 fn run(args: &[String], duration: f64, cancel: &AtomicBool, mut progress: impl FnMut(f32)) -> Result<(), String> {
-    let mut child = Command::new(super::render::ffmpeg_program())
+    let mut cmd = Command::new(super::render::ffmpeg_program());
+    // This thread waits for it below, so it ends only if Cinder does.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
