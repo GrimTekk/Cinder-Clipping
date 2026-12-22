@@ -4,7 +4,7 @@
 
 use super::{button, card, divider, empty_state, icon, icon_button, overline, page_header, segmented, subtitle, switch, El, Kind, Size as BtnSize, COMPACT_BELOW};
 use crate::app::{Cinder, Message};
-use crate::editor::{EdMsg, EditorState, ExportSet, Panel, Track, WAVE_RATE};
+use crate::editor::{EdMsg, EditorState, ExportSet, Panel, TextSet, Track, WAVE_RATE};
 use crate::icons::Icon;
 use crate::style::{mix, Skin, Type};
 use crate::widgets::pressable;
@@ -24,6 +24,8 @@ const AUDIO_H: f32 = 34.0;
 const MUSIC_H: f32 = 40.0;
 /// The timeline's own scrollbar, under the lanes.
 const SCROLL_H: f32 = 10.0;
+/// One row of texts; more when they overlap.
+const TEXT_H: f32 = 24.0;
 const LANE_GAP: f32 = 4.0;
 const HEADER_W: f32 = 132.0;
 /// What a header holds besides the name: its icon, the marks and padding.
@@ -55,6 +57,10 @@ pub(crate) fn ellipsize(s: &str, max: usize) -> String {
 const SNAP_PX: f32 = 8.0;
 /// Pixels from a clip edge that grab the edge instead of the clip.
 const EDGE_PX: f32 = 7.0;
+
+fn once(m: EdMsg) -> EdMsg {
+    EdMsg::Once(Box::new(m))
+}
 
 fn ed(m: EdMsg) -> Message {
     Message::Ed(m)
@@ -128,7 +134,7 @@ pub fn view(app: &Cinder) -> El<'_> {
     let width = content_width(app);
     let lanes_h = lanes_height(tl);
     let timeline_card_h = lanes_h + 40.0 + skin.sp(2.25) * 2.0 + skin.sp(1.5);
-    let fixed = skin.sp(3.0) * 2.0 + 64.0 + skin.sp(2.0) * 3.0 + if e.add_open { 150.0 } else { 0.0 } + if exporting { 84.0 } else { 0.0 };
+    let fixed = skin.sp(3.0) * 2.0 + 80.0 + skin.sp(2.0) * 3.0 + if e.add_open { 150.0 } else { 0.0 } + if exporting { 84.0 } else { 0.0 };
     let side = width >= 880.0;
     let panel_w = app.config.editor.panel_width.clamp(*cinder_core::config::EditorPrefs::PANEL_WIDTH.start(), *cinder_core::config::EditorPrefs::PANEL_WIDTH.end()).min(width * 0.5);
     let viewer_w = if side { width - panel_w - skin.sp(2.0) } else { width } - skin.sp(2.25) * 2.0;
@@ -234,6 +240,9 @@ fn viewer(app: &Cinder, h: f32) -> El<'_> {
     if let Some(keys) = super::overlay::editor_layer(app) {
         layers = layers.push(keys);
     }
+    if let Some(texts) = crate::titles::layer(skin, e) {
+        layers = layers.push(texts);
+    }
     let screen = container(layers.push(overlay)).width(Length::Fill).height(h).clip(true).style(skin.media(skin.r_sm()));
 
     let playing = e.is_playing();
@@ -275,7 +284,7 @@ fn listen_control(app: &Cinder) -> El<'_> {
 fn inspector(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let e = &app.editor;
-    let tabs = segmented(skin, &[(Panel::Clip, if e.track.is_some() { "Track" } else { "Clip" }), (Panel::Audio, "Audio"), (Panel::Export, "Export")], e.panel, |p| ed(EdMsg::Panel(p)));
+    let tabs = segmented(skin, &[(Panel::Clip, if e.track.is_some() { "Track" } else if e.selected.is_some_and(|id| e.timeline.text(id).is_some()) { "Text" } else { "Clip" }), (Panel::Audio, "Audio"), (Panel::Export, "Export")], e.panel, |p| ed(EdMsg::Panel(p)));
     let body = match e.panel {
         Panel::Clip => clip_panel(app),
         Panel::Audio => audio_panel(app),
@@ -331,7 +340,8 @@ fn clip_panel(app: &Cinder) -> El<'_> {
             shortcut(skin, "J / L", "Back / forward one second"),
             shortcut(skin, "S", "Split at the playhead"),
             shortcut(skin, "Q / W", "Trim start / end to the playhead"),
-            shortcut(skin, "Delete", "Remove the selected clips"),
+            shortcut(skin, "T", "Add text at the playhead"),
+            shortcut(skin, "Delete", "Remove what is selected"),
             shortcut(skin, "Ctrl click", "Add a clip to the selection"),
             shortcut(skin, "Shift click", "Select a run of clips"),
             shortcut(skin, "Ctrl A / Esc", "Select all / none"),
@@ -354,7 +364,7 @@ fn clip_panel(app: &Cinder) -> El<'_> {
         let c = &tl.clips[i];
         let speed_row = Row::with_children(SPEED_STEPS.iter().map(|&s| {
             pressable(text(speed_label(s)).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)))
-                .on_press(ed(EdMsg::Speed(s)))
+                .on_press(ed(once(EdMsg::Speed(s))))
                 .selected((c.speed - s).abs() < 1e-6)
                 .padding([5.0, 7.0])
                 .speed(skin.motion)
@@ -436,7 +446,128 @@ fn clip_panel(app: &Cinder) -> El<'_> {
         .spacing(skin.sp(1.25))
         .into();
     }
+    if let Some(t) = tl.text(id) {
+        return text_panel(app, t);
+    }
     text("That clip is gone.").style(skin.muted_text()).into()
+}
+
+/// Colours texts come in.
+const TEXT_COLORS: [u32; 10] = [0xFFFFFF, 0x111111, 0xFFD84D, 0xFF8A3D, 0xFF4D4D, 0xFF5CA8, 0xB07CFF, 0x4DA3FF, 0x3DDCC4, 0x6BE04B];
+
+/// A selected text: its words, look and place.
+fn text_panel<'a>(app: &'a Cinder, t: &'a cinder_core::timeline::TextItem) -> El<'a> {
+    use super::{group, hue};
+    let skin = app.skin;
+    let e = &app.editor;
+    let words: El<'a> = match &e.typing {
+        Some(y) => iced::widget::text_editor(&y.content)
+            .id(iced::widget::Id::new("text-words"))
+            .placeholder("Type something")
+            .on_action(|a| ed(EdMsg::Typed(a)))
+            .min_height(64)
+            .padding([8, 10])
+            .size(skin.type_size(Type::Body))
+            .font(skin.font())
+            .style(skin.area_input())
+            .into(),
+        None => space::vertical().height(64).into(),
+    };
+    let mut col = column![
+        column![
+            text("Text").size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)),
+            text(format!("{} – {} · shows for {}", fmt_tc(t.at), fmt_tc(t.end()), fmt_time(t.len))).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+        ]
+        .spacing(2),
+        words,
+    ]
+    .spacing(skin.sp(1.25));
+    if let Some(y) = e.typing.as_ref().filter(|y| !y.odd.is_empty()) {
+        col = col.push(text(format!("{} shows here but is left out of exports: no font has it as a shape.", y.odd)).size(skin.type_size(Type::Caption)).style(Skin::colored(skin.warning)));
+    }
+    if !t.shows_at(e.playhead) {
+        col = col.push(
+            row![
+                text("Not on screen at the playhead.").size(skin.type_size(Type::Caption)).style(skin.muted_text()).width(Length::Fill),
+                button(skin, Kind::Quiet, None, "Go to it", Some(ed(EdMsg::Seek(t.at))), BtnSize::Sm),
+            ]
+            .align_y(Alignment::Center),
+        );
+    }
+    col.push(text_style(app, t))
+        .push(group(
+            skin,
+            Icon::Move,
+            hue::BLUE,
+            "Place",
+            column![
+                row![place_button(skin, "Top", 0.1), place_button(skin, "Middle", 0.5), place_button(skin, "Bottom", 0.88)].spacing(6),
+                text("Or drag it on the picture; its corners resize it.").size(skin.type_size(Type::Caption)).style(skin.faint_text()),
+            ]
+            .spacing(skin.sp(0.75)),
+        ))
+        .push(
+            row![
+                tip(skin, button(skin, Kind::Secondary, Some(Icon::CopyPlus), "Duplicate", Some(ed(EdMsg::Duplicate)), BtnSize::Sm), "Copy it right after itself", "Ctrl D"),
+                space::horizontal(),
+                button(skin, Kind::Danger, Some(Icon::Trash2), "Remove", Some(ed(EdMsg::Delete)), BtnSize::Sm),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .into()
+}
+
+/// Chips to pick one of a few, wrapping when the panel is narrow.
+fn choices<'a, T: Copy + PartialEq>(skin: Skin, options: &[(T, &'a str)], picked: T, on: impl Fn(T) -> Message) -> El<'a> {
+    Row::with_children(options.iter().map(|&(v, name)| {
+        pressable(text(name).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)))
+            .on_press(on(v))
+            .selected(v == picked)
+            .padding([5.0, 10.0])
+            .speed(skin.motion)
+            .style(skin.chip_i())
+            .into()
+    }))
+    .spacing(4)
+    .wrap()
+    .into()
+}
+
+fn place_button<'a>(skin: Skin, name: &'a str, y: f32) -> El<'a> {
+    button(skin, Kind::Quiet, None, name, Some(ed(EdMsg::TextStyle(TextSet::Row(y)))), BtnSize::Sm)
+}
+
+/// Size, weight, colour and backing, for every selected text; `t` is the one
+/// they are read from.
+fn text_style<'a>(app: &'a Cinder, t: &cinder_core::timeline::TextItem) -> El<'a> {
+    use super::{group, hue};
+    use cinder_core::timeline::{TextBacking, TextWeight, TEXT_SIZES};
+    let skin = app.skin;
+    let set = |s: TextSet| ed(EdMsg::TextStyle(s));
+    let px = t.size * app.editor.timeline.output_size().1 as f32;
+    let colors = Row::with_children(TEXT_COLORS.iter().map(|&c| {
+        iced::widget::button(space::horizontal())
+            .width(22)
+            .height(22)
+            .on_press(set(TextSet::Color(c)))
+            .style(skin.swatch(Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8), t.color == c))
+            .into()
+    }))
+    .spacing(5)
+    .wrap();
+    group(
+        skin,
+        Icon::Type,
+        hue::PINK,
+        "Style",
+        column![
+            fader(skin, "Size", *TEXT_SIZES.start()..=0.3, t.size, 0.002, format!("{px:.0} px"), |v| ed(EdMsg::TextSize(v))),
+            choices(skin, &[(TextWeight::Regular, "Regular"), (TextWeight::SemiBold, "Medium"), (TextWeight::Bold, "Bold")], t.weight, move |w| set(TextSet::Weight(w))),
+            colors,
+            choices(skin, &[(TextBacking::None, "Plain"), (TextBacking::Shadow, "Shadow"), (TextBacking::Outline, "Outline"), (TextBacking::Box, "Box")], t.backing, move |b| set(TextSet::Backing(b))),
+        ]
+        .spacing(skin.sp(1.0)),
+    )
 }
 
 /// Several clips selected: what they add up to, and what can be done to all.
@@ -447,11 +578,9 @@ fn selection_panel(app: &Cinder) -> El<'_> {
     let clips: Vec<_> = tl.clips.iter().filter(|c| e.is_selected(c.id)).collect();
     let music = tl.music.iter().filter(|m| e.is_selected(m.id)).count();
     let length: f64 = clips.iter().map(|c| c.duration()).sum();
-    let what = match (clips.len(), music) {
-        (v, 0) => format!("{v} clips"),
-        (0, m) => format!("{m} music clips"),
-        (v, m) => format!("{v} clips and {m} music"),
-    };
+    let texts: Vec<_> = tl.texts.iter().filter(|t| e.is_selected(t.id)).collect();
+    let count = |n: usize, one: &str, many: &str| (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }));
+    let what = [count(clips.len(), "clip", "clips"), count(music, "music", "music"), count(texts.len(), "text", "texts")].into_iter().flatten().collect::<Vec<_>>().join(", ");
     let common_speed = clips.first().map(|c| c.speed).filter(|s| clips.iter().all(|c| (c.speed - s).abs() < 1e-6));
     let mut col = column![
         column![
@@ -459,13 +588,13 @@ fn selection_panel(app: &Cinder) -> El<'_> {
             text("Ctrl click adds or removes a clip, Shift click selects a run.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
         ]
         .spacing(2),
-        column![kv(skin, "Video length", fmt_time(length)), kv(skin, "Speed", common_speed.map(speed_label).unwrap_or_else(|| "Mixed".into()))].spacing(4),
     ]
     .spacing(skin.sp(1.25));
     if !clips.is_empty() {
+        col = col.push(column![kv(skin, "Video length", fmt_time(length)), kv(skin, "Speed", common_speed.map(speed_label).unwrap_or_else(|| "Mixed".into()))].spacing(4));
         let speed_row = Row::with_children(SPEED_STEPS.iter().map(|&s| {
             pressable(text(speed_label(s)).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)))
-                .on_press(ed(EdMsg::Speed(s)))
+                .on_press(ed(once(EdMsg::Speed(s))))
                 .selected(common_speed.is_some_and(|c| (c - s).abs() < 1e-6))
                 .padding([5.0, 7.0])
                 .speed(skin.motion)
@@ -476,10 +605,13 @@ fn selection_panel(app: &Cinder) -> El<'_> {
         .wrap();
         col = col.push(divider(skin)).push(label(skin, "Speed for all")).push(speed_row);
     }
+    if let Some(t) = texts.iter().find(|t| e.selected == Some(t.id)).or(texts.first()) {
+        col = col.push(text_style(app, t));
+    }
     col.push(divider(skin))
         .push(
             row![
-                button(skin, Kind::Secondary, Some(Icon::CopyPlus), "Duplicate", (!clips.is_empty()).then(|| ed(EdMsg::Duplicate)), BtnSize::Sm),
+                button(skin, Kind::Secondary, Some(Icon::CopyPlus), "Duplicate", Some(ed(EdMsg::Duplicate)), BtnSize::Sm),
                 button(skin, Kind::Quiet, None, "Select none", Some(ed(EdMsg::Select(None))), BtnSize::Sm),
                 space::horizontal(),
                 button(skin, Kind::Danger, Some(Icon::Trash2), "Remove all", Some(ed(EdMsg::Delete)), BtnSize::Sm),
@@ -515,11 +647,20 @@ fn track_panel(app: &Cinder, track: Track) -> El<'_> {
         .into()
     };
     let (lane, name, about) = match track {
+        Track::Text => {
+            let n = tl.texts.len();
+            return column![
+                head("Text".into(), format!("{n} text{} over the picture", if n == 1 { "" } else { "s" })),
+                tip(skin, button(skin, Kind::Secondary, Some(Icon::Plus), "Add text", Some(ed(EdMsg::AddText)), BtnSize::Sm), "At the playhead", "T"),
+            ]
+            .spacing(skin.sp(1.25))
+            .into();
+        }
         Track::Video => {
             let n = tl.clips.len();
             return column![
                 head("Video".into(), format!("{n} clip{} · {}", if n == 1 { "" } else { "s" }, fmt_time(tl.duration()))),
-                tip(skin, button(skin, Kind::Secondary, Some(Icon::Film), "Select everything", Some(ed(EdMsg::SelectAll)), BtnSize::Sm), "Every clip and all music", "Ctrl A"),
+                tip(skin, button(skin, Kind::Secondary, Some(Icon::Film), "Select everything", Some(ed(EdMsg::SelectAll)), BtnSize::Sm), "Every clip, text and piece of music", "Ctrl A"),
             ]
             .spacing(skin.sp(1.25))
             .into();
@@ -557,7 +698,7 @@ fn track_panel(app: &Cinder, track: Track) -> El<'_> {
     let pan = if lane.pan.abs() < 0.01 { "Centre".to_string() } else if lane.pan < 0.0 { format!("L {:.0}", -lane.pan * 100.0) } else { format!("R {:.0}", lane.pan * 100.0) };
     let offset = if lane.offset_ms == 0 { "In sync".to_string() } else { format!("{:+} ms", lane.offset_ms) };
     let max = MAX_LANE_OFFSET_MS as f32;
-    let nudge = |label: &'static str, by: i32| -> El<'_> { button(skin, Kind::Quiet, None, label, Some(ed(EdMsg::LaneOffset(i, lane.offset_ms + by))), BtnSize::Sm) };
+    let nudge = |label: &'static str, by: i32| -> El<'_> { button(skin, Kind::Quiet, None, label, Some(ed(once(EdMsg::LaneOffset(i, lane.offset_ms + by)))), BtnSize::Sm) };
     sound = sound.push(fader(skin, "Balance", -1.0..=1.0, lane.pan, 0.01, pan, move |p| ed(EdMsg::LanePan(i, p))));
     col = col.push(group(skin, Icon::Volume2, hue::GREEN, "Sound", sound)).push(group(
         skin,
@@ -788,8 +929,13 @@ fn export_panel(app: &Cinder) -> El<'_> {
 
 // ---- timeline --------------------------------------------------------------------
 
+/// Height of the text track; none while there are no texts.
+fn text_height(tl: &Timeline) -> Option<f32> {
+    (!tl.texts.is_empty()).then(|| tl.text_rows().1 as f32 * (TEXT_H + 2.0) - 2.0)
+}
+
 fn lanes_height(tl: &Timeline) -> f32 {
-    RULER_H + LANE_GAP + VIDEO_H + tl.shown_lanes().len() as f32 * (AUDIO_H + LANE_GAP) + LANE_GAP + MUSIC_H + LANE_GAP + SCROLL_H
+    text_height(tl).map_or(0.0, |h| h + LANE_GAP) + RULER_H + LANE_GAP + VIDEO_H + tl.shown_lanes().len() as f32 * (AUDIO_H + LANE_GAP) + LANE_GAP + MUSIC_H + LANE_GAP + SCROLL_H
 }
 
 fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
@@ -811,7 +957,7 @@ fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
     let on_clip = tl.locate(e.playhead).is_some();
     // What the selection can do: a track's sound, else the clips.
     let sound = e.track.and_then(|t| match t {
-        Track::Video => None,
+        Track::Text | Track::Video => None,
         Track::Audio(i) => tl.lanes.get(i).map(|l| (t, l)),
         Track::Music => Some((t, &tl.music_lane)),
     });
@@ -831,6 +977,7 @@ fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
         tip(skin, button(skin, Kind::Secondary, Some(Icon::Scissors), "Split", on_clip.then_some(ed(EdMsg::Split)), BtnSize::Sm), "Cut the clip at the playhead", "S"),
         tip(skin, icon_button(skin, Icon::StepBack, on_clip.then_some(ed(EdMsg::TrimStartToPlayhead))), "Trim start to playhead", "Q"),
         tip(skin, icon_button(skin, Icon::StepForward, on_clip.then_some(ed(EdMsg::TrimEndToPlayhead))), "Trim end to playhead", "W"),
+        tip(skin, button(skin, Kind::Secondary, Some(Icon::Type), "Text", on_clip.then_some(ed(EdMsg::AddText)), BtnSize::Sm), "Add text at the playhead", "T"),
         toolbar_gap(skin),
         actions,
         space::horizontal(),
@@ -903,6 +1050,9 @@ fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
     };
     let mut headers = Column::new().spacing(LANE_GAP).width(header_w);
     headers = headers.push(container(text(fmt_tc(e.playhead)).size(skin.type_size(Type::Caption)).font(skin.mono()).style(Skin::colored(skin.accent))).height(RULER_H).align_y(Alignment::Center).padding([0, 4]));
+    if let Some(h) = text_height(tl) {
+        headers = headers.push(head(Track::Text, Icon::Type, "Text", h, None));
+    }
     headers = headers.push(head(Track::Video, Icon::Film, "Video", VIDEO_H, None));
     for i in tl.shown_lanes() {
         let l = &tl.lanes[i];
@@ -942,10 +1092,21 @@ struct Lanes<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Row_ {
     Ruler,
+    Text,
     Video,
     Audio(usize),
     Music,
     Scrollbar,
+}
+
+/// Where a piece of music or a text is on the timeline.
+struct Loose {
+    id: u64,
+    at: f64,
+    end: f64,
+    y: f32,
+    h: f32,
+    text: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -957,17 +1118,27 @@ enum Drag {
     Move { id: u64, x: f32, grab: f32 },
     TrimIn { id: u64, x0: f32, orig: f64, speed: f64 },
     TrimOut { id: u64, x0: f32, orig: f64, speed: f64, start: f64, in_s: f64 },
-    /// Pressed on a music clip, then moved.
-    MusicPress { id: u64, x0: f32, grab: f64 },
-    Music { id: u64, grab: f64 },
+    /// Pressed on music or a text, then moved along.
+    SlidePress { id: u64, x0: f32, grab: f64 },
+    Slide { id: u64, grab: f64 },
     /// Dragging the scrollbar's thumb, grabbed this far into it (seconds).
     Thumb { grab: f64 },
+}
+
+impl Drag {
+    /// Whether it changes the timeline as it goes (between a `Checkpoint`
+    /// and a `DragEnd`).
+    fn edits(self) -> bool {
+        matches!(self, Drag::TrimIn { .. } | Drag::TrimOut { .. } | Drag::Slide { .. })
+    }
 }
 
 #[derive(Default)]
 struct LaneState {
     drag: Option<Drag>,
     hover: Option<Point>,
+    /// The last thing pressed, to tell a double click.
+    click: Option<(u64, std::time::Instant)>,
     ctrl: bool,
     shift: bool,
 }
@@ -987,6 +1158,10 @@ impl Lanes<'_> {
         let mut y = 0.0;
         let mut out = vec![(Row_::Ruler, y, RULER_H)];
         y += RULER_H + LANE_GAP;
+        if let Some(h) = text_height(self.tl()) {
+            out.push((Row_::Text, y, h));
+            y += h + LANE_GAP;
+        }
         out.push((Row_::Video, y, VIDEO_H));
         y += VIDEO_H + LANE_GAP;
         for k in self.tl().shown_lanes() {
@@ -1002,6 +1177,7 @@ impl Lanes<'_> {
 
     fn track_of(row: Row_) -> Option<Track> {
         match row {
+            Row_::Text => Some(Track::Text),
             Row_::Video => Some(Track::Video),
             Row_::Audio(i) => Some(Track::Audio(i)),
             Row_::Music => Some(Track::Music),
@@ -1013,9 +1189,25 @@ impl Lanes<'_> {
     fn under(&self, p: Point) -> Option<u64> {
         match self.row_at(p.y)?.0 {
             Row_::Video | Row_::Audio(_) => self.spans().into_iter().find(|(_, a, b, _)| p.x >= *a && p.x <= *b).map(|(id, ..)| id),
-            Row_::Music => self.tl().music.iter().find(|m| p.x >= self.x(m.at) && p.x <= self.x(m.end())).map(|m| m.id),
+            Row_::Music | Row_::Text => self.loose().into_iter().rev().find(|l| p.x >= self.x(l.at) && p.x <= self.x(l.end) && p.y >= l.y && p.y <= l.y + l.h).map(|l| l.id),
             Row_::Ruler | Row_::Scrollbar => None,
         }
+    }
+
+    /// Music and texts: what sits anywhere along its track.
+    fn loose(&self) -> Vec<Loose> {
+        let tl = self.tl();
+        let (my, mh) = self.music_row();
+        let mut out: Vec<Loose> = tl.music.iter().map(|m| Loose { id: m.id, at: m.at, end: m.end(), y: my, h: mh, text: false }).collect();
+        if let Some((_, ty, _)) = self.rows().into_iter().find(|r| r.0 == Row_::Text) {
+            let (rows, _) = tl.text_rows();
+            out.extend(tl.texts.iter().zip(rows).map(|(t, row)| Loose { id: t.id, at: t.at, end: t.end(), y: ty + row as f32 * (TEXT_H + 2.0), h: TEXT_H, text: true }));
+        }
+        out
+    }
+
+    fn video_y(&self) -> f32 {
+        self.rows().into_iter().find(|r| r.0 == Row_::Video).map_or(RULER_H + LANE_GAP, |r| r.1)
     }
 
     fn music_row(&self) -> (f32, f32) {
@@ -1044,13 +1236,15 @@ impl Lanes<'_> {
         Some(((w - tw) * (self.scroll / travel) as f32, tw))
     }
 
-    fn snap(&self, t: f64, skip_playhead: bool) -> f64 {
+    /// `moving` is what is being dragged, which doesn't snap to itself.
+    fn snap(&self, t: f64, skip_playhead: bool, moving: Option<u64>) -> f64 {
         if !self.e.snap {
             return t;
         }
         let mut targets = self.tl().cuts();
         if !skip_playhead {
             targets.push(self.e.playhead);
+            targets.extend(self.loose().iter().filter(|l| Some(l.id) != moving).flat_map(|l| [l.at, l.end]));
         }
         targets
             .into_iter()
@@ -1109,14 +1303,21 @@ impl canvas::Program<Message> for Lanes<'_> {
                 // Select it too (keeping a selection it's part of), so the
                 // inspector shows what the menu acts on.
                 let (select, target) = match self.under(p) {
-                    Some(id) => (EdMsg::Focus(id), if row == Row_::Music { MenuTarget::EditorMusic(id) } else { MenuTarget::EditorClip(id) }),
+                    Some(id) => (EdMsg::Focus(id), match row {
+                        Row_::Music => MenuTarget::EditorMusic(id),
+                        Row_::Text => MenuTarget::EditorText(id),
+                        _ => MenuTarget::EditorClip(id),
+                    }),
                     None => {
                         let t = Self::track_of(row)?;
                         (EdMsg::SelectTrack(t), MenuTarget::EditorTrack(t))
                     }
                 };
-                state.drag = None;
-                Some(Action::publish(Message::Batch(vec![ed(select), Message::OpenMenu(target, at)])).and_capture())
+                let mut msgs = vec![ed(select), Message::OpenMenu(target, at)];
+                if state.drag.take().is_some_and(Drag::edits) {
+                    msgs.insert(0, ed(EdMsg::DragEnd));
+                }
+                Some(Action::publish(Message::Batch(msgs)).and_capture())
             }
             mouse::Event::ButtonPressed(mouse::Button::Left) => {
                 let p = cursor.position_in(bounds)?;
@@ -1161,32 +1362,40 @@ impl canvas::Program<Message> for Lanes<'_> {
                             } else {
                                 continue;
                             }
-                            return Some(Action::publish(ed(EdMsg::Checkpoint)).and_capture());
+                            return Some(Action::publish(ed(EdMsg::Batch(vec![EdMsg::Select(Some(id)), EdMsg::Checkpoint]))).and_capture());
                         }
                         // On nothing: deselect, and move the playhead there.
                         state.drag = Some(Drag::Scrub);
                         Some(Action::publish(ed(EdMsg::Batch(vec![EdMsg::Select(None), EdMsg::Seek(t)]))).and_capture())
                     }
-                    Row_::Music => {
-                        for m in &tl.music {
-                            let (a, b) = (self.x(m.at), self.x(m.end()));
-                            if p.x < a - EDGE_PX || p.x > b + EDGE_PX {
+                    Row_::Music | Row_::Text => {
+                        for l in self.loose().into_iter().rev() {
+                            let (a, b) = (self.x(l.at), self.x(l.end));
+                            if p.x < a - EDGE_PX || p.x > b + EDGE_PX || p.y < l.y || p.y > l.y + l.h {
                                 continue;
                             }
                             if (state.ctrl || state.shift) && p.x >= a && p.x <= b {
                                 state.drag = None;
-                                return Some(Action::publish(ed(EdMsg::SelectToggle(m.id))).and_capture());
+                                return Some(Action::publish(ed(EdMsg::SelectToggle(l.id))).and_capture());
                             }
-                            let edge = b - a > EDGE_PX * 3.0 && ((p.x - a).abs() <= EDGE_PX || (p.x - b).abs() <= EDGE_PX);
-                            state.drag = Some(if (p.x - a).abs() <= EDGE_PX && b - a > EDGE_PX * 3.0 {
-                                Drag::TrimIn { id: m.id, x0: p.x, orig: m.in_s, speed: 1.0 }
-                            } else if (p.x - b).abs() <= EDGE_PX && b - a > EDGE_PX * 3.0 {
-                                Drag::TrimOut { id: m.id, x0: p.x, orig: m.out_s, speed: 1.0, start: m.at, in_s: m.in_s }
+                            let again = state.click.take().is_some_and(|(id, at)| id == l.id && at.elapsed().as_millis() < 400);
+                            if l.text && again {
+                                return Some(Action::publish(ed(EdMsg::EditText(l.id))).and_capture());
+                            }
+                            state.click = Some((l.id, std::time::Instant::now()));
+                            // What is kept of a file, or a text's own times.
+                            let (in_s, out_s) = tl.music.iter().find(|m| m.id == l.id).map_or((l.at, l.end), |m| (m.in_s, m.out_s));
+                            let wide = b - a > EDGE_PX * 3.0;
+                            let (head, tail) = (wide && (p.x - a).abs() <= EDGE_PX, wide && (p.x - b).abs() <= EDGE_PX);
+                            state.drag = Some(if head {
+                                Drag::TrimIn { id: l.id, x0: p.x, orig: in_s, speed: 1.0 }
+                            } else if tail {
+                                Drag::TrimOut { id: l.id, x0: p.x, orig: out_s, speed: 1.0, start: l.at, in_s }
                             } else {
-                                Drag::MusicPress { id: m.id, x0: p.x, grab: t - m.at }
+                                Drag::SlidePress { id: l.id, x0: p.x, grab: t - l.at }
                             });
-                            let select = EdMsg::Select(Some(m.id));
-                            return Some(Action::publish(ed(if edge { EdMsg::Batch(vec![select, EdMsg::Checkpoint]) } else { select })).and_capture());
+                            let select = EdMsg::Select(Some(l.id));
+                            return Some(Action::publish(ed(if head || tail { EdMsg::Batch(vec![select, EdMsg::Checkpoint]) } else { select })).and_capture());
                         }
                         // On nothing: deselect, and move the playhead there.
                         state.drag = Some(Drag::Scrub);
@@ -1211,12 +1420,12 @@ impl canvas::Program<Message> for Lanes<'_> {
                         let per_px = (self.e.span() - self.e.visible()) / (bounds.width - tw).max(1.0) as f64;
                         EdMsg::ScrollTo(x as f64 * per_px - grab)
                     }
-                    Drag::Scrub => EdMsg::Seek(self.snap(t, true)),
-                    Drag::MusicPress { id, x0, grab } => {
+                    Drag::Scrub => EdMsg::Seek(self.snap(t, true, None)),
+                    Drag::SlidePress { id, x0, grab } => {
                         if (x - x0).abs() < 4.0 {
                             return None;
                         }
-                        state.drag = Some(Drag::Music { id, grab });
+                        state.drag = Some(Drag::Slide { id, grab });
                         EdMsg::Checkpoint
                     }
                     Drag::Press { id, x0, grab } => {
@@ -1234,23 +1443,25 @@ impl canvas::Program<Message> for Lanes<'_> {
                         // A music clip's head stays put in time, so snap it.
                         let mut v = orig + dt * speed;
                         if let Some(m) = tl.music.iter().find(|m| m.id == id) {
-                            let at = self.snap(m.at + (v - m.in_s), false);
+                            let at = self.snap(m.at + (v - m.in_s), false, Some(id));
                             v = m.in_s + (at - m.at);
+                        } else if tl.text(id).is_some() {
+                            v = self.snap(v, false, Some(id));
                         }
                         EdMsg::TrimIn(id, v)
                     }
                     Drag::TrimOut { id, orig, speed, start, in_s, .. } => {
-                        let end = self.snap(start + (orig + dt * speed - in_s) / speed, false);
+                        let end = self.snap(start + (orig + dt * speed - in_s) / speed, false, Some(id));
                         EdMsg::TrimOut(id, in_s + (end - start) * speed)
                     }
-                    Drag::Music { id, grab } => {
-                        let len = tl.music.iter().find(|m| m.id == id).map(|m| m.duration()).unwrap_or(0.0);
-                        let mut at = self.snap(t - grab, false);
+                    Drag::Slide { id, grab } => {
+                        let len = self.loose().iter().find(|l| l.id == id).map_or(0.0, |l| l.end - l.at);
+                        let mut at = self.snap(t - grab, false, Some(id));
                         // Snap the tail too.
                         if (at - (t - grab)).abs() < 1e-9 {
-                            at = self.snap(t - grab + len, false) - len;
+                            at = self.snap(t - grab + len, false, Some(id)) - len;
                         }
-                        EdMsg::MusicAt(id, at)
+                        EdMsg::SlideTo(id, at)
                     }
                 };
                 Some(Action::publish(ed(msg)).and_capture())
@@ -1263,7 +1474,7 @@ impl canvas::Program<Message> for Lanes<'_> {
                     let to = if cut > from { cut - 1 } else { cut };
                     return Some(Action::publish(ed(EdMsg::MoveClip(id, to))).and_capture());
                 }
-                if matches!(drag, Drag::TrimIn { .. } | Drag::TrimOut { .. } | Drag::Music { .. }) {
+                if drag.edits() {
                     return Some(Action::publish(ed(EdMsg::DragEnd)).and_capture());
                 }
                 Some(Action::request_redraw().and_capture())
@@ -1301,7 +1512,7 @@ impl canvas::Program<Message> for Lanes<'_> {
             return mouse::Interaction::default();
         }
         match state.drag {
-            Some(Drag::Move { .. } | Drag::Music { .. } | Drag::Thumb { .. }) => return mouse::Interaction::Grabbing,
+            Some(Drag::Move { .. } | Drag::Slide { .. } | Drag::Thumb { .. }) => return mouse::Interaction::Grabbing,
             Some(Drag::TrimIn { .. } | Drag::TrimOut { .. }) => return mouse::Interaction::ResizingHorizontally,
             Some(_) => return mouse::Interaction::Pointer,
             None => {}
@@ -1321,9 +1532,9 @@ impl canvas::Program<Message> for Lanes<'_> {
                 }
                 mouse::Interaction::default()
             }
-            Some(Row_::Music) => {
-                for m in &self.tl().music {
-                    let (a, b) = (self.x(m.at), self.x(m.end()));
+            Some(Row_::Music | Row_::Text) => {
+                for l in self.loose().into_iter().rev().filter(|l| p.y >= l.y && p.y <= l.y + l.h) {
+                    let (a, b) = (self.x(l.at), self.x(l.end));
                     if b - a > EDGE_PX * 3.0 && ((p.x - a).abs() <= EDGE_PX || (p.x - b).abs() <= EDGE_PX) {
                         return mouse::Interaction::ResizingHorizontally;
                     }
@@ -1384,7 +1595,7 @@ impl Lanes<'_> {
         }
 
         let rows = self.rows();
-        let video_y = rows[1].1;
+        let video_y = self.video_y();
         let lay = self.e.layout();
         for (ci, c) in tl.clips.iter().enumerate() {
             let d = c.duration();
@@ -1460,7 +1671,7 @@ impl Lanes<'_> {
         let skin = self.skin;
         let tl = self.tl();
         let rows = self.rows();
-        let video_y = rows[1].1;
+        let video_y = self.video_y();
         let (my, mh) = self.music_row();
         let full_h = my + mh;
         let hair = skin.hairline();
@@ -1557,6 +1768,31 @@ impl Lanes<'_> {
                 });
             }
         }
+        // Texts.
+        for (l, t) in self.loose().iter().filter(|l| l.text).filter_map(|l| Some((l, tl.text(l.id)?))) {
+            let (a0, b) = (self.x(l.at), self.x(l.end));
+            if b < -8.0 || a0 > w + 8.0 {
+                continue;
+            }
+            let a = a0.max(-8.0);
+            let cw = (b.min(w + 8.0) - a - 2.0).max(1.0);
+            let selected = self.e.is_selected(l.id);
+            let tint = super::hue::PINK;
+            let shape = Path::rounded_rectangle(Point::new(a + 1.0, l.y), Size::new(cw, l.h), 5.0.into());
+            frame.fill(&shape, mix(skin.surface, tint, if selected { 0.42 } else if hovered == Some(l.id) { 0.36 } else { 0.28 }));
+            frame.stroke(&shape, Stroke::default().with_color(if selected { skin.accent } else { skin.soft(tint, 0.6) }).with_width(if selected { 2.0 } else { 1.0 }));
+            if cw > 24.0 {
+                frame.fill_text(canvas::Text {
+                    content: ellipsize(&t.label(), ((cw - 14.0) / 6.2).max(1.0) as usize),
+                    position: Point::new(a.max(0.0) + 8.0, l.y + l.h / 2.0),
+                    color: skin.text,
+                    size: 11.0.into(),
+                    font: skin.weight(Weight::Medium),
+                    align_y: iced::alignment::Vertical::Center,
+                    ..canvas::Text::default()
+                });
+            }
+        }
         if tl.music.is_empty() && w > 300.0 {
             frame.fill_text(canvas::Text {
                 content: "Import an audio file to add music".into(),
@@ -1640,7 +1876,11 @@ impl Lanes<'_> {
             let edge = if let Some((a, b)) = tl.clips.iter().position(|c| c.id == id).map(|i| self.e.layout()[i]) {
                 Some((if head { a } else { b }, if head { tl.clips.iter().find(|c| c.id == id).map(|c| c.in_s) } else { tl.clips.iter().find(|c| c.id == id).map(|c| c.out_s) }))
             } else {
-                tl.music.iter().find(|m| m.id == id).map(|m| (if head { m.at } else { m.end() }, Some(if head { m.in_s } else { m.out_s })))
+                tl.music
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map(|m| (if head { m.at } else { m.end() }, Some(if head { m.in_s } else { m.out_s })))
+                    .or_else(|| tl.text(id).map(|t| (if head { t.at } else { t.end() }, None)))
             };
             if let Some((t, src)) = edge {
                 let x = self.x(t);

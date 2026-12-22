@@ -82,6 +82,86 @@ impl AudioClip {
     }
 }
 
+/// How heavy a text's letters are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextWeight {
+    Regular,
+    SemiBold,
+    #[default]
+    Bold,
+}
+
+/// What keeps a text readable over the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextBacking {
+    None,
+    Shadow,
+    #[default]
+    Outline,
+    Box,
+}
+
+/// Words shown over the picture for a while. Sizes and places are shares of
+/// the picture, so they hold at any output resolution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextItem {
+    pub id: u64,
+    pub text: String,
+    /// Timeline start and length, in seconds.
+    pub at: f64,
+    pub len: f64,
+    /// The middle of the text, 0 to 1 across and down the picture.
+    pub x: f32,
+    pub y: f32,
+    /// Letter size, as a share of the picture's height.
+    pub size: f32,
+    /// 0xRRGGBB
+    pub color: u32,
+    pub weight: TextWeight,
+    pub backing: TextBacking,
+}
+
+impl Default for TextItem {
+    fn default() -> Self {
+        Self { id: 0, text: String::new(), at: 0.0, len: 3.0, x: 0.5, y: 0.82, size: 0.08, color: 0xFFFFFF, weight: TextWeight::default(), backing: TextBacking::default() }
+    }
+}
+
+impl TextItem {
+    /// Line height, outline, shadow and box padding, in letter sizes.
+    pub const LINE: f32 = 1.2;
+    pub const OUTLINE: f32 = 0.07;
+    pub const SHADOW: f32 = 0.05;
+    pub const PAD_X: f32 = 0.35;
+    pub const PAD_Y: f32 = 0.12;
+    /// How see-through the shadow and box are.
+    pub const SHADE: f32 = 0.6;
+
+    pub fn end(&self) -> f64 {
+        self.at + self.len
+    }
+    pub fn shows_at(&self, t: f64) -> bool {
+        t >= self.at && t < self.end()
+    }
+    /// The lines to draw. (A box or selection needs one even when empty.)
+    pub fn lines(&self) -> Vec<&str> {
+        self.text.split('\n').map(|l| l.trim_end_matches('\r')).collect()
+    }
+    /// One line, for lists and the timeline.
+    pub fn label(&self) -> String {
+        let s = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if s.is_empty() { "Empty text".into() } else { s }
+    }
+}
+
+/// Sizes a text can have, as a share of the picture's height.
+pub const TEXT_SIZES: std::ops::RangeInclusive<f32> = 0.02..=0.5;
+/// The shortest a text can be shown for.
+const MIN_TEXT: f64 = 0.1;
+
 /// Mixer settings of one audio lane.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -383,6 +463,7 @@ const CORE_LANES: [&str; 4] = ["Master", "Game", "Mic", "Audio"];
 pub struct Timeline {
     pub clips: Vec<Clip>,
     pub music: Vec<AudioClip>,
+    pub texts: Vec<TextItem>,
     pub lanes: Vec<Lane>,
     pub music_lane: Lane,
     pub export: ExportSettings,
@@ -448,7 +529,59 @@ impl Timeline {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.clips.is_empty() && self.music.is_empty()
+        self.clips.is_empty() && self.music.is_empty() && self.texts.is_empty()
+    }
+
+    /// Whether anything on the timeline has this id.
+    pub fn has(&self, id: u64) -> bool {
+        self.ids().any(|i| i == id)
+    }
+
+    /// Everything that can be selected: clips, music and texts.
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.clips.iter().map(|c| c.id).chain(self.music.iter().map(|m| m.id)).chain(self.texts.iter().map(|t| t.id))
+    }
+
+    /// How far anything reaches: the video, music or a text.
+    pub fn reach(&self) -> f64 {
+        self.music.iter().map(AudioClip::end).chain(self.texts.iter().map(TextItem::end)).fold(self.duration(), f64::max)
+    }
+
+    pub fn text(&self, id: u64) -> Option<&TextItem> {
+        self.texts.iter().find(|t| t.id == id)
+    }
+    pub fn text_mut(&mut self, id: u64) -> Option<&mut TextItem> {
+        self.texts.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Put a text on the timeline at `at`, for three seconds or what is
+    /// left of the video.
+    pub fn add_text(&mut self, text: &str, at: f64) -> u64 {
+        let id = self.id();
+        let end = self.duration();
+        let at = at.min(end - 0.5).max(0.0);
+        let len = if end - at > 0.4 { (end - at).min(3.0) } else { 3.0 };
+        self.texts.push(TextItem { id, text: text.into(), at, len, ..TextItem::default() });
+        id
+    }
+
+    /// Texts shown at the same time go on rows of their own: each text's
+    /// row, and how many rows there are.
+    pub fn text_rows(&self) -> (Vec<usize>, usize) {
+        let mut order: Vec<usize> = (0..self.texts.len()).collect();
+        order.sort_by(|a, b| self.texts[*a].at.total_cmp(&self.texts[*b].at));
+        let mut ends: Vec<f64> = Vec::new();
+        let mut rows = vec![0; self.texts.len()];
+        for i in order {
+            let t = &self.texts[i];
+            let row = ends.iter().position(|e| *e <= t.at + 1e-6).unwrap_or(ends.len());
+            if row == ends.len() {
+                ends.push(0.0);
+            }
+            ends[row] = t.end();
+            rows[i] = row;
+        }
+        (rows, ends.len())
     }
 
     /// Length of the video lane.
@@ -611,6 +744,7 @@ impl Timeline {
             && !x.motion_blur.enabled
             && x.audio == AudioMode::Tracks
             && !x.keys
+            && self.texts.is_empty()
             && (self.music.is_empty() || self.music_lane.muted)
             && self.lanes.iter().all(|l| l.muted || l.is_neutral())
             && self.clips.iter().all(|c| {
@@ -652,15 +786,28 @@ impl Timeline {
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
-        let before = self.clips.len() + self.music.len();
+        let had = self.has(id);
         self.clips.retain(|c| c.id != id);
         self.music.retain(|c| c.id != id);
+        self.texts.retain(|t| t.id != id);
         self.sync_lanes();
-        before != self.clips.len() + self.music.len()
+        had
     }
 
-    /// Copy a clip in right after itself.
+    /// Copy a clip, a piece of music or a text in right after itself.
     pub fn duplicate(&mut self, id: u64) -> Option<u64> {
+        if let Some(mut t) = self.text(id).cloned() {
+            t.id = self.id();
+            t.at = t.end();
+            self.texts.push(t);
+            return Some(self.next_id);
+        }
+        if let Some(mut m) = self.music.iter().find(|m| m.id == id).cloned() {
+            m.id = self.id();
+            m.at = m.end();
+            self.music.push(m);
+            return Some(self.next_id);
+        }
         let i = self.index_of(id)?;
         let mut copy = self.clips[i].clone();
         copy.id = self.id();
@@ -699,7 +846,8 @@ impl Timeline {
         }
     }
 
-    /// Move a clip's in point, in source seconds.
+    /// Move a clip's in point, in source seconds (for a text: its start on
+    /// the timeline).
     pub fn set_in(&mut self, id: u64, in_s: f64) {
         if let Some(c) = self.clips.iter_mut().find(|c| c.id == id) {
             c.in_s = in_s.clamp(0.0, c.out_s - MIN_CLIP);
@@ -708,21 +856,31 @@ impl Timeline {
             m.in_s = in_s.clamp(0.0, m.out_s - MIN_CLIP);
             // Trimming the head keeps the rest where it was in time.
             m.at = (m.at + (m.in_s - old)).max(0.0);
+        } else if let Some(t) = self.text_mut(id) {
+            let end = t.end();
+            t.at = in_s.clamp(0.0, end - MIN_TEXT);
+            t.len = end - t.at;
         }
     }
 
-    /// Move a clip's out point, in source seconds.
+    /// Move a clip's out point, in source seconds (for a text: its end on
+    /// the timeline).
     pub fn set_out(&mut self, id: u64, out_s: f64) {
         if let Some(c) = self.clips.iter_mut().find(|c| c.id == id) {
             c.out_s = out_s.clamp(c.in_s + MIN_CLIP, c.source_duration);
         } else if let Some(m) = self.music.iter_mut().find(|m| m.id == id) {
             m.out_s = out_s.clamp(m.in_s + MIN_CLIP, m.source_duration);
+        } else if let Some(t) = self.text_mut(id) {
+            t.len = (out_s - t.at).max(MIN_TEXT);
         }
     }
 
-    pub fn set_music_at(&mut self, id: u64, at: f64) {
+    /// Move a piece of music or a text along the timeline.
+    pub fn set_at(&mut self, id: u64, at: f64) {
         if let Some(m) = self.music.iter_mut().find(|m| m.id == id) {
             m.at = at.max(0.0);
+        } else if let Some(t) = self.text_mut(id) {
+            t.at = at.max(0.0);
         }
     }
 
@@ -845,7 +1003,7 @@ mod tests {
         let m = t.add_music("/m/song.flac".into(), 30.0, 2.0);
         t.set_in(m, 5.0);
         assert_eq!((t.music[0].at, t.music[0].duration()), (7.0, 25.0));
-        t.set_music_at(m, -3.0);
+        t.set_at(m, -3.0);
         assert_eq!(t.music[0].at, 0.0);
     }
 
@@ -934,4 +1092,33 @@ mod tests {
         assert_eq!(b.mix_lanes(), vec![0, 1]);
     }
 
+
+    #[test]
+    fn texts_move_trim_and_stack() {
+        let mut t = Timeline::default();
+        t.add_clip("/v/a.mkv".into(), 10.0, 1920, 1080, 60.0, 1);
+        assert!(t.can_stream_copy() || t.export.resolution != Resolution::Source || t.export.audio != AudioMode::Tracks);
+        let a = t.add_text("GG", 2.0);
+        let b = t.add_text("Late", 10.0);
+        assert!(!t.can_stream_copy());
+        let late = t.text(b).unwrap();
+        assert!((late.at - 9.5).abs() < 1e-9 && (late.end() - 10.0).abs() < 1e-9, "fits before the end");
+        t.set_in(a, 3.0);
+        assert_eq!((t.text(a).unwrap().at, t.text(a).unwrap().end()), (3.0, 5.0));
+        t.set_out(a, 4.0);
+        assert_eq!(t.text(a).unwrap().len, 1.0);
+        t.set_in(a, 99.0);
+        assert!(t.text(a).unwrap().len >= MIN_TEXT - 1e-9);
+        let c = t.duplicate(a).unwrap();
+        assert_ne!(a, c);
+        assert_eq!(t.text_rows().1, 1, "one after the other share a row");
+        t.set_at(c, t.text(a).unwrap().at);
+        let (rows, n) = t.text_rows();
+        assert!(n == 2 && rows[0] != rows[2]);
+        assert!(t.remove(a) && !t.has(a));
+        // Projects saved before there were texts still open.
+        let mut v = serde_json::to_value(&t).unwrap();
+        v.as_object_mut().unwrap().remove("texts");
+        assert!(serde_json::from_value::<Timeline>(v).unwrap().texts.is_empty());
+    }
 }

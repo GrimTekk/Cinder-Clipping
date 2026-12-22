@@ -10,12 +10,13 @@
 use crate::app::{blocking, Cinder, Message, Tab, ToastKind};
 use crate::library;
 use cinder_core::config::{Config, Container};
-use cinder_core::timeline::{AudioMode, BlurQuality, ExportCodec, ExportPreset, ExportQuality, Resolution, Timeline, MAX_LANE_OFFSET_MS};
+use cinder_core::timeline::{AudioMode, BlurQuality, ExportCodec, ExportPreset, ExportQuality, Resolution, TextBacking, TextWeight, Timeline, MAX_LANE_OFFSET_MS, TEXT_SIZES};
 use cinder_engine::media::preview_audio::{AudioPlan, LiveMix, MixParams};
 use cinder_engine::media::frame::VideoFrame;
 use cinder_engine::media::{player, render, thumbs};
 use iced::futures::SinkExt;
 use iced::widget::image::Handle;
+use iced::widget::text_editor;
 use iced::{Subscription, Task};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -85,9 +86,35 @@ pub struct TrimPreview {
     pub d0: f64,
 }
 
+/// The words of a text in the side panel's field.
+pub struct Typing {
+    pub id: u64,
+    pub content: text_editor::Content,
+    /// Letters exports can't draw.
+    pub odd: String,
+}
+
+impl Typing {
+    fn words(content: &text_editor::Content) -> String {
+        let t = content.text();
+        t.strip_suffix('\n').map(str::to_string).unwrap_or(t)
+    }
+}
+
+/// One thing about how selected texts look.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TextSet {
+    Color(u32),
+    Weight(TextWeight),
+    Backing(TextBacking),
+    /// Height on the picture, 0 to 1, in the middle across.
+    Row(f32),
+}
+
 /// A track of the timeline, as selected by its header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Track {
+    Text,
     Video,
     /// Index into the timeline's lanes.
     Audio(usize),
@@ -109,6 +136,11 @@ pub struct EditorState {
     track_click: Option<(Track, Instant)>,
     /// The slider being moved and when it last did: one undo step per move.
     slide: Option<(Slide, Instant)>,
+    /// The timeline before the edit under way, until it is known to have
+    /// changed anything (see [`Self::settle`]).
+    before: Option<Timeline>,
+    /// An edit by dragging on the timeline or picture is under way.
+    dragging: bool,
     /// 1 fits the whole timeline in view.
     pub zoom: f32,
     /// Timeline time at the left edge of the lanes, in seconds.
@@ -129,6 +161,8 @@ pub struct EditorState {
     /// change under the mouse (and stays after, until the next zoom).
     span_lock: Option<f64>,
     pub snap: bool,
+    /// The selected text's words, being typed in the side panel.
+    pub typing: Option<Typing>,
     /// A lane being renamed: (its index, the name typed so far).
     pub renaming: Option<(usize, String)>,
     /// While the side panel is being resized: its width when grabbed, and
@@ -175,6 +209,8 @@ impl Default for EditorState {
             track: None,
             track_click: None,
             slide: None,
+            before: None,
+            dragging: false,
             zoom: 1.0,
             scroll: 0.0,
             view_w: std::cell::Cell::new(800.0),
@@ -183,6 +219,7 @@ impl Default for EditorState {
             trim_preview: None,
             span_lock: None,
             snap: true,
+            typing: None,
             renaming: None,
             panel_drag: None,
             panel: Panel::Clip,
@@ -228,14 +265,18 @@ impl EditorState {
     /// Forget selected clips that no longer exist.
     fn prune_selection(&mut self) {
         let tl = &self.timeline;
-        self.selection.retain(|id| tl.index_of(*id).is_some() || tl.music.iter().any(|m| m.id == *id));
+        self.selection.retain(|id| tl.has(*id));
         if self.selected.is_some_and(|id| !self.selection.contains(&id)) {
             self.selected = self.selection.iter().next_back().copied();
         }
-        if let Some(Track::Audio(i)) = self.track
-            && !self.timeline.shown_lanes().contains(&i) {
-                self.track = None;
-            }
+        let gone = match self.track {
+            Some(Track::Audio(i)) => !self.timeline.shown_lanes().contains(&i),
+            Some(Track::Text) => self.timeline.texts.is_empty(),
+            _ => false,
+        };
+        if gone {
+            self.track = None;
+        }
     }
 
     fn select_track(&mut self, track: Track) {
@@ -254,7 +295,7 @@ impl EditorState {
 
     fn lane_mut(&mut self, track: Track) -> Option<&mut cinder_core::timeline::Lane> {
         match track {
-            Track::Video => None,
+            Track::Text | Track::Video => None,
             Track::Audio(i) => self.timeline.lanes.get_mut(i),
             Track::Music => Some(&mut self.timeline.music_lane),
         }
@@ -267,7 +308,7 @@ impl EditorState {
         let any_solo = tl.music_lane.solo || tl.lanes.iter().any(|l| l.solo);
         let live = |l: &cinder_core::timeline::Lane| if any_solo { l.solo } else { !l.muted };
         match track {
-            Track::Video => true,
+            Track::Text | Track::Video => true,
             Track::Audio(i) => tl.lanes.get(i).is_some_and(live),
             Track::Music => live(&tl.music_lane),
         }
@@ -302,7 +343,7 @@ impl EditorState {
     /// Seconds the timeline shows, end to end, at zoom 1.
     pub fn span(&self) -> f64 {
         let tl = &self.timeline;
-        let s = tl.duration().max(tl.music.iter().map(|m| m.end()).fold(0.0, f64::max)).max(1.0) * (1.0 + TAIL);
+        let s = tl.reach().max(1.0) * (1.0 + TAIL);
         self.span_lock.map_or(s, |l| l.max(s))
     }
 
@@ -430,11 +471,41 @@ impl EditorState {
 
     /// Remember the timeline as it is, before an edit.
     pub fn checkpoint(&mut self) {
-        self.undo.push(self.timeline.clone());
-        if self.undo.len() > HISTORY {
-            self.undo.remove(0);
+        self.dragging = false;
+        self.settle();
+        self.before = Some(self.timeline.clone());
+    }
+
+    /// An edit is done: if it changed anything it can be undone, and what
+    /// was undone before it can't be redone.
+    fn settle(&mut self) {
+        if self.dragging {
+            return;
         }
-        self.redo.clear();
+        if let Some(before) = self.before.take().filter(|b| *b != self.timeline) {
+            self.undo.push(before);
+            if self.undo.len() > HISTORY {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+        }
+    }
+
+    /// Texts among the selection.
+    fn selected_texts(&self) -> Vec<u64> {
+        self.timeline.texts.iter().filter(|t| self.selection.contains(&t.id)).map(|t| t.id).collect()
+    }
+
+    /// Keep the side panel's field on the selected text.
+    fn sync_typing(&mut self) {
+        let Some(t) = self.selected.and_then(|id| self.timeline.text(id)) else {
+            self.typing = None;
+            return;
+        };
+        let same = self.typing.as_ref().filter(|y| y.id == t.id && Typing::words(&y.content) == t.text);
+        if same.is_none() {
+            self.typing = Some(Typing { id: t.id, content: text_editor::Content::with_text(&t.text), odd: crate::titles::undrawable(t) });
+        }
     }
 
     fn stop(&mut self) {
@@ -495,6 +566,8 @@ pub enum EdMsg {
 
     /// Run several edits in order (used by context menus).
     Batch(Vec<EdMsg>),
+    /// From a button rather than a slider: an undo step of its own.
+    Once(Box<EdMsg>),
     /// Ripple-trim the clip under the playhead so it starts / ends there.
     TrimStartToPlayhead,
     TrimEndToPlayhead,
@@ -530,7 +603,18 @@ pub enum EdMsg {
     Speed(f64),
     TrimIn(u64, f64),
     TrimOut(u64, f64),
-    MusicAt(u64, f64),
+    /// Music or a text dragged along its track.
+    SlideTo(u64, f64),
+    /// Add a text at the playhead, ready to type.
+    AddText,
+    /// Select a text and type in it.
+    EditText(u64),
+    Typed(text_editor::Action),
+    /// Dragged on the picture: moved (its middle), resized.
+    TextPlace(u64, f32, f32),
+    TextScale(u64, f32),
+    TextSize(f32),
+    TextStyle(TextSet),
     MusicGain(u64, f32),
     /// Rename a lane (shown and exported; the file's name is kept).
     LaneRename(usize),
@@ -577,6 +661,8 @@ fn edits(msg: &EdMsg) -> bool {
             | EdMsg::Delete
             | EdMsg::Duplicate
             | EdMsg::MoveClip(..)
+            | EdMsg::AddText
+            | EdMsg::TextStyle(_)
             | EdMsg::TrackMute(_)
             | EdMsg::TrackSolo(_)
             | EdMsg::ResetLane(_)
@@ -595,7 +681,7 @@ fn restarts(msg: &EdMsg) -> bool {
         EdMsg::Speed(_)
             | EdMsg::LaneOffset(..)
             | EdMsg::ResetLane(_)
-            | EdMsg::MusicAt(..)
+            | EdMsg::SlideTo(..)
             | EdMsg::Delete
             | EdMsg::Duplicate
             | EdMsg::MoveClip(..)
@@ -607,7 +693,7 @@ fn restarts(msg: &EdMsg) -> bool {
 /// Edits sent continuously while dragging on the timeline: autosaved, but
 /// the undo point was taken when the drag began.
 fn drags(msg: &EdMsg) -> bool {
-    matches!(msg, EdMsg::TrimIn(..) | EdMsg::TrimOut(..) | EdMsg::MusicAt(..))
+    matches!(msg, EdMsg::TrimIn(..) | EdMsg::TrimOut(..) | EdMsg::SlideTo(..) | EdMsg::TextPlace(..) | EdMsg::TextScale(..))
 }
 
 /// Edits a slider sends continuously, by what they change.
@@ -618,6 +704,8 @@ enum Slide {
     Gain(Track),
     Pan(usize),
     Offset(usize),
+    Typing,
+    TextSize,
 }
 
 fn slides(msg: &EdMsg) -> Option<Slide> {
@@ -628,6 +716,8 @@ fn slides(msg: &EdMsg) -> Option<Slide> {
         EdMsg::MusicLaneGain(_) => Slide::Gain(Track::Music),
         EdMsg::LanePan(i, _) => Slide::Pan(*i),
         EdMsg::LaneOffset(i, _) => Slide::Offset(*i),
+        EdMsg::Typed(a) if a.is_edit() => Slide::Typing,
+        EdMsg::TextSize(_) => Slide::TextSize,
         _ => return None,
     })
 }
@@ -641,6 +731,13 @@ fn ed(msg: EdMsg) -> Message {
 }
 
 pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
+    let task = apply(app, msg);
+    app.editor.settle();
+    app.editor.sync_typing();
+    task
+}
+
+fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
     match msg {
         EdMsg::PanelGrab => {
             app.editor.panel_drag = Some((app.config.editor.panel_width, None));
@@ -663,9 +760,9 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         _ => {}
     }
     let msg = match (msg, app.editor.track) {
-        (EdMsg::MuteKey, Some(t)) if t != Track::Video => EdMsg::TrackMute(t),
+        (EdMsg::MuteKey, Some(t @ (Track::Audio(_) | Track::Music))) => EdMsg::TrackMute(t),
         (EdMsg::MuteKey, _) => EdMsg::ToggleListen,
-        (EdMsg::SoloKey, Some(t)) if t != Track::Video => EdMsg::TrackSolo(t),
+        (EdMsg::SoloKey, Some(t @ (Track::Audio(_) | Track::Music))) => EdMsg::TrackSolo(t),
         (EdMsg::SoloKey, _) => return Task::none(),
         (msg, _) => msg,
     };
@@ -677,11 +774,13 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
     let slide = slides(&msg);
     if let Some(s) = slide {
         let now = Instant::now();
-        if !e.slide.is_some_and(|(was, at)| was == s && now - at < SLIDE_PAUSE) {
+        let goes_on = e.slide.is_some_and(|(was, at)| was == s && now - at < SLIDE_PAUSE);
+        // (A move that hasn't changed anything yet has no step to join.)
+        if !goes_on || e.undo.last().is_none_or(|u| *u == e.timeline) {
             e.checkpoint();
         }
         e.slide = Some((s, now));
-    } else if edits(&msg) || matches!(msg, EdMsg::Checkpoint | EdMsg::Undo | EdMsg::Redo | EdMsg::LaneRenameDone) {
+    } else if edits(&msg) || matches!(msg, EdMsg::Checkpoint | EdMsg::Undo | EdMsg::Redo | EdMsg::LaneRenameDone | EdMsg::Select(_) | EdMsg::SelectToggle(_) | EdMsg::SelectRange(_) | EdMsg::SelectAll) {
         e.slide = None;
     }
     if edits(&msg) {
@@ -720,7 +819,6 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
                 let id = e.timeline.add_music(path.clone(), info.duration, e.playhead);
                 e.select_only(Some(id));
             } else {
-                e.undo.pop();
                 app.toast(ToastKind::Error, "Nothing to edit in that file", &library::file_name(&path), None);
                 return Task::none();
             }
@@ -740,6 +838,7 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
                 e.assets.insert(path, a);
             }
             mark_silent(e);
+            e.prune_selection();
             Task::none()
         }
 
@@ -806,6 +905,12 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             }
             Task::none()
         }
+        EdMsg::Once(m) => {
+            e.slide = None;
+            let task = update(app, *m);
+            app.editor.slide = None;
+            return task;
+        }
         EdMsg::Batch(msgs) => {
             let tasks: Vec<Task<Message>> = msgs.into_iter().map(|m| update(app, m)).collect();
             return Task::batch(tasks);
@@ -825,7 +930,6 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
                     want_frame(e, e.playhead)
                 }
                 None => {
-                    e.undo.pop();
                     Task::none()
                 }
             }
@@ -888,7 +992,7 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             Task::none()
         }
         EdMsg::SelectAll => {
-            e.selection = e.timeline.clips.iter().map(|c| c.id).chain(e.timeline.music.iter().map(|m| m.id)).collect();
+            e.selection = e.timeline.ids().collect();
             if e.selected.is_none() {
                 e.selected = e.timeline.clips.first().map(|c| c.id);
             }
@@ -950,15 +1054,13 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             e.resume_after_drag = e.playing.is_some();
             e.stop();
             e.checkpoint();
+            e.dragging = true;
             Task::none()
         }
         EdMsg::DragEnd => {
             // The cut is made: the clips after it close up.
             e.trim_preview = None;
-            // Let go where it was: nothing to undo.
-            if e.undo.last() == Some(&e.timeline) {
-                e.undo.pop();
-            }
+            e.dragging = false;
             if std::mem::take(&mut e.resume_after_drag) && e.playhead < e.timeline.duration() - 0.05 {
                 start_play(e);
             }
@@ -969,7 +1071,6 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             match e.timeline.split_at(e.playhead) {
                 Some(id) => e.select_only(Some(id)),
                 None => {
-                    e.undo.pop();
                 }
             }
             Task::none()
@@ -978,7 +1079,6 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             let ids: Vec<u64> = std::mem::take(&mut e.selection).into_iter().collect();
             e.selected = None;
             if ids.is_empty() {
-                e.undo.pop();
                 Task::none()
             } else {
                 for id in ids {
@@ -992,10 +1092,9 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         EdMsg::Duplicate => {
             // Each selected clip gets its copy right after it; the copies
             // become the selection.
-            let ids = e.selected_clips();
+            let ids: Vec<u64> = e.timeline.ids().filter(|id| e.selection.contains(id)).collect();
             let copies: Vec<u64> = ids.iter().filter_map(|id| e.timeline.duplicate(*id)).collect();
             if copies.is_empty() {
-                e.undo.pop();
             } else {
                 let primary = e.selected.and_then(|p| ids.iter().position(|i| *i == p)).and_then(|k| copies.get(k).copied());
                 e.selection = copies.iter().copied().collect();
@@ -1005,17 +1104,12 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         }
         EdMsg::MoveClip(id, index) => {
             if !e.timeline.move_to(id, index) {
-                e.undo.pop();
             }
             e.select_only(Some(id));
             want_frame(e, e.playhead)
         }
         EdMsg::Speed(s) => {
-            // Every selected video clip, or the one being edited.
-            let mut ids = e.selected_clips();
-            if ids.is_empty() {
-                ids.extend(e.selected);
-            }
+            let ids = e.selected_clips();
             // Keep the playhead on the same moment of footage.
             let anchor = e.timeline.locate(e.playhead).map(|h| (e.timeline.clips[h.index].id, h.source));
             for id in ids {
@@ -1041,8 +1135,69 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         }
         // Handled before this match.
         EdMsg::PanelGrab | EdMsg::PanelMove(_) | EdMsg::PanelRelease => Task::none(),
-        EdMsg::MusicAt(id, at) => {
-            e.timeline.set_music_at(id, at);
+        EdMsg::AddText => {
+            if e.timeline.clips.is_empty() {
+                return Task::none();
+            }
+            e.stop();
+            let id = e.timeline.add_text("Your text", e.playhead);
+            let at = e.timeline.text(id).map_or(0.0, |t| t.at);
+            let seek = if e.playhead < at || e.playhead >= e.timeline.duration() - 1e-3 {
+                e.playhead = at;
+                want_frame(e, at)
+            } else {
+                Task::none()
+            };
+            Task::batch([seek, edit_text(e, id)])
+        }
+        EdMsg::EditText(id) => edit_text(e, id),
+        EdMsg::Typed(action) => {
+            let edited = action.is_edit();
+            if let Some(y) = &mut e.typing {
+                y.content.perform(action);
+                if edited
+                    && let Some(t) = e.timeline.text_mut(y.id) {
+                        t.text = Typing::words(&y.content);
+                        y.odd = crate::titles::undrawable(t);
+                    }
+            }
+            Task::none()
+        }
+        EdMsg::TextPlace(id, x, y) => {
+            if let Some(t) = e.timeline.text_mut(id) {
+                (t.x, t.y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+            }
+            Task::none()
+        }
+        EdMsg::TextScale(id, size) => {
+            if let Some(t) = e.timeline.text_mut(id) {
+                t.size = size.clamp(*TEXT_SIZES.start(), *TEXT_SIZES.end());
+            }
+            Task::none()
+        }
+        EdMsg::TextSize(size) => {
+            for id in e.selected_texts() {
+                if let Some(t) = e.timeline.text_mut(id) {
+                    t.size = size.clamp(*TEXT_SIZES.start(), *TEXT_SIZES.end());
+                }
+            }
+            Task::none()
+        }
+        EdMsg::TextStyle(set) => {
+            for id in e.selected_texts() {
+                if let Some(t) = e.timeline.text_mut(id) {
+                    match set {
+                        TextSet::Color(c) => t.color = c,
+                        TextSet::Weight(w) => t.weight = w,
+                        TextSet::Backing(b) => t.backing = b,
+                        TextSet::Row(y) => (t.x, t.y) = (0.5, y),
+                    }
+                }
+            }
+            Task::none()
+        }
+        EdMsg::SlideTo(id, at) => {
+            e.timeline.set_at(id, at);
             Task::none()
         }
         EdMsg::MusicGain(id, g) => {
@@ -1107,6 +1262,9 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         }
         EdMsg::Undo | EdMsg::Redo => {
             let undo = matches!(msg, EdMsg::Undo);
+            e.dragging = false;
+            e.settle();
+            e.trim_preview = None;
             let (from, to) = if undo { (&mut e.undo, &mut e.redo) } else { (&mut e.redo, &mut e.undo) };
             if let Some(prev) = from.pop() {
                 to.push(std::mem::replace(&mut e.timeline, prev));
@@ -1191,6 +1349,7 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             let burn = render::Burn {
                 overlay: app.config.overlay.clone(),
                 accent: ((a.r * 255.0) as u32) << 16 | ((a.g * 255.0) as u32) << 8 | (a.b * 255.0) as u32,
+                titles: crate::titles::for_export(&e.timeline),
             };
             let plan = match render::plan_with(&e.timeline, &output, Some(&burn)) {
                 Ok(p) => p,
@@ -1247,6 +1406,18 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         e.revision += 1;
     }
     task
+}
+
+/// Select a text and put the cursor in its field, with the words selected so
+/// that typing replaces them.
+fn edit_text(e: &mut EditorState, id: u64) -> Task<Message> {
+    e.select_only(Some(id));
+    e.panel = Panel::Clip;
+    e.sync_typing();
+    if let Some(y) = &mut e.typing {
+        y.content.perform(text_editor::Action::SelectAll);
+    }
+    iced::widget::operation::focus(iced::widget::Id::new("text-words"))
 }
 
 /// Play from the playhead with the timeline as it is now. Restarting while

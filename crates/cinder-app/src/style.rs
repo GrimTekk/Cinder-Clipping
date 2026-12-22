@@ -524,6 +524,22 @@ impl Skin {
 
     // ---- inputs ---------------------------------------------------------------------
 
+    /// [`Self::input`] for fields of several lines.
+    pub fn area_input(self) -> impl Fn(&Theme, iced::widget::text_editor::Status) -> iced::widget::text_editor::Style {
+        use iced::widget::text_editor::{Status, Style};
+        move |theme, status| {
+            let s = self.input()(
+                theme,
+                match status {
+                    Status::Focused { is_hovered } => text_input::Status::Focused { is_hovered },
+                    Status::Hovered => text_input::Status::Hovered,
+                    Status::Active | Status::Disabled => text_input::Status::Active,
+                },
+            );
+            Style { background: s.background, border: s.border, placeholder: s.placeholder, value: s.value, selection: s.selection }
+        }
+    }
+
     pub fn input(self) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
         move |_, status| {
             let focused = matches!(status, text_input::Status::Focused { .. });

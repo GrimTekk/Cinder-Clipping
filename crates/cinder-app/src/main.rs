@@ -15,6 +15,7 @@ mod notify;
 #[cfg(test)]
 mod qa_screens;
 mod style;
+mod titles;
 mod tray;
 mod update;
 mod video;

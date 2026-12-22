@@ -118,6 +118,18 @@ impl Stage {
     }
 }
 
+impl Stage {
+    /// Only the texts of the Editor's viewer, over black.
+    fn titles(&mut self, size: Size) -> image::RgbaImage {
+        let layer = crate::titles::layer(self.app.skin, &self.app.editor).expect("texts");
+        let theme = self.app.theme(iced::window::Id::unique());
+        let mut ui = UserInterface::build(layer, size, Cache::new(), &mut self.renderer);
+        ui.draw(&mut self.renderer, &theme, &Style { text_color: iced::Color::WHITE }, mouse::Cursor::Unavailable);
+        let size = Size::new(size.width as u32, size.height as u32);
+        image::RgbaImage::from_raw(size.width, size.height, self.renderer.screenshot(size, 1.0, iced::Color::BLACK)).unwrap()
+    }
+}
+
 fn library_with_clip() -> PathBuf {
     let src = PathBuf::from(std::env::var_os("CINDER_QA_CLIP").expect("CINDER_QA_CLIP"));
     let dir = cinder_core::Config::default().storage.clips_dir;
@@ -218,4 +230,91 @@ fn qa_screens_editor() {
     assert_ne!(s.app.editor.timeline.clips[0].id, first, "dropped further along");
     s.send(Message::Ed(EdMsg::Panel(crate::editor::Panel::Audio)));
     s.shoot("editor-mixer");
+}
+
+/// Texts in the viewer and in the exported file, side by side: same place,
+/// same size, same look.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_text() {
+    use crate::editor::EdMsg;
+    use cinder_core::timeline::{TextBacking, TextItem, TextWeight};
+    use cinder_engine::media::render;
+    use iced::keyboard::Modifiers;
+    let mut s = editor_stage();
+    s.send(Message::Ed(EdMsg::Seek(1.0)));
+    s.key("t", Modifiers::empty());
+    let id = s.app.editor.selected.expect("the new text is selected");
+    assert_eq!(s.app.editor.timeline.text(id).unwrap().text, "Your text");
+    // Typing replaces the words, which are selected; one undo takes it back.
+    for c in "Clutch!".chars() {
+        s.send(Message::Ed(EdMsg::Typed(iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Insert(c)))));
+    }
+    assert_eq!(s.app.editor.timeline.text(id).unwrap().text, "Clutch!");
+    s.shoot("text");
+    // Dragged on the picture, then resized by a corner: one undo each.
+    let at = |s: &Stage| s.app.editor.timeline.text(id).map(|t| (t.x, t.y, t.size)).unwrap();
+    let before = at(&s);
+    let mid = Point::new(658.0, 430.0);
+    s.press(mid);
+    s.to(mid + iced::Vector::new(-60.0, -20.0));
+    s.to(mid + iced::Vector::new(-150.0, -200.0));
+    s.shoot("text-moved");
+    s.release(mid + iced::Vector::new(-150.0, -200.0));
+    let moved = at(&s);
+    assert!((moved.0 - before.0 + 0.2).abs() < 0.03 && moved.1 < before.1 - 0.35, "{before:?} {moved:?}");
+    s.send(Message::Ed(EdMsg::Undo));
+    assert_eq!(at(&s), before);
+    // A press that goes nowhere leaves nothing to undo, and redo alone.
+    assert!(s.app.editor.can_redo());
+    s.click(mid);
+    assert!(s.app.editor.can_redo());
+    s.send(Message::Ed(EdMsg::Undo));
+    assert_eq!(s.app.editor.timeline.text(id).unwrap().text, "Your text");
+    s.send(Message::Ed(EdMsg::Undo));
+    assert!(s.app.editor.timeline.texts.is_empty() && s.app.editor.typing.is_none());
+
+    // The exporter against the viewer, on a black clip.
+    let black = s.out.join("black.mkv");
+    let ok = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "color=black:s=1280x720:r=30:d=1", "-c:v", "libx264"]).arg(&black).status().unwrap();
+    assert!(ok.success());
+    let mut tl = cinder_core::timeline::Timeline::default();
+    tl.add_clip(black, 1.0, 1280, 720, 30.0, 0);
+    let base = TextItem { at: 0.0, len: 1.0, ..TextItem::default() };
+    tl.texts = vec![
+        TextItem { id: 91, text: "Outline gy".into(), x: 0.25, y: 0.2, size: 0.1, ..base.clone() },
+        TextItem { id: 92, text: "Shadow, Größe".into(), x: 0.72, y: 0.2, size: 0.07, backing: TextBacking::Shadow, weight: TextWeight::SemiBold, color: 0xFFD84D, ..base.clone() },
+        TextItem { id: 93, text: "Two lines\nin a box: 100%".into(), x: 0.3, y: 0.6, size: 0.09, backing: TextBacking::Box, weight: TextWeight::Regular, ..base.clone() },
+        TextItem { id: 94, text: "It's 'plain' \\ %{n}".into(), x: 0.75, y: 0.6, size: 0.05, backing: TextBacking::None, color: 0x4DA3FF, ..base.clone() },
+        TextItem { id: 95, text: "日本語".into(), x: 0.75, y: 0.85, size: 0.08, backing: TextBacking::None, ..base },
+    ];
+    s.app.editor.timeline = tl;
+    s.app.editor.playhead = 0.5;
+    s.app.editor.select_only(None);
+    let seen = s.titles(Size::new(1280.0, 720.0));
+    seen.save(s.out.join("title-preview.png")).unwrap();
+    let burn = render::Burn { overlay: Default::default(), accent: 0, titles: crate::titles::for_export(&s.app.editor.timeline) };
+    let out = s.out.join("titles.mp4");
+    let plan = render::plan_with(&s.app.editor.timeline, &out, Some(&burn)).unwrap();
+    render::run(&plan, |_| {}, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    assert!(!plan.text_files[0].0.exists(), "its files are removed");
+    let png = s.out.join("title-export.png");
+    assert!(std::process::Command::new("ffmpeg").args(["-v", "error", "-y", "-ss", "0.5", "-i"]).arg(&out).args(["-frames:v", "1"]).arg(&png).status().unwrap().success());
+    let made = image::open(&png).unwrap().to_rgba8();
+    // The bounds of what is lit in each text's own area.
+    let lit = |img: &image::RgbaImage, (x0, y0, x1, y1): (u32, u32, u32, u32)| {
+        let mut b = (u32::MAX, u32::MAX, 0, 0);
+        for (x, y, p) in img.enumerate_pixels().filter(|(x, y, _)| (x0..x1).contains(x) && (y0..y1).contains(y)) {
+            if p.0[..3].iter().any(|c| *c > 110) {
+                b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+            }
+        }
+        b
+    };
+    for (name, area) in [("outline", (0, 0, 640, 300)), ("shadow", (640, 0, 1280, 300)), ("box", (0, 300, 640, 720)), ("plain", (640, 340, 1280, 510)), ("japanese", (640, 520, 1280, 720))] {
+        let (a, b) = (lit(&seen, area), lit(&made, area));
+        println!("{name}: viewer {a:?}, export {b:?}");
+        let far = [(a.0, b.0), (a.1, b.1), (a.2, b.2), (a.3, b.3)].into_iter().map(|(p, q)| p.abs_diff(q)).max().unwrap();
+        assert!(far <= if name == "japanese" { 12 } else { 3 }, "{name} is {far} px off");
+    }
 }

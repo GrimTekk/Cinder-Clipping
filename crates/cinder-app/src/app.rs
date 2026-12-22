@@ -1986,6 +1986,7 @@ impl Cinder {
                     (Key::Character("a"), true, _) => EdMsg::SelectAll,
                     (Key::Named(Named::Escape), _, _) => EdMsg::Select(None),
                     (Key::Character("m"), false, false) => EdMsg::MuteKey,
+                    (Key::Character("t"), false, false) => EdMsg::AddText,
                     (Key::Character("m" | "M"), false, true) => EdMsg::SoloKey,
                     (Key::Named(Named::ArrowLeft), _, false) => EdMsg::Step(-1.0),
                     (Key::Named(Named::ArrowRight), _, false) => EdMsg::Step(1.0),

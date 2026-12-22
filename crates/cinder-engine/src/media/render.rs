@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// A small file a render reads, and what to put in it.
+type TextFile = (PathBuf, std::borrow::Cow<'static, [u8]>);
+
 /// Everything needed to run one render.
 #[derive(Debug, Clone)]
 pub struct RenderPlan {
@@ -32,6 +35,9 @@ pub struct RenderPlan {
     pub concat_list: Option<(PathBuf, String)>,
     /// The keystroke overlay's subtitle script, written and removed the same way.
     pub ass_file: Option<(PathBuf, String)>,
+    /// The texts' lines and fonts, in a folder of their own that is made
+    /// before running and removed after.
+    pub text_files: Vec<TextFile>,
 }
 
 /// Burning the keystroke overlay into an export.
@@ -39,6 +45,95 @@ pub struct Burn {
     pub overlay: cinder_core::overlay::Overlay,
     /// The accent colour for keys that are down, 0xRRGGBB.
     pub accent: u32,
+    /// How each of the timeline's texts is set, in the same order.
+    pub titles: Vec<Title>,
+}
+
+/// A text as the preview sets it, for the export to match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Title {
+    pub lines: Vec<TitleLine>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TitleLine {
+    pub text: String,
+    /// Width of the line, in letter sizes.
+    pub width: f32,
+    pub font: TitleFont,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TitleFont {
+    /// One that comes with Cinder: a name for it and the font file itself.
+    Own(&'static str, &'static [u8]),
+    /// One installed on the system, for letters Cinder's lacks.
+    File(PathBuf),
+}
+
+/// Where the first line's baseline is below its top, in letter sizes, as the
+/// preview sets it: Geist rises 1.005 and drops 0.295, centred in the line.
+const BASELINE: f32 = (cinder_core::timeline::TextItem::LINE - 1.3) / 2.0 + 1.005;
+
+/// Quote a value for a filter's option.
+fn filter_quote(p: &Path) -> String {
+    format!("'{}'", p.to_string_lossy().replace('\\', "\\\\").replace(':', "\\:").replace('\'', "'\\\\\\''"))
+}
+
+/// The filters that draw `texts` over a `w`×`h` picture, and the files they read.
+fn title_filters(tl: &Timeline, titles: &[Title], w: u32, h: u32, dir: &Path) -> (Vec<String>, Vec<TextFile>) {
+    use cinder_core::timeline::{TextBacking, TextItem};
+    let (mut filters, mut files) = (Vec::new(), Vec::<TextFile>::new());
+    for (i, (t, title)) in tl.texts.iter().zip(titles).enumerate() {
+        if t.text.trim().is_empty() || t.at >= tl.duration() {
+            continue;
+        }
+        let size = (t.size * h as f32).round().max(4.0);
+        let (cx, line) = (t.x * w as f32, size * TextItem::LINE);
+        let height = line * title.lines.len() as f32;
+        let top = t.y * h as f32 - height / 2.0;
+        let when = format!("enable='gte(t,{:.4})*lt(t,{:.4})'", t.at, t.end());
+        if t.backing == TextBacking::Box {
+            let bw = title.lines.iter().map(|l| l.width).fold(0.0, f32::max) * size + 2.0 * TextItem::PAD_X * size;
+            // Cut to the picture: drawbox can't start outside it.
+            let (x0, y0) = ((cx - bw / 2.0).max(0.0), (top - TextItem::PAD_Y * size).max(0.0));
+            let (x1, y1) = ((cx + bw / 2.0).min(w as f32), (top + height + TextItem::PAD_Y * size).min(h as f32));
+            if x1 - x0 >= 1.0 && y1 - y0 >= 1.0 {
+                filters.push(format!("drawbox=x={:.0}:y={:.0}:w={:.0}:h={:.0}:color=black@{}:t=fill:{when}", x0, y0, x1 - x0, y1 - y0, TextItem::SHADE));
+            }
+        }
+        for (j, l) in title.lines.iter().enumerate().filter(|(_, l)| !l.text.trim().is_empty()) {
+            let font = match &l.font {
+                TitleFont::File(p) => p.clone(),
+                TitleFont::Own(name, bytes) => {
+                    let p = dir.join(name);
+                    if !files.iter().any(|(f, _)| *f == p) {
+                        files.push((p.clone(), (*bytes).into()));
+                    }
+                    p
+                }
+            };
+            let text = dir.join(format!("{i}-{j}.txt"));
+            files.push((text.clone(), l.text.clone().into_bytes().into()));
+            let base = top + line * j as f32 + BASELINE * size;
+            let extra = match t.backing {
+                TextBacking::Outline => format!(":borderw={:.0}:bordercolor=black", (TextItem::OUTLINE * size).max(1.0)),
+                TextBacking::Shadow => {
+                    let d = (TextItem::SHADOW * size).max(1.0);
+                    format!(":shadowx={d:.0}:shadowy={d:.0}:shadowcolor=black@{}", TextItem::SHADE)
+                }
+                TextBacking::None | TextBacking::Box => String::new(),
+            };
+            filters.push(format!(
+                "drawtext=fontfile={}:textfile={}:expansion=none:fontsize={size:.0}:fontcolor=0x{:06X}{extra}:x={:.2}:y={base:.2}-max_glyph_a:{when}",
+                filter_quote(&font),
+                filter_quote(&text),
+                t.color & 0xFFFFFF,
+                cx - l.width * size / 2.0,
+            ));
+        }
+    }
+    (filters, files)
 }
 
 /// Frame rate motion blur samples at, as a multiple of the output rate.
@@ -225,7 +320,16 @@ pub fn plan_with(tl: &Timeline, output: &Path, burn: Option<&Burn>) -> Result<Re
             ass_file = Some((std::env::temp_dir().join(format!("cinder-keys-{}-{stamp}.ass", std::process::id())), script));
         }
     }
-    let vout = if ass_file.is_some() { "[vfin]" } else { "[vout]" };
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let text_dir = std::env::temp_dir().join(format!("cinder-text-{}-{stamp}", std::process::id()));
+    let (mut over, text_files) = match burn {
+        Some(b) if has_video => title_filters(tl, &b.titles, w, h, &text_dir),
+        _ => Default::default(),
+    };
+    if let Some((path, _)) = &ass_file {
+        over.push(format!("ass=filename={}", filter_quote(path)));
+    }
+    let vout = if over.is_empty() { "[vout]" } else { "[vfin]" };
     if has_video {
         if blur {
             let n = blur_frames(tl);
@@ -237,8 +341,8 @@ pub fn plan_with(tl: &Timeline, output: &Path, burn: Option<&Burn>) -> Result<Re
         } else {
             g.push(format!("[vcat]null{vout}"));
         }
-        if let Some((path, _)) = &ass_file {
-            g.push(format!("[vfin]ass=filename='{}'[vout]", path.display().to_string().replace('\\', "/").replace('\'', "")));
+        if !over.is_empty() {
+            g.push(format!("[vfin]{}[vout]", over.join(",")));
         }
     }
 
@@ -357,7 +461,7 @@ pub fn plan_with(tl: &Timeline, output: &Path, burn: Option<&Burn>) -> Result<Re
     args.extend(["-progress", "pipe:1", "-nostats"].map(OsString::from));
     args.push(output.as_os_str().to_owned());
 
-    Ok(RenderPlan { args, duration: total, output: output.to_path_buf(), graph, concat_list: None, ass_file })
+    Ok(RenderPlan { args, duration: total, output: output.to_path_buf(), graph, concat_list: None, ass_file, text_files })
 }
 
 /// Join the clips' kept ranges without encoding (FFmpeg's concat demuxer
@@ -389,7 +493,7 @@ fn copy_plan(tl: &Timeline, output: &Path) -> RenderPlan {
     }
     args.extend(["-progress", "pipe:1", "-nostats"].map(OsString::from));
     args.push(output.as_os_str().to_owned());
-    RenderPlan { args, duration: tl.duration(), output: output.to_path_buf(), graph: "copy".into(), concat_list: Some((list_path, list)), ass_file: None }
+    RenderPlan { args, duration: tl.duration(), output: output.to_path_buf(), graph: "copy".into(), concat_list: Some((list_path, list)), ass_file: None, text_files: Vec::new() }
 }
 
 /// Run a plan. `progress` gets 0.0 to 1.0. Setting `cancel` stops the render
@@ -401,15 +505,25 @@ pub fn run(plan: &RenderPlan, mut progress: impl FnMut(f32), cancel: &AtomicBool
     for (path, text) in plan.concat_list.iter().chain(&plan.ass_file) {
         std::fs::write(path, text).map_err(|e| e.to_string())?;
     }
-    struct Cleanup<'a>(Vec<&'a Path>);
+    let text_dir = plan.text_files.first().and_then(|(p, _)| p.parent());
+    struct Cleanup<'a>(Vec<&'a Path>, Option<&'a Path>);
     impl Drop for Cleanup<'_> {
         fn drop(&mut self) {
             for p in &self.0 {
                 let _ = std::fs::remove_file(p);
             }
+            if let Some(d) = self.1 {
+                let _ = std::fs::remove_dir_all(d);
+            }
         }
     }
-    let _cleanup = Cleanup(plan.concat_list.iter().chain(&plan.ass_file).map(|(p, _)| p.as_path()).collect());
+    let _cleanup = Cleanup(plan.concat_list.iter().chain(&plan.ass_file).map(|(p, _)| p.as_path()).collect(), text_dir);
+    if let Some(d) = text_dir {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    for (path, bytes) in &plan.text_files {
+        std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+    }
     let mut child = Command::new(ffmpeg_program())
         .args(&plan.args)
         .stdin(Stdio::null())
@@ -574,5 +688,23 @@ mod tests {
     #[test]
     fn empty_timeline_is_an_error() {
         assert!(plan(&Timeline::default(), Path::new("/tmp/x.mp4")).is_err());
+    }
+
+    #[test]
+    fn texts_are_drawn_after_blur_and_never_quoted_in_the_graph() {
+        let mut t = tl();
+        let id = t.add_text("50% off: it's 'here'", 2.0);
+        t.add_text("Past the end", 0.0);
+        t.texts[1].at = 99.0;
+        t.text_mut(id).unwrap().backing = cinder_core::timeline::TextBacking::Box;
+        let line = |s: &str| Title { lines: vec![TitleLine { text: s.into(), width: 4.0, font: TitleFont::Own("bold.ttf", b"font") }] };
+        let burn = Burn { overlay: Default::default(), accent: 0, titles: vec![line("50% off: it's 'here'"), line("Past the end")] };
+        t.export.motion_blur.enabled = true;
+        let p = plan_with(&t, Path::new("/tmp/out.mp4"), Some(&burn)).unwrap();
+        assert!(p.graph.contains("[vfin];[vfin]drawbox=") && !p.graph.contains("50%"), "{}", p.graph);
+        assert_eq!(p.graph.matches("drawtext=").count(), 1);
+        assert!(p.graph.contains("enable='gte(t,2.0000)*lt(t,5.0000)'"), "{}", p.graph);
+        assert_eq!(p.text_files.len(), 2, "the font and the one line");
+        assert_eq!(filter_quote(Path::new("/a:b/it's")), r"'/a\:b/it'\\\''s'");
     }
 }

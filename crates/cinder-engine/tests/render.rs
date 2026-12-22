@@ -79,7 +79,7 @@ fn renders_a_timeline() {
         k.export.container = Container::Mkv;
         k.export.audio = AudioMode::Mix;
         let out = dir.join("keys.mkv");
-        let burn = render::Burn { overlay: Overlay { enabled: true, ..Overlay::default() }, accent: 0xFF5A2C };
+        let burn = render::Burn { overlay: Overlay { enabled: true, ..Overlay::default() }, accent: 0xFF5A2C, titles: Vec::new() };
         let plan = render::plan_with(&k, &out, Some(&burn)).unwrap();
         assert!(plan.graph.contains("ass=filename="), "{}", plan.graph);
         render::run(&plan, |_| {}, &AtomicBool::new(false)).unwrap_or_else(|e| panic!("{e}\n{}", plan.graph));

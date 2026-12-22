@@ -24,6 +24,7 @@ pub enum MenuTarget {
     LibraryItem(PathBuf),
     EditorClip(u64),
     EditorMusic(u64),
+    EditorText(u64),
     EditorTrack(crate::editor::Track),
     /// A Library video offered in the Editor's "Add from Library".
     EditorSource(PathBuf),
@@ -133,7 +134,7 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
             let many = app.editor.selected_count() > 1 && app.editor.is_selected(*id);
             if many {
                 let n = app.editor.selected_count();
-                let speed = |s: f64| item(Icon::FastForward, format!("Speed {} for all", if (s - 0.5).abs() < 1e-9 { "½×".to_string() } else { format!("{s}×") }), ed(EdMsg::Speed(s)));
+                let speed = |s: f64| item(Icon::FastForward, format!("Speed {} for all", if (s - 0.5).abs() < 1e-9 { "½×".to_string() } else { format!("{s}×") }), ed(EdMsg::Once(Box::new(EdMsg::Speed(s)))));
                 return vec![
                     Entry::Header(format!("{n} selected")),
                     keyed(Icon::CopyPlus, format!("Duplicate {n}"), "Ctrl D", Some(ed(EdMsg::Duplicate))),
@@ -148,7 +149,7 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
                     danger(Icon::Trash2, format!("Delete {n}"), "Del", ed(EdMsg::Delete)),
                 ];
             }
-            let speed = |s: f64| keyed(Icon::FastForward, format!("Speed {}", if (s - 0.5).abs() < 1e-9 { "½×".to_string() } else { format!("{s}×") }), "", ((c.speed - s).abs() > 1e-9).then(|| sel(EdMsg::Speed(s))));
+            let speed = |s: f64| keyed(Icon::FastForward, format!("Speed {}", if (s - 0.5).abs() < 1e-9 { "½×".to_string() } else { format!("{s}×") }), "", ((c.speed - s).abs() > 1e-9).then(|| sel(EdMsg::Once(Box::new(EdMsg::Speed(s))))));
             vec![
                 Entry::Header(c.name()),
                 keyed(Icon::Scissors, "Split at playhead", "S", under.then(|| ed(EdMsg::Split))),
@@ -190,6 +191,13 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
             use crate::editor::Track;
             let tl = &app.editor.timeline;
             let (name, lane) = match *track {
+                Track::Text => {
+                    return vec![
+                        Entry::Header("Text".into()),
+                        keyed(Icon::Type, "Add text at playhead", "T", Some(ed(EdMsg::AddText))),
+                        item(Icon::Type, "Select all text", ed(EdMsg::Batch(std::iter::once(EdMsg::Select(None)).chain(tl.texts.iter().map(|t| EdMsg::SelectToggle(t.id))).collect()))),
+                    ]
+                }
                 Track::Video => return vec![Entry::Header("Video".into()), keyed(Icon::Film, "Select everything", "Ctrl A", (!tl.is_empty()).then(|| ed(EdMsg::SelectAll)))],
                 Track::Audio(i) => match tl.lanes.get(i) {
                     Some(l) => (l.title().to_string(), l),
@@ -211,6 +219,18 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
                 _ => v.push(item(Icon::Upload, "Import music…", ed(EdMsg::Import))),
             }
             v
+        }
+        MenuTarget::EditorText(id) => {
+            let Some(t) = app.editor.timeline.text(*id) else { return vec![Entry::Header("That text is gone".into())] };
+            let n = app.editor.selected_count();
+            let many = n > 1 && app.editor.is_selected(*id);
+            vec![
+                Entry::Header(if many { format!("{n} selected") } else { super::editor::ellipsize(&t.label(), 28) }),
+                keyed(Icon::Pencil, "Edit words", "2× click", Some(ed(EdMsg::EditText(*id)))),
+                keyed(Icon::CopyPlus, if many { format!("Duplicate {n}") } else { "Duplicate".into() }, "Ctrl D", Some(ed(EdMsg::Batch(vec![EdMsg::Focus(*id), EdMsg::Duplicate])))),
+                Entry::Separator,
+                danger(Icon::Trash2, if many { format!("Delete {n}") } else { "Delete".into() }, "Del", ed(EdMsg::Batch(vec![EdMsg::Focus(*id), EdMsg::Delete]))),
+            ]
         }
         MenuTarget::EditorMusic(id) => {
             let tl = &app.editor.timeline;
