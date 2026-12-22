@@ -7,6 +7,7 @@ use super::{icon, El};
 use crate::app::{Cinder, Message};
 use crate::icons::Icon;
 use crate::style::{Skin, Type};
+use crate::transitions::{self, Shown};
 use crate::widgets::pressable;
 use iced::font::Weight;
 use iced::widget::{column, container, mouse_area, pin, row, scrollable, space, stack, text, Column};
@@ -54,7 +55,7 @@ pub fn pick<'a, T: std::fmt::Display + Clone + PartialEq + 'a>(skin: Skin, optio
 
 /// The open list, over everything.
 pub fn layer(app: &Cinder) -> Option<El<'_>> {
-    let c = app.choices.as_ref()?;
+    let Shown { it: c, t, leaving } = app.choices.shown(app.now)?;
     let skin = app.skin;
     let longest = c.items.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0) as f32;
     let width = (longest * skin.type_size(Type::Label) * 0.58 + 64.0).max(c.at.width).min(app.window_width - 16.0);
@@ -83,12 +84,14 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
     let margin = 8.0;
     // Under the button, or above it when the window ends first.
     let below = c.at.y + c.at.height + 4.0;
-    let y = if below + height + margin > app.window_height { (c.at.y - height - 4.0).max(margin) } else { below };
-    let x = c.at.x.min(app.window_width - width - margin).max(margin);
-    let card = container(column![list]).padding(6).width(width).style(skin.popover());
-    let card = super::reveal(card, app.anim_progress(crate::app::Anim::Menu), 4.0, skin.popover_bg(), skin.radius);
+    let y = if below + height + margin > app.window_height { (c.at.y - height - 4.0).min(app.window_height - height - margin).max(margin) } else { below };
+    // In line with the button's left edge, or its right one near the window's.
+    let x = if c.at.x + width + margin > app.window_width { c.at.x + c.at.width - width } else { c.at.x };
+    let x = x.min(app.window_width - width - margin).max(margin);
+    let card = container(column![list]).padding(6).width(width);
+    let card = transitions::panel(card, t, 6.0, skin);
     let backdrop = mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(move |_: &iced::Theme| iced::widget::container::Style { background: Some(Color::TRANSPARENT.into()), ..Default::default() }))
         .on_press(Message::CloseMenu)
         .on_right_press(Message::CloseMenu);
-    Some(stack![backdrop, pin(card).x(x).y(y)].into())
+    Some(transitions::inert(stack![backdrop, pin(card).x(x).y(y)], leaving).into())
 }

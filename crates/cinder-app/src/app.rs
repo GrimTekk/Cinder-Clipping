@@ -1,5 +1,6 @@
 //! Application state, messages, update and subscriptions.
 
+use crate::transitions::Layer;
 use crate::library::{self, LibraryItem};
 use crate::style::Skin;
 use crate::{ipc, tray, views};
@@ -621,8 +622,8 @@ pub struct Cinder {
     pub window_width: f32,
     pub window_height: f32,
     pub page_anim: Animation<bool>,
-    /// Short reveal animations for things that appear in place: dialogs,
-    /// menus, wizard steps and switched panels.
+    /// Short reveal animations for things that change in place: wizard
+    /// steps and switched panels. (What opens and closes is a [`Layer`].)
     pub anims: std::collections::BTreeMap<Anim, Animation<bool>>,
     /// HiDPI scale of the window.
     pub scale: f32,
@@ -640,10 +641,10 @@ pub struct Cinder {
     /// Told the user once that shortcuts aren't global yet.
     hotkeys_warned: bool,
     last_hotkey: HashMap<Action, Instant>,
-    pub menu: Option<crate::views::menu::ContextMenu>,
+    pub menu: Layer<crate::views::menu::ContextMenu>,
     /// An open dropdown.
-    pub choices: Option<crate::views::dropdown::Choices>,
-    pub app_picker: Option<AppPicker>,
+    pub choices: Layer<crate::views::dropdown::Choices>,
+    pub app_picker: Layer<AppPicker>,
     /// Notes keys for the overlay while it is on.
     keylog: Option<crate::keylog::Logger>,
     /// Why keys can't be read, when they can't (shown on the Overlay page).
@@ -655,11 +656,11 @@ pub struct Cinder {
     drag_ended: Option<Instant>,
     /// Typing a blocklist entry by hand (the fallback to the picker).
     /// A question waiting for a yes or no.
-    pub confirm: Option<Confirm>,
+    pub confirm: Layer<Confirm>,
     /// "Remember my choice" in the close question.
     pub close_remember: bool,
     /// The shortcut popup, while one is being changed.
-    pub key_capture: Option<KeyCapture>,
+    pub key_capture: Layer<KeyCapture>,
     /// An app track being renamed: (its app, the name typed so far).
     pub renaming_track: Option<(String, String)>,
     /// A Library folder being renamed: (its name, the name typed so far).
@@ -692,7 +693,7 @@ pub struct Cinder {
     /// Files being renamed now: missing by their old name for a moment.
     renames: u32,
     /// The new-folder (or edit-folder) popup's draft.
-    pub new_folder: Option<FolderDraft>,
+    pub new_folder: Layer<FolderDraft>,
     pub folder_looks: HashMap<String, library::FolderLook>,
     pub thumbs: HashMap<PathBuf, iced::widget::image::Handle>,
     thumbs_pending: HashSet<PathBuf>,
@@ -708,9 +709,9 @@ pub struct Cinder {
     pub converting: std::collections::BTreeSet<PathBuf>,
     pub ipc_socket: Option<Result<PathBuf, String>>,
     /// The first-run setup's current step, while it is open.
-    pub wizard: Option<usize>,
+    pub wizard: Layer<usize>,
     /// The clip popup, while open.
-    pub viewer: Option<crate::viewer::Viewer>,
+    pub viewer: Layer<crate::viewer::Viewer>,
     /// Clips with a public link, or one being made.
     pub links: HashMap<PathBuf, crate::links::LinkUi>,
     /// Whether cloudflared, which public links need, is installed.
@@ -777,18 +778,18 @@ impl Cinder {
             hotkeys_gen: 0,
             hotkeys_warned: false,
             last_hotkey: HashMap::new(),
-            menu: None,
-            choices: None,
-            app_picker: None,
+            menu: Layer::menu(),
+            choices: Layer::menu(),
+            app_picker: Layer::dialog(),
             lib_drag: None,
             keylog: None,
             key_access: None,
-            key_capture: None,
+            key_capture: Layer::dialog(),
             renaming_track: None,
             renaming_folder: None,
             overlay_selected: None,
             drag_ended: None,
-            confirm: None,
+            confirm: Layer::dialog(),
             close_remember: false,
             inputs: None,
             library: Vec::new(),
@@ -808,7 +809,7 @@ impl Cinder {
             meta_draft: Default::default(),
             rename_draft: String::new(),
             renames: 0,
-            new_folder: None,
+            new_folder: Layer::dialog(),
             folder_looks: HashMap::new(),
             thumbs: HashMap::new(),
             thumbs_pending: HashSet::new(),
@@ -820,8 +821,8 @@ impl Cinder {
             editor: Default::default(),
             converting: Default::default(),
             ipc_socket: None,
-            wizard: None,
-            viewer: None,
+            wizard: Layer::new(360, 260),
+            viewer: Layer::new(260, 180),
             links: HashMap::new(),
             cloudflared: cinder_engine::link::cloudflared().is_some(),
             poster: None,
@@ -845,7 +846,7 @@ impl Cinder {
         let mut tasks = vec![app.refresh_library()];
         if !app.config.general.setup_done {
             // First run: the setup needs a window, even when set to start hidden.
-            app.wizard = Some(0);
+            app.wizard.open_now(0);
             tasks.push(app.update(Message::RefreshInputs));
         }
         if !app.config.general.start_minimized || app.wizard.is_some() {
@@ -1205,6 +1206,7 @@ impl Cinder {
                 || (self.shows_meters() && self.meters.iter().chain([&self.mic_meter]).any(|m| !m.idle()))
                 || (self.tab == Tab::Editor && self.editor.is_playing())
                 || self.booting.is_some()
+                || self.layers_moving(now)
                 || self.viewer.as_ref().is_some_and(|v| v.busy()))
     }
 
@@ -1225,6 +1227,33 @@ impl Cinder {
         self.hotkey_control.can_configure() && matches!(self.hotkeys.portal, crate::hotkeys::BackendState::Active(_) | crate::hotkeys::BackendState::Partial(_))
     }
 
+    /// Whether a popup, menu or dialog is coming or going.
+    fn layers_moving(&self, now: Instant) -> bool {
+        self.menu.is_animating(now)
+            || self.choices.is_animating(now)
+            || self.app_picker.is_animating(now)
+            || self.confirm.is_animating(now)
+            || self.key_capture.is_animating(now)
+            || self.new_folder.is_animating(now)
+            || self.wizard.is_animating(now)
+            || self.viewer.is_animating(now)
+            || self.editor.save.is_animating(now)
+    }
+
+    /// Let go of the ones that have left the screen.
+    fn sweep_layers(&mut self) {
+        let now = self.now;
+        self.menu.sweep(now);
+        self.choices.sweep(now);
+        self.app_picker.sweep(now);
+        self.confirm.sweep(now);
+        self.key_capture.sweep(now);
+        self.new_folder.sweep(now);
+        self.wizard.sweep(now);
+        self.viewer.sweep(now);
+        self.editor.save.sweep(now);
+    }
+
     /// Start `a`'s reveal over `ms` milliseconds (scaled by the motion
     /// setting; instant with reduced motion or effects).
     pub fn kick(&mut self, a: Anim, ms: u64) {
@@ -1238,10 +1267,6 @@ impl Cinder {
         self.anims.get(&a).map(|x| x.interpolate(0.0, 1.0, self.now)).unwrap_or(1.0)
     }
 
-    pub fn drawer_open(&self, d: Drawer) -> bool {
-        self.drawers.get(&d).is_some_and(|a| a.value())
-    }
-
     /// 0.0 (closed) to 1.0 (open), eased.
     pub fn drawer_progress(&self, d: Drawer) -> f32 {
         self.drawers.get(&d).map(|a| a.interpolate(0.0, 1.0, self.now)).unwrap_or(0.0)
@@ -1250,6 +1275,7 @@ impl Cinder {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::WindowOpened(id) => {
+                self.now = Instant::now();
                 self.window = Some(id);
                 self.publish_tray();
                 self.send(Command::SetMetering(true));
@@ -1268,13 +1294,12 @@ impl Cinder {
                     return iced::exit();
                 }
                 cinder_core::config::CloseAction::Ask => {
-                    self.confirm = Some(Confirm::Close(id));
-                    self.kick(Anim::Modal, 200);
+                    self.confirm.open(Confirm::Close(id), self.skin);
                 }
             },
             Message::CloseRemember(on) => self.close_remember = on,
             Message::CloseChoice(id, quit) => {
-                self.confirm = None;
+                self.confirm.close(self.skin);
                 if self.close_remember {
                     let action = if quit { cinder_core::config::CloseAction::Quit } else { cinder_core::config::CloseAction::Tray };
                     self.config.general.on_close = action;
@@ -1293,8 +1318,13 @@ impl Cinder {
                     self.toasts.clear();
                     self.meters.clear();
                     self.mic_meter = Meter::default();
-                    self.menu = None;
-                    self.app_picker = None;
+                    self.menu.close_now();
+                    self.choices.close_now();
+                    self.app_picker.close_now();
+                    self.confirm.close_now();
+                    self.new_folder.close_now();
+                    self.key_capture.close_now();
+                    self.editor.save.close_now();
                     self.send(Command::SetMetering(false));
                     // No window: no preview frames, decoders or textures.
                     self.sync_preview();
@@ -1313,6 +1343,7 @@ impl Cinder {
                 let dt = (now - self.last_frame).as_secs_f32().min(0.1);
                 self.last_frame = now;
                 self.now = now;
+                self.sweep_layers();
                 for m in self.meters.iter_mut().chain([&mut self.mic_meter]) {
                     m.decay(dt);
                 }
@@ -1339,7 +1370,7 @@ impl Cinder {
 
             Message::SelectTab(tab) => {
                 self.now = Instant::now();
-                self.menu = None;
+                self.menu.close(self.skin);
                 // A kind page shows that kind, out of any folder.
                 if let Some(f) = tab.filter() {
                     self.library_filter = f;
@@ -1449,7 +1480,7 @@ impl Cinder {
             Message::WindowResized(size) => {
                 self.window_width = size.width;
                 self.window_height = size.height;
-                self.menu = None;
+                self.menu.close(self.skin);
                 self.sync_preview();
             }
             Message::LibraryLoaded(res) => match res {
@@ -1588,10 +1619,9 @@ impl Cinder {
                 }
             }
             Message::KeyCaptureOpen(target) => {
-                self.key_capture = Some(KeyCapture { target, held: self.mods, combo: None, note: None });
-                self.kick(Anim::Modal, 200);
+                self.key_capture.open(KeyCapture { target, held: self.mods, combo: None, note: None }, self.skin);
             }
-            Message::KeyCaptureCancel => self.key_capture = None,
+            Message::KeyCaptureCancel => self.key_capture.close(self.skin),
             Message::FolderRenameStart(name) => {
                 self.renaming_folder = Some((name.clone(), name));
                 return iced::widget::operation::focus(iced::widget::Id::new("folder-rename"));
@@ -1639,12 +1669,12 @@ impl Cinder {
                 }
             }
             Message::KeyCaptureClear => {
-                if let Some(k) = self.key_capture.take() {
+                if let Some(k) = self.key_capture.take(self.skin) {
                     return self.update(edit(move |c| k.target.set(c, String::new())));
                 }
             }
             Message::KeyCaptureSave => {
-                if let Some(k) = self.key_capture.take()
+                if let Some(k) = self.key_capture.take(self.skin)
                     && let Some(combo) = k.combo
                 {
                     return self.update(edit(move |c| {
@@ -1679,12 +1709,11 @@ impl Cinder {
             Message::BulkTrash => {
                 let paths = self.targets();
                 if !paths.is_empty() {
-                    self.confirm = Some(Confirm::Trash(paths));
-                    self.kick(Anim::Modal, 200);
+                    self.confirm.open(Confirm::Trash(paths), self.skin);
                 }
             }
             Message::TrashConfirmed(paths) => {
-                self.confirm = None;
+                self.confirm.close(self.skin);
                 // The popup was showing one of them: it closes.
                 if self.viewer.as_ref().is_some_and(|v| paths.contains(&v.path)) {
                     let _ = crate::viewer::update(self, crate::viewer::ViewMsg::Close);
@@ -1692,7 +1721,7 @@ impl Cinder {
                 return self.trash(paths);
             }
             Message::DeleteFolderConfirmed(name) => {
-                self.confirm = None;
+                self.confirm.close(self.skin);
                 if self.library_folder.as_deref() == Some(&name) {
                     self.library_folder = None;
                     if self.tab == Tab::Library {
@@ -1901,17 +1930,15 @@ impl Cinder {
                 (Some(name), None) => {
                     // A new folder gets the next swatch, so they differ.
                     let color = self.folders.len() % FOLDER_SWATCHES;
-                    self.new_folder = Some(FolderDraft { editing: None, name, color, emoji: String::new() });
-                    self.kick(Anim::Modal, 200);
+                    self.new_folder.open(FolderDraft { editing: None, name, color, emoji: String::new() }, self.skin);
                     return iced::widget::operation::focus(iced::widget::Id::new("folder-name"));
                 }
-                (None, _) => self.new_folder = None,
+                (None, _) => self.new_folder.close(self.skin),
             },
             Message::EditFolder(name) => {
                 let look = self.folder_looks.get(&name).cloned().unwrap_or_default();
                 let color = look.color.unwrap_or(self.folders.iter().position(|f| *f == name).unwrap_or(0) % FOLDER_SWATCHES);
-                self.new_folder = Some(FolderDraft { editing: Some(name.clone()), name, color, emoji: look.emoji });
-                self.kick(Anim::Modal, 200);
+                self.new_folder.open(FolderDraft { editing: Some(name.clone()), name, color, emoji: look.emoji }, self.skin);
             }
             Message::FolderColor(c) => {
                 if let Some(d) = self.new_folder.as_mut() {
@@ -1925,7 +1952,7 @@ impl Cinder {
                 }
             }
             Message::CreateFolder => {
-                if let Some(d) = self.new_folder.take().filter(|d| !d.name.trim().is_empty()) {
+                if let Some(d) = self.new_folder.take(self.skin).filter(|d| !d.name.trim().is_empty()) {
                     let name = d.name.trim().to_string();
                     let look = library::FolderLook { color: Some(d.color), emoji: d.emoji.clone() };
                     let old = d.editing.clone();
@@ -1950,14 +1977,12 @@ impl Cinder {
                 }
             }
             Message::DeleteFolder(name) => {
-                self.confirm = Some(Confirm::DeleteFolder(name));
-                self.kick(Anim::Modal, 200);
+                self.confirm.open(Confirm::DeleteFolder(name), self.skin);
             }
             Message::TrashItem(path) => {
                 // From a menu on one of several selected: all of them.
                 let paths = if self.marked.len() > 1 && self.marked.contains(&path) { self.marked.iter().cloned().collect() } else { vec![path] };
-                self.confirm = Some(Confirm::Trash(paths));
-                self.kick(Anim::Modal, 200);
+                self.confirm.open(Confirm::Trash(paths), self.skin);
             }
             Message::PosterReady(path, handle) => {
                 if self.poster_pending.as_ref() == Some(&path) {
@@ -2021,7 +2046,11 @@ impl Cinder {
             Message::Reveal(path) => {
                 std::thread::spawn(move || library::reveal(&path));
             }
-            Message::OpenInEditor(path) => return crate::editor::update(self, crate::editor::EdMsg::Add(path)),
+            Message::OpenInEditor(path) => {
+                // From the clip popup, it makes way for the editor.
+                let close = if self.viewer.is_some() { crate::viewer::update(self, crate::viewer::ViewMsg::Close) } else { Task::none() };
+                return Task::batch([close, crate::editor::update(self, crate::editor::EdMsg::Add(path))]);
+            }
             Message::Ed(msg) => return crate::editor::update(self, msg),
             Message::FileDropped(path) => {
                 if crate::editor::is_media(&path) {
@@ -2034,7 +2063,7 @@ impl Cinder {
                 if let Some(cap) = self.key_capture.as_mut() {
                     cap.held = mods;
                     match key.as_ref() {
-                        Key::Named(Named::Escape) if mods.is_empty() => self.key_capture = None,
+                        Key::Named(Named::Escape) if mods.is_empty() => self.key_capture.close(self.skin),
                         Key::Named(Named::Enter) if mods.is_empty() && cap.combo.is_some() => return self.update(Message::KeyCaptureSave),
                         // Modifiers on their own wait for the key that goes with them.
                         Key::Named(Named::Control | Named::Shift | Named::Alt | Named::Super | Named::Meta | Named::Hyper | Named::AltGraph) => {}
@@ -2100,7 +2129,7 @@ impl Cinder {
                     }
                 }
                 if matches!(key.as_ref(), Key::Named(Named::Escape)) && self.new_folder.is_some() {
-                    self.new_folder = None;
+                    self.new_folder.close(self.skin);
                     return Task::none();
                 }
                 if self.editor.save.is_some() {
@@ -2117,13 +2146,13 @@ impl Cinder {
                     return Task::none();
                 }
                 if matches!(key.as_ref(), Key::Named(Named::Escape)) && self.confirm.is_some() {
-                    self.confirm = None;
+                    self.confirm.close(self.skin);
                     return Task::none();
                 }
                 if matches!(key.as_ref(), Key::Named(Named::Escape)) && (self.menu.is_some() || self.app_picker.is_some() || self.choices.is_some()) {
-                    self.menu = None;
-                    self.choices = None;
-                    self.app_picker = None;
+                    self.menu.close(self.skin);
+                    self.choices.close(self.skin);
+                    self.app_picker.close(self.skin);
                     return Task::none();
                 }
                 // A dialog is open: keys belong to it, not to the page behind.
@@ -2256,19 +2285,17 @@ impl Cinder {
             Message::ConfigureShortcuts => self.hotkey_control.configure(),
 
             Message::OpenMenu(target, at) => {
-                self.menu = Some(crate::views::menu::ContextMenu { target, at });
-                self.kick(Anim::Menu, 140);
+                self.menu.open(crate::views::menu::ContextMenu { target, at }, self.skin);
             }
             Message::CloseMenu => {
-                self.menu = None;
-                self.choices = None;
+                self.menu.close(self.skin);
+                self.choices.close(self.skin);
             }
             Message::OpenChoices(c) => {
-                self.choices = Some(c);
-                self.kick(Anim::Menu, 140);
+                self.choices.open(c, self.skin);
             }
             Message::ChoicePick(m) => {
-                self.choices = None;
+                self.choices.close(self.skin);
                 return self.update(*m);
             }
             Message::Batch(msgs) => {
@@ -2276,7 +2303,7 @@ impl Cinder {
                 return Task::batch(tasks);
             }
             Message::MenuPick(msg) => {
-                self.menu = None;
+                self.menu.close(self.skin);
                 return self.update(*msg);
             }
             Message::StartRename(path) => {
@@ -2318,26 +2345,25 @@ impl Cinder {
                 // Games are usually running when you add them; apps to keep
                 // private usually aren't.
                 let source = target.default_source();
-                self.app_picker = Some(AppPicker { target, source, ..AppPicker::default() });
-                self.kick(Anim::Modal, 200);
+                self.app_picker.open(AppPicker { target, source, ..AppPicker::default() }, self.skin);
                 return Task::batch([
                     Task::perform(blocking(|| Ok(cinder_engine::games::running_apps())), |r| Message::RunningApps(r.unwrap_or_default())),
                     Task::perform(blocking(|| Ok(cinder_engine::games::installed_apps())), |r| Message::InstalledApps(r.unwrap_or_default())),
                 ]);
             }
             Message::PickerSource(source) => {
-                if let Some(p) = &mut self.app_picker {
+                if let Some(p) = self.app_picker.as_mut() {
                     p.source = source;
                 }
                 self.kick(Anim::PickerList, 160);
             }
             Message::RunningApps(apps) => {
-                if let Some(p) = &mut self.app_picker {
+                if let Some(p) = self.app_picker.as_mut() {
                     p.apps = Some(apps);
                 }
             }
             Message::InstalledApps(apps) => {
-                if let Some(p) = &mut self.app_picker {
+                if let Some(p) = self.app_picker.as_mut() {
                     p.installed = Some(apps);
                 }
             }
@@ -2354,11 +2380,11 @@ impl Cinder {
                 return self.update(edit(move |c| c.capture.blocked_apps.push(m.clone())));
             }
             Message::AppPickerSearch(q) => {
-                if let Some(p) = &mut self.app_picker {
+                if let Some(p) = self.app_picker.as_mut() {
                     p.search = q;
                 }
             }
-            Message::CloseAppPicker => self.app_picker = None,
+            Message::CloseAppPicker => self.app_picker.close(self.skin),
             Message::OverlaySelect(i) => self.overlay_selected = i,
             Message::OverlayWidget(i, w) => {
                 if let Some(x) = self.config.overlay.widgets.get_mut(i) {
@@ -2403,7 +2429,7 @@ impl Cinder {
             }
             Message::PickedApp(target, name, matcher) => return self.picked_app(target, name, matcher),
             Message::AddGameRule(name, matcher) => {
-                self.app_picker = None;
+                self.app_picker.close(self.skin);
                 let m = matcher.trim().to_ascii_lowercase();
                 if m.is_empty() {
                     return Task::none();
@@ -2436,12 +2462,9 @@ impl Cinder {
                 return Task::batch([window, ask, play]);
             }
             Message::WizardStep(i) => {
-                if self.wizard.is_none() {
-                    self.kick(Anim::Wizard, 360);
-                }
-                self.wizard_dir = if self.wizard.is_some_and(|w| i < w) { -1.0 } else { 1.0 };
+                self.wizard_dir = if self.wizard.as_ref().is_some_and(|w| i < *w) { -1.0 } else { 1.0 };
                 self.kick(Anim::WizardStep, 320);
-                self.wizard = Some(i.min(crate::views::wizard::STEPS - 1));
+                self.wizard.open(i.min(crate::views::wizard::STEPS - 1), self.skin);
                 if crate::views::wizard::step_needs_inputs(i) && self.inputs.is_none() {
                     return self.update(Message::RefreshInputs);
                 }
@@ -2454,18 +2477,17 @@ impl Cinder {
                 return self.update(edit(move |c| crate::views::wizard::reset_step(c, &d, step)));
             }
             Message::WizardClose => {
-                self.wizard = None;
+                self.wizard.close(self.skin);
                 if !self.config.general.setup_done {
                     return self.update(edit(|c| c.general.setup_done = true));
                 }
             }
             Message::RunSetup => {
-                self.confirm = Some(Confirm::ResetAndRunSetup);
-                self.kick(Anim::Modal, 200);
+                self.confirm.open(Confirm::ResetAndRunSetup, self.skin);
             }
-            Message::CancelConfirm => self.confirm = None,
+            Message::CancelConfirm => self.confirm.close(self.skin),
             Message::ResetAndRunSetup => {
-                self.confirm = None;
+                self.confirm.close(self.skin);
                 // Back to the defaults, keeping only what isn't a choice:
                 // the screen the desktop already shared and update bookkeeping.
                 let reset = edit(|c| {
@@ -2673,7 +2695,7 @@ impl Cinder {
             PickerTarget::Game => self.update(Message::AddGameRule(name, matcher)),
             PickerTarget::Blocklist => self.update(Message::Batch(vec![Message::BlockApp(name, matcher), Message::CloseAppPicker])),
             PickerTarget::RuleMatch(i) => {
-                self.app_picker = None;
+                self.app_picker.close(self.skin);
                 self.update(edit(move |c| {
                     if let Some(r) = c.games.rules.get_mut(i) {
                         r.matcher = m.clone();
@@ -2684,7 +2706,7 @@ impl Cinder {
             // sends `Game`).
             PickerTarget::TrackOrGame => self.picked_app(PickerTarget::AppTrack, name, matcher),
             PickerTarget::AppTrack => {
-                self.app_picker = None;
+                self.app_picker.close(self.skin);
                 if self.config.audio.app_track_list().len() >= cinder_core::config::Audio::MAX_APP_TRACKS && !target.contains(&self.config, &m) {
                     self.toast(ToastKind::Error, "Too many app tracks", &format!("Up to {} apps can have a track of their own.", cinder_core::config::Audio::MAX_APP_TRACKS), None);
                     return Task::none();
@@ -3014,14 +3036,10 @@ pub enum Confirm {
 /// Things that animate in when they appear (see [`Cinder::kick`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Anim {
-    Modal,
     PickerList,
-    Menu,
-    Wizard,
     /// The loading screen giving way to the app.
     Boot,
-    /// The clip popup opening, and its trim or share pane appearing.
-    Viewer,
+    /// The clip popup's trim or share pane appearing.
     ViewerPane,
     /// The Library's list after a tab, folder or layout change.
     LibraryView,

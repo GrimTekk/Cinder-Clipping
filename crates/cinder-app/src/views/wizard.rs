@@ -74,7 +74,8 @@ pub fn reset_step(c: &mut cinder_core::Config, d: &cinder_core::Config, step: us
 /// Setup takes the whole window: a step list on the left, the step on the
 /// right, sliding in from the side you are heading to.
 pub fn layer(app: &Cinder) -> Option<El<'_>> {
-    let step = app.wizard?.min(STEPS - 1);
+    let crate::transitions::Shown { it: step, t: t_open, leaving } = app.wizard.shown(app.now)?;
+    let step = (*step).min(STEPS - 1);
     let skin = app.skin;
     let (glyph, tint, title, blurb, body) = match step {
         0 => (Icon::Sparkles, super::hue::ORANGE, "Welcome to Cinder", "Cinder keeps the last few minutes of your screen, so you can save a clip after something great happens. A few quick choices and you're set.", welcome(app)),
@@ -136,9 +137,7 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
     } else {
         button(skin, Kind::Primary, Some(Icon::ChevronRight), if step == 0 { "Get started" } else if step == LINKS_STEP && !app.cloudflared { "Skip for now" } else { "Next" }, Some(Message::WizardStep(step + 1)), Size::Md)
     };
-    let progress = container(container(space::horizontal()).width(Length::FillPortion(((step + 1) * 100 / STEPS) as u16)).height(4).style(skin.fill(skin.accent, 2.0)));
-    let bar = row![progress.width(Length::FillPortion(((step + 1) * 100 / STEPS) as u16)), space::horizontal().width(Length::FillPortion((100 - (step + 1) * 100 / STEPS).max(1) as u16))];
-    let bar = container(bar).width(Length::Fill).style(skin.fill(skin.wash(0.08), 2.0));
+    let bar = super::portion_bar(skin, (step + 1) as f32 / STEPS as f32, skin.accent, skin.wash(0.08), 4.0);
     // Steps that change settings can be put back, in case something went wrong.
     let reset: El<'_> = if (1..STEPS - 1).contains(&step) && step != LINKS_STEP {
         button(skin, Kind::Ghost, Some(Icon::Undo2), "Reset this step", Some(Message::WizardResetStep(step)), Size::Md)
@@ -153,7 +152,7 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
     let moving = container(column![header, container(body).width(Length::Fill)].spacing(skin.sp(3.0)).max_width(760))
         .padding(iced::Padding { left: shift.max(0.0), right: (-shift).max(0.0), top: 0.0, bottom: 0.0 })
         .width(Length::Fill);
-    let moving = super::reveal(moving, t, 0.0, skin.bg, 0.0);
+    let moving = crate::transitions::reveal(moving, t, 0.0, skin.bg);
     let main = column![
         scrollable(container(moving).padding(iced::Padding { top: skin.sp(5.0), bottom: skin.sp(3.0), left: skin.sp(5.0), right: skin.sp(5.0) }).center_x(Length::Fill)).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll()).height(Length::Fill),
         container(column![bar, footer].spacing(skin.sp(1.75))).padding([skin.sp(2.5), skin.sp(5.0)]),
@@ -163,10 +162,9 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
 
     let page = row![side, main];
     // Opaque and full-window: nothing of the app shows through.
-    let t_open = app.anim_progress(crate::app::Anim::Wizard);
     let screen = container(page).width(Length::Fill).height(Length::Fill).style(skin.window());
-    let screen = super::reveal(screen, t_open, 18.0, skin.bg, 0.0);
-    Some(opaque(container(screen).width(Length::Fill).height(Length::Fill).style(skin.fill(skin.bg, 0.0))))
+    let screen = crate::transitions::screen(screen, t_open, 18.0, skin.bg);
+    Some(crate::transitions::inert(opaque(screen), leaving).into())
 }
 
 /// Theme and accent, as in Settings › Appearance.

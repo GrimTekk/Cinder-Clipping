@@ -219,7 +219,7 @@ pub struct EditorState {
     pub assets: HashMap<PathBuf, SourceAssets>,
     assets_pending: HashSet<PathBuf>,
     pub export: Option<ExportJob>,
-    pub save: Option<SaveDraft>,
+    pub save: crate::transitions::Layer<SaveDraft>,
     /// The edit last saved over its clip, for when the original comes back.
     overwritten: Option<(PathBuf, Timeline)>,
     /// The timeline as it was opened again from that save.
@@ -266,7 +266,7 @@ impl Default for EditorState {
             assets: HashMap::new(),
             assets_pending: HashSet::new(),
             export: None,
-            save: None,
+            save: crate::transitions::Layer::dialog(),
             overwritten: None,
             reopened: None,
             add_open: false,
@@ -1585,25 +1585,24 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Edit".into());
             let base = library::sibling_path(&app.config.storage.clips_dir.join(format!("{stem}.x")), Some("edit"), render::extension(&e.timeline));
             let name = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(stem);
-            e.save = Some(SaveDraft { over: false, name, folder: item.and_then(|i| i.folder.clone()), new_folder: None });
-            app.kick(crate::app::Anim::Modal, 200);
+            e.save.open(SaveDraft { over: false, name, folder: item.and_then(|i| i.folder.clone()), new_folder: None }, app.skin);
             iced::widget::operation::focus(iced::widget::Id::new("save-name"))
         }
         EdMsg::SaveOver(over) => {
             let can = over_target(app).is_ok();
-            if let Some(d) = &mut app.editor.save {
+            if let Some(d) = app.editor.save.as_mut() {
                 d.over = over && can;
             }
             Task::none()
         }
         EdMsg::SaveName(v) => {
-            if let Some(d) = &mut e.save {
+            if let Some(d) = e.save.as_mut() {
                 d.name = v.chars().take(120).collect();
             }
             Task::none()
         }
         EdMsg::SaveFolder(f) => {
-            if let Some(d) = &mut e.save {
+            if let Some(d) = e.save.as_mut() {
                 d.folder = f;
                 d.new_folder = None;
             }
@@ -1611,14 +1610,14 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         }
         EdMsg::SaveNewFolder(f) => {
             let mut opened = false;
-            if let Some(d) = &mut e.save {
+            if let Some(d) = e.save.as_mut() {
                 opened = d.new_folder.is_none() && f.is_some();
                 d.new_folder = f.map(|n| n.chars().take(60).collect());
             }
             if opened { iced::widget::operation::focus(iced::widget::Id::new("save-folder")) } else { Task::none() }
         }
         EdMsg::SaveClose => {
-            e.save = None;
+            e.save.close(app.skin);
             Task::none()
         }
         EdMsg::Export => {
@@ -1627,7 +1626,7 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             }
             let over = over_target(app).ok();
             let e = &mut app.editor;
-            let Some(d) = e.save.take() else { return Task::none() };
+            let Some(d) = e.save.take(app.skin) else { return Task::none() };
             e.stop();
             let mut tl = e.timeline.clone();
             let over = over.filter(|_| d.over);

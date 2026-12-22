@@ -91,7 +91,7 @@ pub fn view(app: &Cinder) -> El<'_> {
     if !app.marked.is_empty() {
         main = main.push(guttered(skin, bulk_bar(app)));
     }
-    let shown = super::reveal(container(content).width(Length::Fill).height(Length::Fill), app.anim_progress(crate::app::Anim::LibraryView), 10.0, skin.bg, 0.0);
+    let shown = crate::transitions::reveal(container(content).width(Length::Fill).height(Length::Fill), app.anim_progress(crate::app::Anim::LibraryView), 10.0, skin.bg);
     body = body.push(main.push(shown));
     column![guttered(skin, header), body].spacing(skin.sp(2.5)).into()
 }

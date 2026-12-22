@@ -18,6 +18,7 @@ mod notify;
 mod qa_screens;
 mod style;
 mod titles;
+mod transitions;
 mod tray;
 mod update;
 mod video;

@@ -277,11 +277,6 @@ impl Skin {
         move |_| container::Style { background: Some(color.into()), border: Border { radius: radius.into(), ..Default::default() }, ..Default::default() }
     }
 
-    /// Accent gradient fill, e.g. progress bars.
-    pub fn accent_fill(self, radius: f32) -> impl Fn(&Theme) -> container::Style {
-        move |_| container::Style { background: Some(self.accent_gradient(90.0, 0.0)), border: Border { radius: radius.into(), ..Default::default() }, ..Default::default() }
-    }
-
     /// Small rounded label, e.g. "PRE-RELEASE" or a duration on a thumbnail.
     pub fn badge(self, color: Color) -> impl Fn(&Theme) -> container::Style {
         move |_| container::Style {

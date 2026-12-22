@@ -27,7 +27,7 @@ fn clock(t: f64) -> String {
 }
 
 pub fn layer(app: &Cinder) -> Option<El<'_>> {
-    let v = app.viewer.as_ref()?;
+    let crate::transitions::Shown { it: v, t, leaving } = app.viewer.shown(app.now)?;
     if v.fullscreen {
         return Some(fullscreen(app, v));
     }
@@ -84,19 +84,14 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
         _ => actions(app, v),
     };
     let t_pane = app.anim_progress(crate::app::Anim::ViewerPane);
-    let body = body.push(super::reveal(pane, t_pane, 8.0, skin.popover_bg(), 0.0));
+    let body = body.push(crate::transitions::reveal(pane, t_pane, 8.0, skin.popover_bg()));
 
     let dialog = container(scrollable(body.padding(iced::Padding { right: Skin::SCROLL_ROOM, ..Default::default() })).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll()))
         // As much on the right as on the left, with the scrollbar in it.
         .padding(iced::Padding { right: (skin.sp(2.25) - Skin::SCROLL_ROOM).max(0.0), ..iced::Padding::new(skin.sp(2.25)) })
         .width(w)
-        .max_height(app.window_height - 40.0)
-        .style(skin.popover());
-    let t = app.anim_progress(crate::app::Anim::Viewer);
-    let backdrop = iced::widget::mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: skin.alpha(0.6) * t, ..Color::BLACK }, 0.0)))
-        .on_press(msg(ViewMsg::Close));
-    let dialog = super::reveal(dialog, t, 16.0, skin.popover_bg(), skin.r_lg());
-    Some(stack![backdrop, container(opaque(dialog)).center(Length::Fill)].into())
+        .max_height(app.window_height - 40.0);
+    Some(super::modal(skin, dialog, (t, leaving), 0.6, msg(ViewMsg::Close)))
 }
 
 /// The video (or the screenshot), with a big play button while paused.
@@ -118,7 +113,7 @@ fn picture<'a>(app: &'a Cinder, v: &'a Viewer, h: f32) -> El<'a> {
     // Clicking the picture plays or pauses; while paused a round button
     // says so.
     let mut layers = stack![framed];
-    if v.playing.is_none() {
+    if !v.looks_playing() {
         let play = container(icon(Icon::Play, 26.0, skin.on_accent)).center_x(64).center_y(64).style(skin.fill(Color { a: 0.92, ..skin.accent }, 32.0));
         layers = layers.push(container(play).center(Length::Fill));
     }
@@ -139,7 +134,7 @@ fn seeker<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
         (false, false) => 18,
     };
     let bar = Canvas::new(Scrub { skin, dur: d, at: v.playhead, range: v.trim.map(|t| (t.a, t.b)), wave: v.wave.clone(), rest: skin.wash(0.22) }).width(Length::Fill).height(h);
-    let play = icon_button(skin, if v.playing.is_some() { Icon::Pause } else { Icon::Play }, Some(msg(ViewMsg::TogglePlay)));
+    let play = icon_button(skin, if v.looks_playing() { Icon::Pause } else { Icon::Play }, Some(msg(ViewMsg::TogglePlay)));
     row![
         play,
         bar,

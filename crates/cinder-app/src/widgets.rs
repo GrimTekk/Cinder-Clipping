@@ -479,10 +479,11 @@ pub struct Artwork {
     size: Size,
     tint: Option<Color>,
     opacity: f32,
+    turn: f32,
 }
 
 pub fn artwork(handle: svg::Handle, width: f32, height: f32) -> Artwork {
-    Artwork { handle, size: Size::new(width, height), tint: None, opacity: 1.0 }
+    Artwork { handle, size: Size::new(width, height), tint: None, opacity: 1.0, turn: 0.0 }
 }
 
 impl Artwork {
@@ -496,6 +497,12 @@ impl Artwork {
 
     pub fn opacity(mut self, opacity: f32) -> Self {
         self.opacity = opacity;
+        self
+    }
+
+    /// Turned clockwise about its middle, in radians.
+    pub fn turned(mut self, by: f32) -> Self {
+        self.turn = by;
         self
     }
 }
@@ -523,7 +530,7 @@ impl<Message, Renderer: renderer::Renderer + svg::Renderer> Widget<Message, Them
         let scale = f32::from_bits(SCALE.load(Ordering::Relaxed));
         let ((x, width), (y, height)) = (on_pixels(b.x, b.width, scale), on_pixels(b.y, b.height, scale));
         let bounds = Rectangle { x, y, width, height };
-        renderer.draw_svg(svg::Svg { handle: self.handle.clone(), color: self.tint, rotation: iced::Radians(0.0), opacity: self.opacity }, bounds, bounds);
+        renderer.draw_svg(svg::Svg { handle: self.handle.clone(), color: self.tint, rotation: iced::Radians(self.turn), opacity: self.opacity }, bounds, bounds);
     }
 }
 
@@ -669,6 +676,84 @@ impl<'a, Message: 'a, Renderer: iced::advanced::Renderer + 'a> From<Switch<'a, M
 
 type PointFn<'a, Message> = Box<dyn Fn(iced::Point) -> Message + 'a>;
 
+thread_local! {
+    /// Where the pointer is in the window. (The interface is on one thread.)
+    static POINTER: std::cell::Cell<Option<iced::Point>> = const { std::cell::Cell::new(None) };
+}
+
+/// Goes around the whole window and notes where the pointer is. Inside
+/// something scrolled, widgets are told where it is on the content instead,
+/// so a menu opened there would be off by as much as was scrolled.
+pub struct WindowRoot<'a, Message, Renderer = iced::Renderer> {
+    content: Element<'a, Message, Theme, Renderer>,
+}
+
+/// See [`WindowRoot`].
+pub fn window_root<'a, Message, Renderer>(content: impl Into<Element<'a, Message, Theme, Renderer>>) -> WindowRoot<'a, Message, Renderer> {
+    WindowRoot { content: content.into() }
+}
+
+/// How far what is drawn is from where its layout says, given the pointer
+/// as a widget is told it.
+fn scrolled_by(pointer: iced::Point) -> Vector {
+    POINTER.get().map_or(Vector::ZERO, |real| real - pointer)
+}
+
+impl<'a, Message: 'a, Renderer: iced::advanced::Renderer + 'a> Widget<Message, Theme, Renderer> for WindowRoot<'a, Message, Renderer> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        POINTER.set(cursor.position());
+        self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &Renderer, viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+impl<'a, Message: 'a, Renderer: iced::advanced::Renderer + 'a> From<WindowRoot<'a, Message, Renderer>> for Element<'a, Message, Theme, Renderer> {
+    fn from(w: WindowRoot<'a, Message, Renderer>) -> Self {
+        Element::new(w)
+    }
+}
+
 /// Wraps content so a right-click (or, for ⋮ buttons, a left-click) asks
 /// for a context menu at the cursor. Other events go to the content as
 /// usual, so the content's own left-click behaviour is untouched.
@@ -745,15 +830,16 @@ impl<'a, Message: 'a, Renderer: iced::advanced::Renderer + 'a> Widget<Message, T
                 mouse::Button::Left => self.on_left.as_ref(),
                 _ => None,
             };
+            let by = scrolled_by(at);
             if let Some(f) = handler {
-                shell.publish(f(at));
+                shell.publish(f(at + by));
                 shell.capture_event();
                 return;
             }
             if *button == mouse::Button::Left
                 && let Some(f) = &self.on_left_rect
             {
-                shell.publish(f(layout.bounds()));
+                shell.publish(f(layout.bounds() + by));
                 shell.capture_event();
                 return;
             }

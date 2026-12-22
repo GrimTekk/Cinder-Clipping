@@ -47,7 +47,7 @@ pub fn view(app: &Cinder) -> El<'_> {
     .align_y(Alignment::Center);
     let content = skin.page(container(column![header, body].spacing(skin.sp(2.5)).padding(iced::Padding { bottom: 12.0, ..Default::default() })).max_width(980))
         .height(Length::Fill);
-    let content = super::reveal(content, app.anim_progress(crate::app::Anim::SettingsPage), 8.0, skin.bg, 0.0);
+    let content = crate::transitions::reveal(content, app.anim_progress(crate::app::Anim::SettingsPage), 8.0, skin.bg);
     row![nav(app), container(content).width(Length::Fill)].spacing(skin.sp(3.0)).into()
 }
 
@@ -1448,7 +1448,7 @@ pub(super) fn theme_card<'a>(skin: Skin, t: ThemeDef, a: &cinder_core::theme::Ap
 /// (audio lists), what is running now, or everything installed.
 pub fn app_picker_layer(app: &Cinder) -> Option<El<'_>> {
     use crate::app::PickerSource;
-    let picker = app.app_picker.as_ref()?;
+    let crate::transitions::Shown { it: picker, t, leaving } = app.app_picker.shown(app.now)?;
     let skin = app.skin;
     let q = picker.search.to_ascii_lowercase();
     let (title, verb) = picker.target.title_and_verb();
@@ -1534,7 +1534,7 @@ pub fn app_picker_layer(app: &Cinder) -> Option<El<'_>> {
                 }))
                 .spacing(2);
                 let list = scrollable(rows.padding(iced::Padding { right: Skin::SCROLL_ROOM, ..Default::default() })).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll()).height(Length::Fill);
-                super::reveal(list, app.anim_progress(crate::app::Anim::PickerList), 6.0, skin.popover_bg(), 0.0)
+                crate::transitions::reveal(list, app.anim_progress(crate::app::Anim::PickerList), 6.0, skin.popover_bg()).into()
             }
         }
     };
@@ -1572,13 +1572,8 @@ pub fn app_picker_layer(app: &Cinder) -> Option<El<'_>> {
     )
     .padding(skin.sp(2.5))
     .width(580)
-    .height((app.window_height * 0.75).clamp(360.0, 680.0))
-    .style(skin.popover());
-    let t = app.anim_progress(crate::app::Anim::Modal);
-    let backdrop = iced::widget::mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: skin.alpha(0.45) * t, ..Color::BLACK }, 0.0)))
-        .on_press(Message::CloseAppPicker);
-    let dialog = super::reveal(dialog, t, 12.0, skin.popover_bg(), skin.radius);
-    Some(iced::widget::stack![backdrop, container(iced::widget::opaque(dialog)).center(Length::Fill)].into())
+    .height((app.window_height * 0.75).clamp(360.0, 680.0));
+    Some(super::modal(skin, dialog, (t, leaving), 0.45, Message::CloseAppPicker))
 }
 
 /// The blocklist: one chip per app, and the picker to add more.

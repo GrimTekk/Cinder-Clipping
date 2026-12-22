@@ -18,6 +18,7 @@ pub mod wizard;
 use crate::app::{Cinder, Message, Tab, Toast, ToastKind};
 use crate::icons::Icon;
 use crate::style::{mix, Skin, Type};
+use crate::transitions::{self, Shown};
 use crate::widgets::{artwork, pill_track, pressable, switch as anim_switch};
 use cinder_core::brand::{APP_NAME, APP_SUBTITLE};
 use cinder_core::theme::Corner;
@@ -45,7 +46,7 @@ pub fn about_date() -> &'static str {
 /// Below this window width the sidebar shows icons only.
 pub const COMPACT_BELOW: f32 = 1060.0;
 
-pub fn root(app: &Cinder) -> El<'_> {
+pub fn root<'a>(app: &'a Cinder) -> El<'a> {
     let skin = app.skin;
     let content: El<'_> = match app.tab {
         Tab::Home => home::view(app),
@@ -57,53 +58,35 @@ pub fn root(app: &Cinder) -> El<'_> {
     };
     // Page transition: the new page rises a few pixels as a veil fades off it.
     let t = app.page_anim.interpolate(0.0, 1.0, app.now);
-    let rise = (1.0 - t) * 10.0;
     let page = container(content)
-        .padding(Padding { top: skin.sp(3.0) + rise, bottom: (skin.sp(3.0) - rise).max(0.0), left: skin.sp(3.5), right: 0.0 })
+        .padding(Padding { top: skin.sp(3.0), bottom: skin.sp(3.0), left: skin.sp(3.5), right: 0.0 })
         .width(Length::Fill)
         .height(Length::Fill);
-    let veil = container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: (1.0 - t) * 0.85, ..skin.bg }, 0.0));
-    let page: El<'_> = if t < 0.999 { stack![page, veil].into() } else { page.into() };
+    let page = transitions::reveal(page, t, 10.0, skin.bg);
 
     let body: El<'_> = if app.config.appearance.sidebar_right { row![page, sidebar(app)].into() } else { row![sidebar(app), page].into() };
     let window = container(body).width(Length::Fill).height(Length::Fill).style(skin.window());
-    let mut layers = stack![window];
-    if let Some(d) = library::drag_layer(app) {
-        layers = layers.push(d);
-    }
-    if let Some(setup) = wizard::layer(app) {
-        layers = layers.push(setup);
-    }
-    if let Some(picker) = settings::app_picker_layer(app) {
-        layers = layers.push(picker);
-    }
-    if let Some(menu) = menu::layer(app) {
-        layers = layers.push(menu);
-    }
-    if let Some(s) = editor::save_layer(app) {
-        layers = layers.push(s);
-    }
-    if let Some(f) = folder_layer(app) {
-        layers = layers.push(f);
-    }
-    if let Some(clip) = viewer::layer(app) {
-        layers = layers.push(clip);
-    }
-    if let Some(ask) = confirm_layer(app) {
-        layers = layers.push(ask);
-    }
-    if let Some(keys) = key_capture_layer(app) {
-        layers = layers.push(keys);
-    }
-    // Notices stay readable over any popup.
-    layers = layers.push(toasts(app));
-    if let Some(list) = dropdown::layer(app) {
-        layers = layers.push(list);
-    }
-    if let Some(boot) = boot_layer(app) {
-        layers = layers.push(boot);
-    }
-    layers.into()
+    // Each has its own place, empty or not, so one opening or closing never
+    // disturbs what is typed or scrolled in another.
+    let slot = |l: Option<El<'a>>| l.unwrap_or_else(|| space::horizontal().width(0).into());
+    let layers = stack![
+        window,
+        slot(library::drag_layer(app)),
+        slot(wizard::layer(app)),
+        slot(settings::app_picker_layer(app)),
+        slot(editor::save_layer(app)),
+        slot(folder_layer(app)),
+        slot(viewer::layer(app)),
+        // Over the popups, which have menus of their own.
+        slot(menu::layer(app)),
+        slot(confirm_layer(app)),
+        slot(key_capture_layer(app)),
+        // Notices stay readable over any popup.
+        toasts(app),
+        slot(dropdown::layer(app)),
+        slot(boot_layer(app)),
+    ];
+    crate::widgets::window_root(layers).into()
 }
 
 /// The loading screen: the flame breathing over a soft glow and a sliding
@@ -157,10 +140,20 @@ fn boot_layer(app: &Cinder) -> Option<El<'_>> {
     Some(if out < 0.5 { iced::widget::opaque(screen) } else { screen.into() })
 }
 
+/// A dialog in the middle of the window, over a dimmed app. A press beside
+/// it is `close`. `(t, leaving)` is how much of it shows (see [`Shown`]).
+pub fn modal<'a>(skin: Skin, dialog: impl Into<El<'a>>, (t, leaving): (f32, bool), dim: f32, close: Message) -> El<'a> {
+    let backdrop = iced::widget::mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: skin.alpha(dim) * t, ..Color::BLACK }, 0.0)))
+        .on_press(close)
+        .interaction(iced::mouse::Interaction::Idle);
+    let dialog = transitions::panel(dialog, t, 14.0, skin);
+    transitions::inert(stack![backdrop, container(iced::widget::opaque(dialog)).center(Length::Fill)], leaving).into()
+}
+
 /// "New folder" (or editing one): a preview tile, name and emoji, and a row
 /// of colours.
 fn folder_layer(app: &Cinder) -> Option<El<'_>> {
-    let d = app.new_folder.as_ref()?;
+    let Shown { it: d, t, leaving } = app.new_folder.shown(app.now)?;
     let skin = app.skin;
     let color = hue::SWATCHES[d.color % hue::SWATCHES.len()];
     let tile_inner: El<'_> = if d.emoji.is_empty() { icon(Icon::Folder, 30.0, Color::WHITE) } else { text(d.emoji.clone()).size(30).into() };
@@ -220,11 +213,8 @@ fn folder_layer(app: &Cinder) -> Option<El<'_>> {
         .spacing(8),
     ]
     .spacing(skin.sp(2.0));
-    let dialog = container(body).padding(skin.sp(2.5)).width(560).style(skin.popover());
-    let t = app.anim_progress(crate::app::Anim::Modal);
-    let backdrop = iced::widget::mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: skin.alpha(0.5) * t, ..Color::BLACK }, 0.0))).on_press(Message::NewFolderDraft(None));
-    let dialog = reveal(dialog, t, 14.0, skin.popover_bg(), skin.radius);
-    Some(stack![backdrop, container(iced::widget::opaque(dialog)).center(Length::Fill)].into())
+    let dialog = container(body).padding(skin.sp(2.5)).width(560);
+    Some(modal(skin, dialog, (t, leaving), 0.5, Message::NewFolderDraft(None)))
 }
 
 /// Big keycaps for the shortcut popup.
@@ -259,7 +249,7 @@ fn big_caps<'a>(skin: Skin, keys: &[String], waiting: bool) -> El<'a> {
 
 /// "Press the new keys": the shortcut popup.
 fn key_capture_layer(app: &Cinder) -> Option<El<'_>> {
-    let k = app.key_capture.as_ref()?;
+    let Shown { it: k, t, leaving } = app.key_capture.shown(app.now)?;
     let skin = app.skin;
     let held: Vec<String> = [(k.held.control(), "Ctrl"), (k.held.alt(), "Alt"), (k.held.shift(), "Shift"), (k.held.logo(), "Super")]
         .into_iter()
@@ -312,11 +302,8 @@ fn key_capture_layer(app: &Cinder) -> Option<El<'_>> {
         .spacing(8)
         .align_y(Alignment::Center),
     );
-    let dialog = container(body).padding(skin.sp(2.5)).width(500).style(skin.popover());
-    let t = app.anim_progress(crate::app::Anim::Modal);
-    let backdrop = iced::widget::mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: skin.alpha(0.5) * t, ..Color::BLACK }, 0.0))).on_press(Message::KeyCaptureCancel);
-    let dialog = reveal(dialog, t, 14.0, skin.popover_bg(), skin.radius);
-    Some(stack![backdrop, container(iced::widget::opaque(dialog)).center(Length::Fill)].into())
+    let dialog = container(body).padding(skin.sp(2.5)).width(500);
+    Some(modal(skin, dialog, (t, leaving), 0.5, Message::KeyCaptureCancel))
 }
 
 /// A shortcut's keys with a button that opens the shortcut popup.
@@ -334,7 +321,7 @@ pub fn shortcut_picker<'a>(app: &Cinder, target: crate::app::KeyTarget) -> El<'a
 }
 
 /// The close button's question: keep running in the tray, or quit.
-fn close_question(app: &Cinder, id: iced::window::Id) -> El<'_> {
+fn close_question(app: &Cinder, id: iced::window::Id, (t, leaving): (f32, bool)) -> El<'_> {
     let skin = app.skin;
     let remember = row![
         switch(skin, app.close_remember, Message::CloseRemember),
@@ -360,18 +347,15 @@ fn close_question(app: &Cinder, id: iced::window::Id) -> El<'_> {
         .spacing(skin.sp(1.75)),
     )
     .padding(skin.sp(2.5))
-    .width(500)
-    .style(skin.popover());
-    let t = app.anim_progress(crate::app::Anim::Modal);
-    let backdrop = iced::widget::mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: skin.alpha(0.45) * t, ..Color::BLACK }, 0.0))).on_press(Message::CancelConfirm);
-    let dialog = reveal(dialog, t, 12.0, skin.popover_bg(), skin.radius);
-    stack![backdrop, container(iced::widget::opaque(dialog)).center(Length::Fill)].into()
+    .width(500);
+    modal(skin, dialog, (t, leaving), 0.45, Message::CancelConfirm)
 }
 
 /// A yes-or-no question over everything, e.g. before resetting settings.
 fn confirm_layer(app: &Cinder) -> Option<El<'_>> {
     use crate::app::Confirm;
-    let which = app.confirm.clone()?;
+    let Shown { it, t, leaving } = app.confirm.shown(app.now)?;
+    let which = it.clone();
     let skin = app.skin;
     let mut danger = false;
     let (glyph, title, body, yes, no, msg): (Icon, String, String, &str, &str, Message) = match which {
@@ -392,7 +376,7 @@ fn confirm_layer(app: &Cinder) -> Option<El<'_>> {
             let title = if paths.len() == 1 { "Delete this clip?".to_string() } else { format!("Delete {} captures?", paths.len()) };
             (Icon::Trash2, title, format!("{what} will be moved to the trash. Undo puts it back."), "Delete", "Keep it", Message::TrashConfirmed(paths))
         }
-        Confirm::Close(id) => return Some(close_question(app, id)),
+        Confirm::Close(id) => return Some(close_question(app, id, (t, leaving))),
         Confirm::DeleteFolder(name) => {
             danger = true;
             (Icon::Trash2, format!("Delete \"{name}\"?"), "The captures inside stay in your library.".into(), "Delete folder", "Keep it", Message::DeleteFolderConfirmed(name))
@@ -410,12 +394,8 @@ fn confirm_layer(app: &Cinder) -> Option<El<'_>> {
         .spacing(skin.sp(1.75)),
     )
     .padding(skin.sp(2.5))
-    .width(460)
-    .style(skin.popover());
-    let t = app.anim_progress(crate::app::Anim::Modal);
-    let backdrop = iced::widget::mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: skin.alpha(0.45) * t, ..Color::BLACK }, 0.0))).on_press(Message::CancelConfirm);
-    let dialog = reveal(dialog, t, 12.0, skin.popover_bg(), skin.radius);
-    Some(stack![backdrop, container(iced::widget::opaque(dialog)).center(Length::Fill)].into())
+    .width(460);
+    Some(modal(skin, dialog, (t, leaving), 0.45, Message::CancelConfirm))
 }
 
 // ---- sidebar ---------------------------------------------------------------------
@@ -990,15 +970,7 @@ pub fn badge<'a>(skin: Skin, label: &str, color: Color) -> El<'a> {
 }
 
 pub fn progress_bar<'a>(skin: Skin, fraction: f32, height: f32) -> El<'a> {
-    let f = (fraction.clamp(0.0, 1.0) * 1000.0) as u16;
-    let mut r = Row::new().height(height).width(Length::Fill);
-    if f > 0 {
-        r = r.push(container(space::horizontal()).width(Length::FillPortion(f)).height(Length::Fill).style(skin.accent_fill(height / 2.0)));
-    }
-    if f < 1000 {
-        r = r.push(space::horizontal().width(Length::FillPortion(1000 - f)));
-    }
-    container(r).width(Length::Fill).style(skin.fill(skin.wash(0.08), height / 2.0)).into()
+    transitions::bar(skin, fraction, height, skin.accent_gradient(90.0, 0.0), skin.wash(0.08)).into()
 }
 
 pub fn progress_bar_colored<'a>(skin: Skin, fraction: f32, fg: Color, bg: Color, height: f32) -> El<'a> {
@@ -1006,15 +978,7 @@ pub fn progress_bar_colored<'a>(skin: Skin, fraction: f32, fg: Color, bg: Color,
 }
 
 pub fn portion_bar<'a>(skin: Skin, fraction: f32, fg: Color, bg: Color, height: f32) -> El<'a> {
-    let f = (fraction.clamp(0.0, 1.0) * 1000.0) as u16;
-    let mut r = Row::new().height(height).width(Length::Fill);
-    if f > 0 {
-        r = r.push(container(space::horizontal()).width(Length::FillPortion(f)).height(Length::Fill).style(skin.fill(fg, height / 2.0)));
-    }
-    if f < 1000 {
-        r = r.push(space::horizontal().width(Length::FillPortion(1000 - f)));
-    }
-    container(r).width(Length::Fill).style(skin.fill(bg, height / 2.0)).into()
+    transitions::bar(skin, fraction, height, fg.into(), bg).into()
 }
 
 /// An audio meter row (see [`meter::meter`]).
@@ -1028,9 +992,8 @@ pub fn meter<'a>(skin: Skin, label: impl Into<String>, m: &crate::app::Meter, en
 pub fn advanced<'a>(app: &'a Cinder, which: crate::app::Drawer, inside: &'a str, changed: usize, content: impl Into<El<'a>>) -> El<'a> {
     let skin = app.skin;
     let progress = app.drawer_progress(which);
-    let open = app.drawer_open(which);
     let mut head = row![
-        icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, 16.0, skin.muted),
+        artwork(Icon::ChevronRight.handle(), 16.0, 16.0).tint(skin.muted).turned(std::f32::consts::FRAC_PI_2 * progress),
         text("Advanced").size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)),
         container(text(inside).size(skin.type_size(Type::Caption)).style(skin.faint_text()).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true),
     ]
@@ -1041,33 +1004,10 @@ pub fn advanced<'a>(app: &'a Cinder, which: crate::app::Drawer, inside: &'a str,
     }
     let header = pressable(head).on_press(Message::ToggleDrawer(which)).padding([12.0, skin.sp(2.25)]).width(Length::Fill).speed(skin.motion).style(skin.row_i());
 
-    let mut col = column![header];
-    if progress > 0.001 {
-        let body = column![divider(skin), content.into()].spacing(skin.sp(2.0));
-        // The limit only animates the opening: fully open, nothing is cut off.
-        let limit = if progress > 0.999 { f32::INFINITY } else { 1600.0 * progress };
-        col = col.push(container(container(body).padding(Padding { top: 0.0, bottom: skin.sp(2.25), left: skin.sp(2.25), right: skin.sp(2.25) })).max_height(limit).clip(true));
-    }
+    let body = column![divider(skin), content.into()].spacing(skin.sp(2.0));
+    let body = container(body).padding(Padding { top: 0.0, bottom: skin.sp(2.25), left: skin.sp(2.25), right: skin.sp(2.25) });
+    let col = column![header, transitions::fold(body, progress)];
     container(col).width(Length::Fill).style(skin.card()).into()
-}
-
-/// Reveal `content` as it appears: it rises `lift` pixels into place while
-/// a `veil` of the surface behind it fades away. `t` runs 0 to 1; the
-/// layout is the same at every `t`, so nothing around it jumps.
-pub fn reveal<'a>(content: impl Into<El<'a>>, t: f32, lift: f32, veil: Color, radius: f32) -> El<'a> {
-    let t = t.clamp(0.0, 1.0);
-    let rise = ((1.0 - t) * lift).round();
-    let body = container(content).padding(Padding { top: rise, bottom: lift - rise, left: 0.0, right: 0.0 });
-    if t >= 0.999 {
-        return body.into();
-    }
-    let shade = container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(move |_: &iced::Theme| container::Style {
-        background: Some(Color { a: veil.a * (1.0 - t), ..veil }.into()),
-        border: iced::Border { radius: radius.into(), ..Default::default() },
-        ..Default::default()
-    });
-    let cover = container(shade).width(Length::Fill).height(Length::Fill).padding(Padding { top: rise, bottom: lift - rise, left: 0.0, right: 0.0 });
-    stack![body, cover].into()
 }
 
 /// Muted empty state with an icon.

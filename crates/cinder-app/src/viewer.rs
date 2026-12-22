@@ -66,6 +66,8 @@ pub struct Viewer {
     pub frame: Option<Arc<VideoFrame>>,
     pub playhead: f64,
     pub playing: Option<u64>,
+    /// It was playing when it was closed: it leaves looking as it did.
+    left_playing: bool,
     play_clock: Option<(Instant, f64)>,
     token: u64,
     previewer: Option<Handle>,
@@ -133,6 +135,7 @@ impl Viewer {
             frame: None,
             playhead: 0.0,
             playing: None,
+            left_playing: false,
             play_clock: None,
             token: 0,
             previewer: None,
@@ -252,6 +255,11 @@ impl Viewer {
         self.playhead = from;
         let audio = Some(Arc::new(AudioPlan::with_live(&self.tl, 1.0, self.live.clone())));
         p.0.send(player::Request::Play { segments: Arc::new(player::segments(&self.tl)), from, token, audio });
+    }
+
+    /// Whether to draw it as playing.
+    pub fn looks_playing(&self) -> bool {
+        self.playing.is_some() || self.left_playing
     }
 
     fn stop(&mut self) {
@@ -390,7 +398,7 @@ pub fn moved(app: &mut Cinder, from: &std::path::Path, to: &std::path::Path) {
 
 /// The file being shown is another one now: read it again.
 pub fn reread(app: &mut Cinder) -> Task<Message> {
-    let Some(v) = &app.viewer else { return Task::none() };
+    let Some(v) = app.viewer.as_ref() else { return Task::none() };
     if let Some(p) = &v.previewer {
         p.0.send(player::Request::Release);
     }
@@ -407,8 +415,7 @@ pub fn open(app: &mut Cinder, path: PathBuf) -> Task<Message> {
     let mut v = Viewer::new(path.clone());
     v.previewer = handle;
     v.fullscreen = full;
-    app.viewer = Some(v);
-    app.kick(crate::app::Anim::Viewer, 260);
+    app.viewer.open(v, app.skin);
     let p = path.clone();
     Task::perform(blocking(move || cinder_engine::media::thumbs::info(&p).map_err(|e| e.to_string())), move |r| msg(ViewMsg::Probed(path.clone(), r)))
 }
@@ -425,7 +432,7 @@ pub fn window_closed(app: &mut Cinder) {
         v.stop();
         v.fullscreen = false;
         if !matches!(v.share, Some(Share::Working { .. })) {
-            app.viewer = None;
+            app.viewer.close_now();
         }
     }
 }
@@ -451,12 +458,14 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
         ViewMsg::Close => {
             let was_full = app.viewer.as_ref().is_some_and(|v| v.fullscreen);
             if let Some(v) = app.viewer.as_mut() {
+                v.left_playing = v.playing.is_some();
                 v.stop();
                 if let Some(Share::Working { cancel, .. }) = &v.share {
                     cancel.store(true, Ordering::Relaxed);
                 }
             }
-            app.viewer = None;
+            // (A full screen one goes with the full screen.)
+            if was_full { app.viewer.close_now() } else { app.viewer.close(app.skin) }
             if was_full && let Some(id) = app.window {
                 return iced::window::set_mode(id, iced::window::Mode::Windowed);
             }
@@ -843,7 +852,7 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
 
 /// Whether the open capture is a video (screenshots show as a picture).
 pub fn kind_of(app: &Cinder) -> Option<MediaKind> {
-    let v = app.viewer.as_ref()?;
+    let v = app.viewer.shown(app.now)?.it;
     app.library.iter().find(|i| i.path == v.path).map(|i| i.kind)
 }
 

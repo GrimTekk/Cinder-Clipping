@@ -303,12 +303,11 @@ fn inspector(app: &Cinder) -> El<'_> {
     container(
         column![
             container(tabs).width(Length::Fill),
-            super::reveal(
+            crate::transitions::reveal(
                 scrollable(container(body).padding(iced::Padding { right: Skin::SCROLL_ROOM, ..Default::default() })).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll()).height(Length::Fill),
                 app.anim_progress(crate::app::Anim::EditorPanel),
                 6.0,
                 skin.surface,
-                0.0
             ),
         ]
         .spacing(skin.sp(1.5)),
@@ -1092,7 +1091,7 @@ fn export_panel(app: &Cinder) -> El<'_> {
 
 /// The Save popup: as a new clip (name and folder) or over the one edited.
 pub fn save_layer(app: &Cinder) -> Option<El<'_>> {
-    let d = app.editor.save.as_ref()?;
+    let crate::transitions::Shown { it: d, t, leaving } = app.editor.save.shown(app.now)?;
     let skin = app.skin;
     let tl = &app.editor.timeline;
     let target = crate::editor::over_target(app);
@@ -1223,11 +1222,8 @@ pub fn save_layer(app: &Cinder) -> Option<El<'_>> {
         .spacing(8)
         .align_y(Alignment::Center),
     );
-    let t = app.anim_progress(crate::app::Anim::Modal);
-    let dialog = container(body).padding(skin.sp(2.5)).width(560).style(skin.popover());
-    let backdrop = iced::widget::mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: skin.alpha(0.5) * t, ..Color::BLACK }, 0.0))).on_press(ed(EdMsg::SaveClose));
-    let dialog = super::reveal(dialog, t, 14.0, skin.popover_bg(), skin.radius);
-    Some(iced::widget::stack![backdrop, container(iced::widget::opaque(dialog)).center(Length::Fill)].into())
+    let dialog = container(body).padding(skin.sp(2.5)).width(560);
+    Some(super::modal(skin, dialog, (t, leaving), 0.5, ed(EdMsg::SaveClose)))
 }
 
 // ---- timeline --------------------------------------------------------------------

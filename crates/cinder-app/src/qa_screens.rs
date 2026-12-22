@@ -104,7 +104,13 @@ impl Stage {
 
     /// Let every animation finish, then draw the window to `name`.png.
     pub fn shoot(&mut self, name: &str) {
-        self.app.now = Instant::now() + Duration::from_secs(3);
+        self.shoot_after(name, Duration::from_secs(3));
+    }
+
+    /// Draw the window as it is `after` from now, in the middle of whatever
+    /// is coming or going. (Widgets that ease on their own are settled.)
+    pub fn shoot_after(&mut self, name: &str, after: Duration) {
+        self.app.now = Instant::now() + after;
         let theme = self.app.theme(iced::window::Id::unique());
         let at = mouse::Cursor::Available(Point::new(-1.0, -1.0));
         let mut ui = UserInterface::build(self.app.view(iced::window::Id::unique()), self.size, self.cache.take().unwrap(), &mut self.renderer);
@@ -655,6 +661,98 @@ fn qa_screens_settings() {
         s.send(Message::ToggleDrawer(Drawer::Audio));
         s.app.config.audio = audio;
     }
+}
+
+/// Popups and menus coming and going, and lists opened on a scrolled page.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_popups() {
+    use crate::app::{Drawer, SettingsPage, Tab};
+    use crate::viewer::{Pane, ViewMsg};
+    let clip = library_with_clip();
+    let ms = Duration::from_millis;
+    let mut s = Stage::new(Size::new(1000.0, 640.0));
+    s.send(Message::WizardClose);
+    s.send(Message::RefreshLibrary);
+    s.app.toasts.clear();
+
+    // On a scrolled page a list opens at its button, not where the button
+    // was before scrolling.
+    s.send(Message::SelectTab(Tab::Settings));
+    s.send(Message::SelectSettings(SettingsPage::General));
+    let mid = Point::new(700.0, 400.0);
+    s.shoot("list-before");
+    s.to(mid);
+    s.event(mid, mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -200.0 } });
+    let mut hit = None;
+    'look: for y in (60..600).step_by(12) {
+        for x in [880.0, 920.0, 950.0] {
+            let p = Point::new(x, y as f32);
+            s.to(p);
+            s.event(p, mouse::Event::ButtonPressed(mouse::Button::Left));
+            if let Some(c) = s.app.choices.as_ref() {
+                hit = Some((p, c.at));
+                break 'look;
+            }
+            // (Not let go over whatever this is, so nothing is changed.)
+            s.event(Point::new(2.0, 2.0), mouse::Event::ButtonReleased(mouse::Button::Left));
+        }
+    }
+    let (p, at) = hit.expect("a list on this page");
+    assert!(at.contains(p), "the list is for a button at {at:?}, clicked at {p:?}");
+    s.shoot("list-scrolled");
+    s.send(Message::CloseMenu);
+    assert!(s.app.choices.is_none(), "closed at once, to the app");
+    s.shoot_after("list-leaving", ms(20));
+
+    // A dialog, a third of the way in, there, and on its way out.
+    s.send(Message::SelectTab(Tab::Clips));
+    s.app.now = Instant::now();
+    s.send(Message::NewFolderDraft(Some("Best of".into())));
+    s.shoot_after("dialog-in-1", ms(15));
+    s.shoot_after("dialog-in-2", ms(60));
+    s.shoot("dialog");
+    s.send(Message::NewFolderDraft(None));
+    s.shoot_after("dialog-out-1", ms(10));
+    s.shoot_after("dialog-out-2", ms(60));
+    // What is behind it can be used while it leaves.
+    s.send(Message::NewFolderDraft(Some("Best of".into())));
+    s.app.now = Instant::now() + ms(500);
+    s.send(Message::NewFolderDraft(None));
+    s.app.now = Instant::now();
+    s.click(Point::new(38.0, 98.0));
+    assert_eq!(s.app.tab, Tab::Home, "a leaving popup takes no clicks");
+
+    // The clip popup keeps its picture while it goes.
+    s.send(Message::View(ViewMsg::OpenWith(clip.clone(), Pane::Share)));
+    s.shoot("clip");
+    s.send(Message::View(ViewMsg::Close));
+    assert!(s.app.viewer.is_none());
+    s.shoot_after("clip-out", ms(25));
+    s.shoot("clip-gone");
+
+    // "Edit" takes it to the editor, the popup making way.
+    s.send(Message::View(ViewMsg::OpenWith(clip.clone(), Pane::Play)));
+    s.shoot("edit-before");
+    s.send(Message::OpenInEditor(clip));
+    assert!(s.app.viewer.is_none() && s.app.tab == Tab::Editor);
+    s.shoot_after("edit-leaving", ms(20));
+
+    // The Advanced section unfolding, at the foot of the page.
+    s.send(Message::SelectTab(Tab::Settings));
+    s.shoot("advanced-shut");
+    s.to(mid);
+    let down = mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -4000.0 } };
+    s.event(mid, down);
+    s.app.now = Instant::now();
+    s.send(Message::ToggleDrawer(Drawer::General));
+    s.shoot_after("advanced-half", ms(20));
+    s.shoot("advanced");
+    s.event(mid, down);
+    s.shoot("advanced-open");
+    s.app.now = Instant::now();
+    s.send(Message::ToggleDrawer(Drawer::General));
+    s.shoot_after("advanced-closing", ms(20));
 }
 
 /// Pages that scroll, at three window sizes: nothing under the scrollbar.

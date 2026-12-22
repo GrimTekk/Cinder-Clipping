@@ -11,6 +11,7 @@ use crate::app::{Cinder, Message};
 use crate::editor::EdMsg;
 use crate::icons::Icon;
 use crate::style::Type;
+use crate::transitions::{self, Shown};
 use crate::widgets::pressable;
 use cinder_engine::media::mux::ConvertTarget;
 use iced::font::Weight;
@@ -314,7 +315,7 @@ const ROW_H: f32 = 32.0;
 
 /// The menu layer, if a menu is open.
 pub fn layer(app: &Cinder) -> Option<El<'_>> {
-    let m = app.menu.as_ref()?;
+    let Shown { it: m, t, leaving } = app.menu.shown(app.now)?;
     let skin = app.skin;
     let list = entries(app, &m.target);
     let height = list
@@ -363,12 +364,12 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
     let margin = 8.0;
     let x = if m.at.x + WIDTH + margin > app.window_width { (m.at.x - WIDTH).max(margin) } else { m.at.x };
     let y = if m.at.y + height + margin > app.window_height { (m.at.y - height).max(margin) } else { m.at.y };
-    let card = container(rows).padding(6).width(WIDTH).style(skin.popover());
-    let card = super::reveal(card, app.anim_progress(crate::app::Anim::Menu), 4.0, skin.popover_bg(), skin.radius);
+    let card = container(rows).padding(6).width(WIDTH);
+    let card = transitions::panel(card, t, 6.0, skin);
 
     // Anything outside the menu closes it, without reaching the page.
     let backdrop = mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill)).on_press(Message::CloseMenu).on_right_press(Message::CloseMenu);
-    Some(stack![backdrop, pin(card).x(x).y(y)].into())
+    Some(transitions::inert(stack![backdrop, pin(card).x(x).y(y)], leaving).into())
 }
 
 /// A ⋮ button that opens `target`'s menu under the pointer.
