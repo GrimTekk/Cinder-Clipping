@@ -65,8 +65,9 @@ pub fn view(app: &Cinder) -> El<'_> {
         n => format!("Recording {n} tracks"),
     };
     let mut page = column![page_header(skin, "Audio", subtitle(skin, live), vec![])].spacing(skin.sp(2.0));
+    let mut pending = Column::new();
     if app.status.audio_pending {
-        page = page.push(
+        pending = pending.push(
             container(
                 row![
                     icon(Icon::Clock, 16.0, skin.warning),
@@ -80,8 +81,11 @@ pub fn view(app: &Cinder) -> El<'_> {
             .style(skin.well()),
         );
     }
+    // (It brings the gap under it, so none is left without it.)
+    let gap = if app.status.audio_pending { skin.sp(2.0) } else { 0.0 };
+    let pending = crate::transitions::settle(skin, "pending", container(pending).padding(iced::Padding { bottom: gap, ..Default::default() }).width(Length::Fill));
     use super::Side::{Left, Right};
-    page = page.push(super::cards(skin, super::page_width(app), vec![(Left, tracks(app)), (Right, microphone(app)), (Right, fine_tuning(app))]));
+    page = page.push(column![pending, super::cards(skin, super::page_width(app), vec![(Left, tracks(app)), (Right, microphone(app)), (Right, fine_tuning(app))])]);
     // (Room at the edges for what a search lights up.)
     skin.page(container(page.padding(iced::Padding { bottom: 12.0, left: 3.0, ..Default::default() }))).id(crate::find::PAGE).height(Length::Fill).into()
 }

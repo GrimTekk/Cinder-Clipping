@@ -103,6 +103,7 @@ fn main() -> iced::Result {
     }
 
     cinder_engine::link::clean_up();
+    chat_copy::keep_tidy();
 
     let mut daemon = iced::daemon(Cinder::boot, Cinder::update, Cinder::view);
     for font in style::FONT_FILES {

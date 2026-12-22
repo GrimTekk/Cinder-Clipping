@@ -77,6 +77,7 @@ pub fn root<'a>(app: &'a Cinder) -> El<'a> {
         slot(viewer::layer(app)),
         // Over the popups, which have menus of their own.
         slot(menu::layer(app)),
+        slot(library::bulk_layer(app)),
         slot(confirm_layer(app)),
         slot(key_capture_layer(app)),
         // Notices stay readable over any popup.
@@ -540,7 +541,7 @@ fn status_card(app: &Cinder, compact: bool) -> El<'_> {
     if let Some(p) = progress {
         col = col.push(progress_bar(skin, p, 3.0));
     }
-    container(col).padding(skin.sp(1.5)).width(Length::Fill).style(skin.well()).into()
+    container(transitions::settle(skin, "status", col)).padding(skin.sp(1.5)).width(Length::Fill).style(skin.well()).into()
 }
 
 /// (colour, headline, detail) describing the engine state.
@@ -610,7 +611,11 @@ pub fn wordmark<'a>(skin: Skin, scale: f32) -> El<'a> {
 fn toasts(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let corner = app.config.appearance.toast_corner;
-    let list = Column::with_children(app.toasts.iter().map(|t| toast(app, t))).spacing(skin.sp(1.0)).width(360);
+    let list = Column::with_children(app.toasts.iter().map(|t| {
+        // The others close up as one goes.
+        let gone = if t.visible.value() || app.toasts.len() == 1 { 1.0 } else { t.visible.interpolate(0.0, 1.0, app.now) };
+        transitions::fold(container(toast(app, t)).padding(Padding { bottom: skin.sp(1.0), ..Padding::ZERO }), gone).into()
+    })).width(360);
     let (ax, ay) = match corner {
         Corner::TopLeft => (Alignment::Start, Alignment::Start),
         Corner::TopRight => (Alignment::End, Alignment::Start),
@@ -822,7 +827,7 @@ pub fn card_titled<'a>(skin: Skin, title: &'a str, trailing: Option<El<'a>>, con
     if let Some(t) = trailing {
         head = head.push(t);
     }
-    card(skin, column![head, content.into()].spacing(skin.sp(2.0)))
+    card(skin, column![head, transitions::settle(skin, title, content)].spacing(skin.sp(2.0)))
 }
 
 /// Settings-style section: a titled card of rows separated by hairlines.
@@ -1173,7 +1178,7 @@ pub fn panel<'a>(skin: Skin, which: Icon, color: Color, title: &'a str, about: &
     if let Some(t) = trailing {
         head = head.push(t);
     }
-    let card = container(column![head, divider(skin), content.into()].spacing(skin.sp(1.75))).padding(skin.sp(2.25)).width(Length::Fill).style(skin.card());
+    let card = container(column![head, divider(skin), transitions::settle(skin, title, content)].spacing(skin.sp(1.75))).padding(skin.sp(2.25)).width(Length::Fill).style(skin.card());
     transitions::spot(skin, title, 2.0, card).into()
 }
 

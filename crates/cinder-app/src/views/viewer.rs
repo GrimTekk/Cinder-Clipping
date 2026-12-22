@@ -63,7 +63,9 @@ fn main<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
     // The picture: as wide as the popup, never so tall that what goes under
     // it doesn't fit: the seeker, the tracks, and whichever pane is open.
     let tracks = tracks(app, v);
-    let under = if v.trim.is_some() { 185.0 } else { 190.0 };
+    let under = 190.0;
+    // (Its place is kept until the file has been read.)
+    let tracks = tracks.or_else(|| (v.info.is_none() && item.is_some_and(|i| i.is_video() && i.audio_tracks > 1)).then(|| space::vertical().height(40).into()));
     // The tags to choose from take their room from the picture.
     let tags = v.tagging.shown(app.now).map_or(0.0, |s| s.t) * 100.0;
     let below = 232.0 + under + tags + if tracks.is_some() { 50.0 } else { 0.0 };
@@ -419,9 +421,7 @@ fn about<'a>(app: &'a Cinder, v: &'a Viewer, item: &'a crate::library::LibraryIt
     let mut file = Row::new().spacing(8).align_y(Alignment::Center).push(label("File name")).push(
         text_input("File name", &app.rename_draft).on_input(Message::RenameDraft).on_submit(Message::CommitRename).padding([7, 11]).size(skin.type_size(Type::Label)).width(Length::Fill).style(skin.input()),
     );
-    if changed {
-        file = file.push(button(skin, Kind::Secondary, None, "Rename", Some(Message::CommitRename), Size::Md));
-    }
+    file = file.push(button(skin, Kind::Secondary, None, "Rename", changed.then_some(Message::CommitRename), Size::Md));
     let file = file.push(space::horizontal().width(4)).push(label("Folder")).push(super::dropdown::marked(skin, Some(mark), name, choices, at));
     let mut col = column![info, file].spacing(skin.sp(1.25));
     match v.edit.as_ref() {
@@ -508,7 +508,7 @@ const SHEET_W: f32 = 500.0;
 /// The two ways a clip gets to people: a link, and the file for a chat.
 fn share_sheet<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
     let skin = app.skin;
-    let col = column![sheet_head(app, v, "Share"), link_part(app, v), super::divider(skin), chat_part(app, v)].spacing(skin.sp(1.75));
+    let col = column![sheet_head(app, v, "Share"), crate::transitions::settle(skin, "link", link_part(app, v)), super::divider(skin), chat_part(app, v)].spacing(skin.sp(1.75));
     let body = scrollable(col.padding(iced::Padding { right: Skin::SCROLL_ROOM, ..Default::default() })).direction(scrollable::Direction::Vertical(Skin::scrollbar())).style(skin.scroll());
     container(body)
         .padding(iced::Padding { right: (skin.sp(2.5) - Skin::SCROLL_ROOM).max(0.0), ..iced::Padding::new(skin.sp(2.5)) })
@@ -522,6 +522,7 @@ fn chat_part<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
     let skin = app.skin;
     let limit = app.config.storage.share_limit_mb;
     let ready = matches!(v.share, Some(Share::Ready { .. }));
+    let t = app.anim_progress(crate::app::Anim::ShareStep);
     let drag = ready && v.draggable;
     // As large as the window has room for.
     let h = (app.window_height - 460.0).clamp(110.0, 210.0);
@@ -537,8 +538,10 @@ fn chat_part<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
         layers = layers.push(
             container(column![text(words).size(skin.type_size(Type::Caption)).style(Skin::colored(Color::WHITE)), super::portion_bar(skin, *progress, skin.accent, Color { a: 0.25, ..Color::WHITE }, 4.0)].spacing(8).width(w * 0.7).align_x(Alignment::Center))
                 .center(Length::Fill)
-                .style(scrim(0.6)),
+                .style(scrim(0.6 * t)),
         );
+    } else if ready && t < 1.0 {
+        layers = layers.push(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(scrim(0.6 * (1.0 - t))));
     }
     if v.duration() > 0.0 {
         let time = container(text(crate::app::fmt_duration(std::time::Duration::from_secs_f64(v.duration()))).size(skin.type_size(Type::Overline) + 0.5).font(skin.mono())).padding([3, 7]).style(skin.scrim_badge());
@@ -549,13 +552,18 @@ fn chat_part<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
         Some(Share::Ready { bytes, poor: true, .. }) => (format!("{} · it's long for {limit} MB, so it won't look sharp. Trim it first for a better one.", crate::library::human_bytes(*bytes)), skin.warning),
         Some(Share::Ready { bytes, path, .. }) if *path == v.path => (format!("{} · the clip itself", crate::library::human_bytes(*bytes)), skin.muted),
         Some(Share::Ready { bytes, .. }) => (format!("{} · a copy that fits {limit} MB", crate::library::human_bytes(*bytes)), skin.muted),
-        _ => (format!("It can be up to {limit} MB, so a big clip gets a smaller copy."), skin.muted),
+        Some(Share::Working { .. }) => ("It's copied when it's ready.".to_string(), skin.muted),
+        None => {
+            let fit = v.info.as_ref().map(|i| cinder_engine::media::share::plan(i.duration, i.height, i.fps, app.config.storage.share_limit_bytes()));
+            let look = fit.map(|f| format!("{}p at {} fps, ", f.height, f.fps)).unwrap_or_default();
+            (format!("As a copy: {look}under {limit} MB. Deleted after a day."), skin.muted)
+        }
     };
-    let title = if v.draggable { "Drag this clip into any Discord chat" } else { "Paste this clip into any Discord chat" };
+    let title = if !ready { "Post this clip in Discord" } else if v.draggable { "Drag this clip into any Discord chat" } else { "Paste this clip into any Discord chat" };
     let inside = container(
         column![
             container(layers).width(w).height(h),
-            column![text(title).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)), text(words).size(skin.type_size(Type::Caption)).style(Skin::colored(tint)).align_x(Alignment::Center)].spacing(3).align_x(Alignment::Center),
+            crate::transitions::reveal(column![text(title).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)), text(words).size(skin.type_size(Type::Caption)).style(Skin::colored(tint)).align_x(Alignment::Center)].spacing(3).align_x(Alignment::Center), t, 4.0, skin.popover_bg()),
         ]
         .spacing(skin.sp(1.25))
         .align_x(Alignment::Center),
@@ -575,20 +583,22 @@ fn chat_part<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
         let line = if names.is_empty() { "No sound: every track is muted".to_string() } else { format!("With the sound you hear: {}", names.join(", ")) };
         row![icon(Icon::AudioLines, 14.0, skin.muted), text(line).size(skin.type_size(Type::Caption)).style(skin.muted_text())].spacing(8).align_y(Alignment::Center).into()
     });
-    let (file, copy) = match &v.share {
-        Some(Share::Ready { path, bytes, .. }) => (Some(Message::Reveal(path.clone())), format!("Copy for Discord · {}", crate::library::human_bytes(*bytes))),
-        _ => (None, "Copy for Discord".to_string()),
+    let (file, act) = match &v.share {
+        Some(Share::Ready { path, bytes, .. }) => (
+            Some(Message::Reveal(path.clone())),
+            button(skin, Kind::Primary, Some(Icon::CopyPlus), &format!("Copy for Discord · {}", crate::library::human_bytes(*bytes)), Some(msg(ViewMsg::ShareCopy)), Size::Md),
+        ),
+        Some(Share::Working { .. }) => (None, button(skin, Kind::Secondary, Some(Icon::X), "Stop", Some(msg(ViewMsg::ShareStop)), Size::Md)),
+        o => (None, button(skin, Kind::Primary, Some(Icon::Plus), if o.is_some() { "Try again" } else { "Make a copy for Discord" }, v.info.is_some().then_some(msg(ViewMsg::ShareMake)), Size::Md)),
     };
+    // (Only once there is one of its own to show.)
+    let mut foot = Row::new().align_y(Alignment::Center);
+    if file.is_some() {
+        foot = foot.push(button(skin, Kind::Ghost, Some(Icon::FolderOpen), "Show file", file, Size::Md));
+    }
     column![card]
         .push(sound)
-        .push(
-            row![
-                button(skin, Kind::Ghost, Some(Icon::FolderOpen), "Show file", file, Size::Md),
-                space::horizontal(),
-                button(skin, Kind::Primary, Some(Icon::CopyPlus), &copy, ready.then_some(msg(ViewMsg::ShareCopy)), Size::Md),
-            ]
-            .align_y(Alignment::Center),
-        )
+        .push(crate::transitions::reveal(foot.push(space::horizontal()).push(act), t, 0.0, skin.popover_bg()))
         .spacing(skin.sp(1.25))
         .into()
 }

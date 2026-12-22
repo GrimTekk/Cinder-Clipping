@@ -578,6 +578,363 @@ impl<'a, Message: 'a> From<Morph<'a, Message>> for Element<'a, Message, Theme, R
     }
 }
 
+// ---- growing and shrinking ----------------------------------------------------------
+
+/// Glides to a new height when what is in it gets taller or shorter: a note
+/// that appears, a row that goes. (What has a `t` of its own is a [`Fold`].)
+pub struct Settle<'a, Message> {
+    content: Element<'a, Message, Theme, Renderer>,
+    key: u64,
+    over: Duration,
+}
+
+struct SettleState {
+    key: u64,
+    width: f32,
+    height: Tween,
+    /// When it last had to change, and the latest frame's time.
+    changed: Instant,
+    seen: Instant,
+    moving: bool,
+}
+
+/// `content`, known by `key`: another one in its place is there at once.
+pub fn settle<'a, Message>(skin: Skin, key: &str, content: impl Into<Element<'a, Message, Theme, Renderer>>) -> Settle<'a, Message> {
+    Settle { content: content.into(), key: crate::style::spot_key(key), over: skin.ms(220) }
+}
+
+impl<'a, Message> Widget<Message, Theme, Renderer> for Settle<'a, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<SettleState>()
+    }
+
+    fn state(&self) -> tree::State {
+        let now = Instant::now();
+        // (No width yet: the first height is not a change.)
+        tree::State::new(SettleState { key: self.key, width: -1.0, height: Tween::still(0.0), changed: now, seen: now, moving: false })
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(self.content.as_widget().size().width, Length::Shrink)
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        let child = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        let Size { width, height } = child.size();
+        let st = tree.state.downcast_mut::<SettleState>();
+        let now = Instant::now();
+        if st.key != self.key || (st.width - width).abs() > 0.5 || self.over.is_zero() {
+            (st.key, st.width, st.height) = (self.key, width, Tween::still(height));
+        } else if (st.height.to - height).abs() > 0.5 {
+            // What unfolds by itself inside it is followed, not chased.
+            if now.saturating_duration_since(st.changed) < Duration::from_millis(60) {
+                st.height = Tween::still(height);
+            } else {
+                st.height.go(height, self.over, now);
+                st.seen = now;
+            }
+            st.changed = now;
+        }
+        let at = now.max(st.seen);
+        st.moving = !st.height.done(at);
+        layout::Node::with_children(Size::new(width, if st.moving { st.height.at(at) } else { height }), vec![child])
+    }
+
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) {
+        let st = tree.state.downcast_mut::<SettleState>();
+        let hidden = st.moving && !cursor.is_over(layout.bounds());
+        if st.moving && let Event::Window(window::Event::RedrawRequested(at)) = event {
+            st.seen = *at;
+            shell.invalidate_layout();
+            shell.request_redraw();
+        }
+        let cursor = if hidden { mouse::Cursor::Unavailable } else { cursor };
+        self.content.as_widget_mut().update(&mut tree.children[0], event, layout.children().next().unwrap(), cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        let draw = |renderer: &mut Renderer| self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout.children().next().unwrap(), cursor, viewport);
+        if !tree.state.downcast_ref::<SettleState>().moving {
+            draw(renderer);
+        } else if let Some(clip) = layout.bounds().intersection(viewport) {
+            renderer.with_layer(clip, draw);
+        }
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout.children().next().unwrap(), renderer, operation);
+    }
+
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout.children().next().unwrap(), cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &Renderer, viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout.children().next().unwrap(), renderer, viewport, translation)
+    }
+}
+
+impl<'a, Message: 'a> From<Settle<'a, Message>> for Element<'a, Message, Theme, Renderer> {
+    fn from(w: Settle<'a, Message>) -> Self {
+        Element::new(w)
+    }
+}
+
+// ---- moving over ------------------------------------------------------------------
+
+/// Glides to its new place when others come, go or change order around it.
+pub struct Glide<'a, Message> {
+    content: Element<'a, Message, Theme, Renderer>,
+    key: u64,
+    /// The list it is in: in another one it just appears.
+    list: u64,
+    over: Duration,
+}
+
+struct Place {
+    list: u64,
+    at: iced::Point,
+    width: f32,
+    /// Where it comes from, and how far it is.
+    from: Vector,
+    moved: Tween,
+    seen: Instant,
+}
+
+impl Place {
+    fn offset(&self) -> Vector {
+        self.from * (1.0 - self.moved.at(Instant::now().max(self.seen)))
+    }
+}
+
+thread_local! {
+    /// Where everything was last. (A widget's own state stays with its place
+    /// in the list, not with what is shown there.)
+    static PLACES: std::cell::RefCell<std::collections::HashMap<u64, Place>> = Default::default();
+}
+
+fn hash(of: impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut h = DefaultHasher::new();
+    of.hash(&mut h);
+    h.finish()
+}
+
+pub fn glide<'a, Message>(skin: Skin, list: impl std::hash::Hash, key: impl std::hash::Hash, content: impl Into<Element<'a, Message, Theme, Renderer>>) -> Glide<'a, Message> {
+    Glide { content: content.into(), key: hash(key), list: hash(list), over: skin.ms(280) }
+}
+
+impl<'a, Message> Widget<Message, Theme, Renderer> for Glide<'a, Message> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) {
+        if let Event::Window(window::Event::RedrawRequested(at)) = event {
+            let b = layout.bounds();
+            let moving = PLACES.with_borrow_mut(|places| {
+                let still = || Place { list: self.list, at: b.position(), width: b.width, from: Vector::ZERO, moved: Tween::still(1.0), seen: *at };
+                let p = places.entry(self.key).or_insert_with(still);
+                let by = p.at - b.position();
+                if p.list != self.list || (p.width - b.width).abs() > 0.5 || self.over.is_zero() {
+                    *p = still();
+                } else if by.x.abs().max(by.y.abs()) > 0.5 {
+                    // To another row it comes in from the side, as the ones
+                    // beside it move, rather than across them all.
+                    let from = if by.x.abs() > b.width / 2.0 && by.y.abs() > b.height / 2.0 { Vector::new(-by.x.signum() * b.width, 0.0) } else { p.offset() + by };
+                    // From far off screen it would only race past.
+                    *p = if from.y.abs() > viewport.height { still() } else {
+                        let now = Instant::now();
+                        let mut moved = Tween::still(0.0);
+                        moved.go(1.0, self.over, now);
+                        Place { from, moved, seen: now, ..still() }
+                    };
+                } else {
+                    p.seen = *at;
+                }
+                !p.moved.done(p.seen)
+            });
+            if moving {
+                shell.request_redraw();
+            }
+        }
+        self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        let by = PLACES.with_borrow(|p| p.get(&self.key).map_or(Vector::ZERO, Place::offset));
+        let draw = |renderer: &mut Renderer| self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+        if by == Vector::ZERO { draw(renderer) } else { renderer.with_translation(by, draw) }
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &Renderer, viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+impl<'a, Message: 'a> From<Glide<'a, Message>> for Element<'a, Message, Theme, Renderer> {
+    fn from(w: Glide<'a, Message>) -> Self {
+        Element::new(w)
+    }
+}
+
+// ---- picking ----------------------------------------------------------------------
+
+/// The round tick that picks a capture. In the corner of a picture it shows
+/// while the pointer is on the picture; a click on it picks, one beside it
+/// goes to what is under it.
+pub struct Tick<Message> {
+    on: bool,
+    /// How much of an empty one shows with the pointer elsewhere.
+    rest: f32,
+    corner: bool,
+    press: Message,
+    skin: Skin,
+}
+
+struct TickState {
+    on: Tween,
+    shows: Tween,
+    seen: Instant,
+}
+
+/// Over a picture, at its bottom left.
+pub fn tick_over<Message>(skin: Skin, on: bool, picking: bool, press: Message) -> Tick<Message> {
+    Tick { on, rest: if picking { 1.0 } else { 0.0 }, corner: true, press, skin }
+}
+
+/// In a row of its own accord, always there.
+pub fn tick<Message>(skin: Skin, on: bool, picking: bool, press: Message) -> Tick<Message> {
+    Tick { on, rest: if picking { 1.0 } else { 0.55 }, corner: false, press, skin }
+}
+
+impl<Message> Tick<Message> {
+    const SIDE: f32 = 24.0;
+
+    fn circle(&self, b: Rectangle) -> Rectangle {
+        let at = if self.corner { iced::Point::new(b.x + 9.0, b.y + b.height - Self::SIDE - 9.0) } else { iced::Point::new(b.center_x() - Self::SIDE / 2.0, b.center_y() - Self::SIDE / 2.0) };
+        Rectangle::new(at, Size::new(Self::SIDE, Self::SIDE))
+    }
+
+    fn shows(&self, over: bool) -> f32 {
+        if self.on || over { 1.0 } else { self.rest }
+    }
+}
+
+impl<Message: Clone> Widget<Message, Theme, Renderer> for Tick<Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<TickState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(TickState { on: Tween::still(self.on as u8 as f32), shows: Tween::still(self.shows(false)), seen: Instant::now() })
+    }
+
+    fn size(&self) -> Size<Length> {
+        if self.corner { Size::new(Length::Fill, Length::Fill) } else { Size::new(Length::Fixed(Self::SIDE), Length::Fixed(Self::SIDE)) }
+    }
+
+    fn layout(&mut self, _tree: &mut Tree, _renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        let s = Widget::<Message, Theme, Renderer>::size(self);
+        layout::atomic(limits, s.width, s.height)
+    }
+
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, _renderer: &Renderer, _clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, _viewport: &Rectangle) {
+        let st = tree.state.downcast_mut::<TickState>();
+        let now = Instant::now();
+        let hot = cursor.is_over(self.circle(layout.bounds()));
+        if hot && matches!(event, Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))) {
+            shell.publish(self.press.clone());
+            shell.capture_event();
+        }
+        let on = self.on as u8 as f32;
+        let shows = self.shows(cursor.is_over(layout.bounds()));
+        if st.on.to != on || st.shows.to != shows {
+            if st.on.to != on {
+                st.on.go(on, self.skin.ms(300), now);
+            }
+            if st.shows.to != shows {
+                st.shows.go(shows, self.skin.ms(160), now);
+            }
+            st.seen = now;
+            shell.request_redraw();
+        } else if let Event::Window(window::Event::RedrawRequested(at)) = event {
+            st.seen = *at;
+            if !st.on.done(*at) || !st.shows.done(*at) {
+                shell.request_redraw();
+            }
+        }
+    }
+
+    fn mouse_interaction(&self, _tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, _viewport: &Rectangle, _renderer: &Renderer) -> mouse::Interaction {
+        if cursor.is_over(self.circle(layout.bounds())) { mouse::Interaction::Pointer } else { mouse::Interaction::None }
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, _theme: &Theme, _style: &renderer::Style, layout: Layout<'_>, _cursor: mouse::Cursor, _viewport: &Rectangle) {
+        use iced::advanced::svg::{self, Renderer as _};
+        let st = tree.state.downcast_ref::<TickState>();
+        let now = Instant::now().max(st.seen);
+        let (on, shows) = (st.on.at(now), st.shows.at(now));
+        if shows <= 0.0 {
+            return;
+        }
+        // A small jump as it is picked.
+        let pop = 1.0 + (on * std::f32::consts::PI).sin() * if self.on { 0.22 } else { 0.0 };
+        let c = self.circle(layout.bounds());
+        let round = |side: f32| Rectangle { x: c.center_x() - side / 2.0, y: c.center_y() - side / 2.0, width: side, height: side };
+        let b = round((Self::SIDE - 3.0) * pop * (0.85 + 0.15 * shows));
+        let (ring, inside) = if self.corner { (Color::WHITE, Color { a: 0.42, ..Color::BLACK }) } else { (self.skin.muted, Color::TRANSPARENT) };
+        let faint = |c: Color, by: f32| Color { a: c.a * by, ..c };
+        let circle = |renderer: &mut Renderer, color: Color, border: Color| {
+            renderer.fill_quad(Quad { bounds: b, border: Border { color: border, width: 1.6, radius: (b.width / 2.0).into() }, snap: false, ..Quad::default() }, color);
+        };
+        circle(renderer, faint(inside, shows), faint(ring, 0.9 * shows * (1.0 - on)));
+        if on > 0.0 {
+            circle(renderer, faint(self.skin.accent, on), faint(self.skin.accent, on));
+            let mark = round(14.0 * pop * on);
+            renderer.draw_svg(svg::Svg { handle: crate::icons::Icon::Check.handle(), color: Some(self.skin.on_accent), rotation: iced::Radians(0.0), opacity: on }, mark, mark);
+        }
+    }
+}
+
+impl<'a, Message: Clone + 'a> From<Tick<Message>> for Element<'a, Message, Theme, Renderer> {
+    fn from(w: Tick<Message>) -> Self {
+        Element::new(w)
+    }
+}
+
 // ---- progress ---------------------------------------------------------------------
 
 /// A bar that glides to each new value, and rests once it is there.

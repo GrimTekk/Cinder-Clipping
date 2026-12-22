@@ -112,6 +112,10 @@ impl Stage {
         self.send(Message::KeyPressed(iced::keyboard::Key::Character(k.into()), m));
     }
 
+    pub fn key_named(&mut self, k: iced::keyboard::key::Named) {
+        self.send(Message::KeyPressed(iced::keyboard::Key::Named(k), Default::default()));
+    }
+
     pub fn click(&mut self, at: Point) {
         self.press(at);
         self.release(at);
@@ -125,16 +129,30 @@ impl Stage {
     /// Draw the window as it is `after` from now, in the middle of whatever
     /// is coming or going. (Widgets that ease on their own are settled.)
     pub fn shoot_after(&mut self, name: &str, after: Duration) {
+        self.frame(name, after, Duration::from_secs(3));
+    }
+
+    /// Draw it with everything caught in the act, `after` from now.
+    pub fn shoot_moving(&mut self, name: &str, after: Duration) {
+        self.frame("", Duration::ZERO, Duration::ZERO);
+        std::thread::sleep(after);
+        self.frame(name, Duration::ZERO, Duration::ZERO);
+    }
+
+    fn frame(&mut self, name: &str, after: Duration, settle: Duration) {
         self.app.now = Instant::now() + after;
         let theme = self.app.theme(iced::window::Id::unique());
         let at = mouse::Cursor::Available(Point::new(-1.0, -1.0));
         let mut ui = UserInterface::build(self.app.view(iced::window::Id::unique()), self.size, self.cache.take().unwrap(), &mut self.renderer);
         // One to start the animations, one after they end.
-        let redraw = [0, 3].map(|s| Event::Window(iced::window::Event::RedrawRequested(Instant::now() + Duration::from_secs(s))));
+        let redraw = [Duration::ZERO, settle].map(|s| Event::Window(iced::window::Event::RedrawRequested(Instant::now() + s)));
         let mut asked = Vec::new();
         let _ = ui.update(&redraw, at, &mut self.renderer, &mut clipboard::Null, &mut asked);
         ui.draw(&mut self.renderer, &theme, &Style { text_color: self.app.skin.text }, at);
         self.cache = Some(ui.into_cache());
+        if name.is_empty() {
+            return;
+        }
         let size = Size::new(self.size.width as u32, self.size.height as u32);
         let px = self.renderer.screenshot(size, 1.0, self.app.skin.bg);
         image::RgbaImage::from_raw(size.width, size.height, px).unwrap().save(self.out.join(format!("{name}.png"))).unwrap();
@@ -261,6 +279,10 @@ fn qa_screens_clip() {
     s.app.now = Instant::now();
     s.app.cloudflared = true;
     s.send(v(ViewMsg::ShareOpen));
+    s.shoot("share-asks");
+    assert!(s.app.viewer.as_ref().unwrap().share.is_none(), "nothing is made before it is asked for");
+    s.send(v(ViewMsg::ShareMake));
+    s.shoot_after("share-turning", ms(60));
     s.shoot("share");
     match &s.app.viewer.as_ref().unwrap().share {
         Some(Share::Ready { path, .. }) => assert!(path.exists()),
@@ -268,6 +290,12 @@ fn qa_screens_clip() {
     }
     s.app.viewer.as_mut().unwrap().draggable = true;
     s.shoot("share-draggable");
+    // Being made, and stopped.
+    let cancel: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+    s.app.viewer.as_mut().unwrap().share = Some(Share::Working { id: u64::MAX, progress: 0.42, cancel: cancel.clone() });
+    s.shoot("share-making");
+    s.send(v(ViewMsg::ShareStop));
+    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed) && s.app.viewer.as_ref().unwrap().share.is_none());
     esc(&mut s);
     assert!(s.app.viewer.as_ref().unwrap().sheet.is_none(), "back to the clip");
     // Again, with the copy there already: one popup turning into the other.
@@ -1194,6 +1222,110 @@ fn qa_screens_setup() {
     assert_eq!(s.app.config.capture.profile().height, 1440, "one's own values are kept");
 }
 
+/// Picking several captures, and changing them all.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_select() {
+    use crate::app::{BulkKind, LibraryLayout, Tab};
+    use crate::views::menu::MenuTarget;
+    let ms = Duration::from_millis;
+    let clip = library_with_clip();
+    for n in 0..5 {
+        std::fs::copy(&clip, clip.with_file_name(format!("round {n}.mkv"))).unwrap();
+    }
+    let mut s = Stage::new(Size::new(1440.0, 900.0));
+    s.send(Message::WizardClose);
+    s.send(Message::RefreshLibrary);
+    s.send(Message::NewFolderDraft(Some("Best of".into())));
+    s.send(Message::CreateFolder);
+    s.send(Message::SelectTab(Tab::Clips));
+    s.app.toasts.clear();
+    s.shoot("select-none");
+    let all: Vec<PathBuf> = s.app.visible_items().iter().map(|i| i.path.clone()).collect();
+    assert_eq!(all.len(), 6);
+
+    // The button, then clicks pick rather than open.
+    s.send(Message::Picking(true));
+    s.shoot_after("select-half", ms(110));
+    s.shoot("select-start");
+    s.click(Point::new(400.0, 260.0));
+    s.click(Point::new(800.0, 260.0));
+    assert_eq!((s.app.marked.len(), s.app.viewer.is_none()), (2, true));
+    s.shoot("select-two");
+    s.click(Point::new(400.0, 260.0));
+    assert_eq!(s.app.marked.len(), 1);
+    // Shift takes the run.
+    s.app.mods = iced::keyboard::Modifiers::SHIFT;
+    s.send(Message::Mark(all[3].clone()));
+    s.app.mods = Default::default();
+    assert!(s.app.marked.len() >= 3, "{}", s.app.marked.len());
+    let picked = s.app.marked.len();
+
+    // Its menu, over one of them.
+    s.send(Message::OpenMenu(MenuTarget::LibraryItem(all[3].clone()), Point::new(700.0, 200.0)));
+    s.shoot("select-menu");
+    s.send(Message::CloseMenu);
+
+    // Tags: one there on some, one new.
+    s.send(Message::BulkOpen(BulkKind::Tags, vec![all[3].clone()]));
+    s.send(Message::BulkInput("Clutch".into()));
+    s.send(Message::BulkSave);
+    let list: Vec<PathBuf> = s.app.marked.iter().cloned().collect();
+    s.send(Message::BulkOpen(BulkKind::Tags, list.clone()));
+    s.send(Message::BulkInput("funny, ace".into()));
+    s.send(Message::BulkAdd);
+    s.app.toasts.clear();
+    s.shoot("select-tags");
+    s.send(Message::BulkTag("clutch".into()));
+    s.send(Message::BulkSave);
+    let tags = |s: &Stage| s.app.library.iter().filter(|i| i.tags.len() == 3).count();
+    assert_eq!(tags(&s), picked);
+    s.send(Message::RefreshLibrary);
+    assert_eq!(tags(&s), picked, "written down");
+    s.send(Message::BulkOpen(BulkKind::Tags, list.clone()));
+    s.send(Message::BulkTag("Ace".into()));
+    s.send(Message::BulkSave);
+    assert_eq!((tags(&s), s.app.marked.len()), (0, picked), "off again, and still picked");
+    s.send(Message::BulkOpen(BulkKind::Game, list));
+    s.send(Message::BulkInput("Apex Legends".into()));
+    s.app.toasts.clear();
+    s.shoot("select-game");
+    s.send(Message::BulkSave);
+    assert_eq!(s.app.library.iter().filter(|i| i.game == "Apex Legends").count(), picked);
+    s.app.toasts.clear();
+    s.send(Message::SetLibraryLayout(LibraryLayout::List));
+    s.shoot("select-list");
+    s.send(Message::SetLibraryLayout(LibraryLayout::Grid));
+    s.shoot("select-grid");
+
+    // Escape ends it, the bar still saying what it was about.
+    s.key_named(iced::keyboard::key::Named::Escape);
+    s.shoot_after("select-leaving", ms(110));
+    assert!(!s.app.selecting() && s.app.marks_shown.len() == picked);
+    s.shoot("select-gone");
+    // The tick on a picture picks without "Select".
+    s.to(Point::new(400.0, 260.0));
+    s.click(Point::new(287.0, 284.0));
+    s.shoot("select-tick");
+    assert_eq!(s.app.marked.len(), 1);
+    s.send(Message::ClearMarks);
+
+    // The bar where there is less room.
+    s.send(Message::Mark(all[1].clone()));
+    s.size = Size::new(900.0, 640.0);
+    s.send(Message::WindowResized(s.size));
+    s.shoot("select-small");
+    s.size = Size::new(1440.0, 900.0);
+    s.send(Message::WindowResized(s.size));
+    s.send(Message::ClearMarks);
+
+    // One goes: the others glide over.
+    s.shoot("glide-before");
+    s.app.library.retain(|i| i.path != all[0]);
+    s.shoot_moving("glide-half", ms(70));
+    s.shoot("glide-after");
+}
+
 /// The switches beside the shortcuts slide, like all others.
 #[test]
 #[ignore = "draws pictures to look at"]
@@ -1216,6 +1348,24 @@ fn qa_screens_shortcuts() {
             assert_eq!(s.app.drawer_open(Drawer::key_off(action).unwrap()), !on);
         }
     }
+}
+
+/// A card glides to its new height when a row in it comes or goes.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_settle() {
+    use crate::app::{Drawer, Tab};
+    let mut s = Stage::new(Size::new(1280.0, 900.0));
+    s.send(Message::WizardClose);
+    s.app.toasts.clear();
+    s.send(Message::SelectTab(Tab::Audio));
+    s.app.set_drawer(Drawer::Audio, true);
+    s.shoot("settle-before");
+    s.app.config.audio.app_tracks_enabled = true;
+    s.app.config.audio.app_tracks = vec!["discord".into(), "spotify".into()];
+    s.app.status.audio_pending = true;
+    s.shoot_moving("settle-half", Duration::from_millis(60));
+    s.shoot("settle-after");
 }
 
 /// Clear asks, empties the timeline and leaves the clips to add.

@@ -1,19 +1,19 @@
 //! "Copy for Discord": the clip itself when a chat app plays it as it is,
 //! else a copy made to fit the size limit. These copies live in the cache,
 //! not the Library: they are made for one paste, reused if the clip is
-//! copied again, and thrown away after a week.
+//! copied again, and thrown away after a day.
 
 use cinder_core::Config;
 use cinder_engine::media::share::{self, Quality};
-use cinder_engine::media::thumbs;
+use cinder_engine::media::thumbs::{self, MediaInfo};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
 /// Copies kept, and for how long.
-const KEEP: usize = 5;
-const KEEP_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
+const KEEP: usize = 3;
+const KEEP_FOR: Duration = Duration::from_secs(24 * 3600);
 
 /// A file ready to paste into a chat.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +41,29 @@ fn cached_path(root: &Path, src: &Path, limit: u64, tracks: Option<&[usize]>) ->
     (src, meta.len(), meta.modified().ok(), limit, tracks).hash(&mut h);
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
     Ok(root.join(format!("{:016x}", h.finish())).join(format!("{stem}.mp4")))
+}
+
+/// Throw old copies away now and every hour, whether or not new ones are
+/// made: they are large.
+pub fn keep_tidy() {
+    let tidy = || loop {
+        prune(&root(), KEEP, KEEP_FOR);
+        std::thread::sleep(Duration::from_secs(3600));
+    };
+    if let Err(e) = std::thread::Builder::new().name("cinder-tidy".into()).spawn(tidy) {
+        tracing::warn!("old copies for Discord stay until the next one: {e}");
+    }
+}
+
+/// What there is for a chat without making anything: the clip itself if it
+/// fits, or a copy made earlier.
+pub fn already(src: &Path, info: &MediaInfo, limit: u64, tracks: Option<&[usize]>) -> Option<Ready> {
+    if tracks.is_none() && share::fits_already(src, info, limit) {
+        return Some(Ready { path: src.to_path_buf(), poor: false });
+    }
+    let out = cached_path(&root(), src, limit, tracks).ok()?;
+    let poor = share::plan(info.duration, info.height, info.fps, limit).quality == Quality::Poor;
+    out.exists().then_some(Ready { path: out, poor })
 }
 
 /// Get `src` ready for a chat with this size limit. Blocking: a copy takes

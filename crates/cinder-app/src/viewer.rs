@@ -9,7 +9,7 @@
 //! file with separate tracks can have each muted: heard at once, drawn in
 //! the seek bar, and left out of what is shared.
 
-use crate::app::{blocking, Cinder, Message, ToastKind};
+use crate::app::{blocking, Anim, Cinder, Message, ToastKind};
 use crate::library::{self, LibraryItem};
 use cinder_core::cleanup::MediaKind;
 use cinder_core::timeline::{hides_when_silent, is_master, mix_lanes_of, shown_lanes_of, Timeline};
@@ -57,7 +57,8 @@ pub enum Sheet {
     Convert { target: ConvertTarget, elsewhere: bool },
 }
 
-/// The file for chats: the clip itself, or a copy that fits.
+/// The file for chats: the clip itself, or a copy that fits. (None while
+/// one would have to be made, which is only done when asked.)
 #[derive(Debug, Clone)]
 pub enum Share {
     Working {
@@ -397,6 +398,9 @@ pub enum ViewMsg {
     /// Whether it replaced the original, the original, and the result.
     TrimDone(PathBuf, Result<(PathBuf, Option<library::Trashed>), String>),
     ShareOpen,
+    /// Make a copy that fits a chat, and stop making it.
+    ShareMake,
+    ShareStop,
     /// Which copy (see `Share::Working`), and how far it is.
     ShareProgress(u64, f32),
     ShareDone(u64, Result<(PathBuf, u64, bool), String>),
@@ -515,19 +519,12 @@ pub fn open(app: &mut Cinder, path: PathBuf) -> Task<Message> {
 
 /// Change what is said about a capture: shown at once, then written down.
 fn change_meta(app: &mut Cinder, path: &std::path::Path, change: impl FnOnce(&mut library::Meta)) -> Task<Message> {
-    let Some(item) = app.library.iter_mut().find(|i| i.path == path) else { return Task::none() };
-    let was = library::Meta::of(item);
-    let mut m = was.clone();
-    change(&mut m);
-    if m == was {
-        return Task::none();
-    }
-    item.title = m.title.clone();
-    item.game = m.game.clone();
-    item.tags = library::split_tags(&m.tags);
-    item.notes = m.notes.clone();
-    let path = path.to_path_buf();
-    app.library_op_pub(move |db| library::set_meta(db, &path, &m).map_err(|e| e.to_string()))
+    let mut change = Some(change);
+    app.change_meta(&[path.to_path_buf()], |m| {
+        if let Some(change) = change.take() {
+            change(m);
+        }
+    })
 }
 
 /// Keep what is being typed, if anything.
@@ -546,8 +543,8 @@ fn settle(app: &mut Cinder) -> Task<Message> {
     })
 }
 
-/// Get the clip ready for a chat: as it is if it fits, else as a copy.
-fn begin_share(app: &mut Cinder) -> Task<Message> {
+/// The Share popup is open: show what there is for a chat already.
+fn open_share(app: &mut Cinder) -> Task<Message> {
     let limit = app.config.storage.share_limit_bytes();
     let window = app.window;
     let Some(v) = app.viewer.as_mut() else { return Task::none() };
@@ -556,6 +553,17 @@ fn begin_share(app: &mut Cinder) -> Task<Message> {
     if !cfg!(test) {
         cinder_engine::link::warm();
     }
+    let ready = v.info.as_ref().and_then(|i| crate::chat_copy::already(&v.path, i, limit, v.picked_tracks().as_deref()));
+    v.share = ready.map(|r| Share::Ready { bytes: std::fs::metadata(&r.path).map_or(0, |m| m.len()), path: r.path, poor: r.poor });
+    let item = app.library.iter().find(|i| app.viewer.as_ref().is_some_and(|v| v.path == i.path)).cloned();
+    window.map_or_else(Task::none, |w| listen_for_drag(w, item))
+}
+
+/// Make a copy of the clip that fits a chat.
+fn make_copy(app: &mut Cinder) -> Task<Message> {
+    let limit = app.config.storage.share_limit_bytes();
+    let Some(v) = app.viewer.as_mut() else { return Task::none() };
+    v.drop_copy();
     static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = COPIES.fetch_add(1, Ordering::Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -578,8 +586,7 @@ fn begin_share(app: &mut Cinder) -> Task<Message> {
         v.share = Some(Share::Failed(e.to_string()));
         return Task::none();
     }
-    let item = app.library.iter().find(|i| app.viewer.as_ref().is_some_and(|v| v.path == i.path)).cloned();
-    Task::batch([Task::run(iced::futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|v| (v, rx)) }), |m| m), window.map_or_else(Task::none, |w| listen_for_drag(w, item))])
+    Task::run(iced::futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|v| (v, rx)) }), |m| m)
 }
 
 /// Whether this desktop lets files be dragged out of the window.
@@ -710,11 +717,11 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
                         Some(Pane::Link) => {
                             app.cloudflared = cinder_engine::link::cloudflared().is_some();
                             let make = if app.cloudflared && !app.links.contains_key(&path) { crate::links::update(app, crate::links::LinkMsg::Make(path, None)) } else { Task::none() };
-                            return Task::batch([load, begin_share(app), make]);
+                            return Task::batch([load, open_share(app), make]);
                         }
                         Some(Pane::Share) => {
                             app.cloudflared = cinder_engine::link::cloudflared().is_some();
-                            return Task::batch([load, begin_share(app)]);
+                            return Task::batch([load, open_share(app)]);
                         }
                         // The decoder may still be starting: it plays once ready.
                         Some(Pane::Play) if v.previewer.is_none() => v.then = Some(Pane::Play),
@@ -926,7 +933,18 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
             v.trim = None;
             v.renew_asked = false;
             v.sheet.open(Sheet::Share, skin);
-            return Task::batch([typed, begin_share(app)]);
+            return Task::batch([typed, open_share(app)]);
+        }
+        ViewMsg::ShareMake => {
+            app.kick(Anim::ShareStep, 260);
+            return make_copy(app);
+        }
+        ViewMsg::ShareStop => {
+            if let Some(v) = app.viewer.as_mut() {
+                v.drop_copy();
+                v.share = None;
+                app.kick(Anim::ShareStep, 260);
+            }
         }
         ViewMsg::ShareProgress(of, p) => {
             if let Some(Share::Working { id, progress, .. }) = app.viewer.as_mut().and_then(|v| v.share.as_mut())
@@ -938,9 +956,19 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
         ViewMsg::ShareDone(of, res) => {
             let Some(v) = app.viewer.as_mut().filter(|v| matches!(v.share, Some(Share::Working { id, .. }) if id == of)) else { return Task::none() };
             match res {
-                Ok((path, bytes, poor)) => v.share = Some(Share::Ready { path, bytes, poor }),
+                Ok((path, bytes, poor)) => {
+                    v.share = Some(Share::Ready { path, bytes, poor });
+                    app.kick(Anim::ShareStep, 260);
+                    // It was made to be pasted. (A test leaves the real clipboard be.)
+                    if !cfg!(test) {
+                        return update(app, ViewMsg::ShareCopy);
+                    }
+                }
                 Err(e) if e == mux::CANCELLED => {}
-                Err(e) => v.share = Some(Share::Failed(e)),
+                Err(e) => {
+                    v.share = Some(Share::Failed(e));
+                    app.kick(Anim::ShareStep, 260);
+                }
             }
         }
         ViewMsg::ShareCopy => {

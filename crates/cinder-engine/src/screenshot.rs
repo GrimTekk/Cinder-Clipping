@@ -37,7 +37,11 @@ pub fn save(frame: &RawVideoFrame, path: &Path, format: ImageFormat, peak_nits: 
 /// as on Wayland the owner keeps the clipboard alive. Blocks for a moment to
 /// learn whether it worked.
 pub fn copy_file_to_clipboard(path: &std::path::Path) -> bool {
-    let path = path.to_path_buf();
+    copy_files_to_clipboard(vec![path.to_path_buf()])
+}
+
+/// [`copy_file_to_clipboard`] for several at once.
+pub fn copy_files_to_clipboard(paths: Vec<std::path::PathBuf>) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let ok = (|| -> Result<(), arboard::Error> {
@@ -47,11 +51,11 @@ pub fn copy_file_to_clipboard(path: &std::path::Path) -> bool {
                 use arboard::SetExtLinux;
                 let _ = tx.send(true);
                 // Returns only once something else is copied, or on failure.
-                cb.set().wait().file_list(&[path])?;
+                cb.set().wait().file_list(&paths)?;
             }
             #[cfg(not(target_os = "linux"))]
             {
-                cb.set().file_list(&[path])?;
+                cb.set().file_list(&paths)?;
                 let _ = tx.send(true);
             }
             Ok(())

@@ -27,17 +27,24 @@ pub fn view(app: &Cinder) -> El<'_> {
         .style(skin.input());
     let layout = segmented(skin, &[(LibraryLayout::Grid, "Grid"), (LibraryLayout::List, "List")], app.library_layout, Message::SetLibraryLayout);
     // What is being looked at: a folder, Favourites, or one of the tabs.
-    let shown = app.visible_items();
-    let bytes: u64 = shown.iter().map(|i| i.bytes).sum();
-    let count = if shown.len() == 1 { "1 capture".to_string() } else { format!("{} captures", shown.len()) };
+    let items = app.visible_items();
+    let bytes: u64 = items.iter().map(|i| i.bytes).sum();
+    let count = if items.len() == 1 { "1 capture".to_string() } else { format!("{} captures", items.len()) };
     let (title, about): (String, String) = match (&app.library_folder, app.library_filter) {
         (Some(f), _) => (f.clone(), format!("Folder · {count} · {}", human_bytes(bytes))),
         (None, LibraryFilter::Starred) => ("Favourites".into(), format!("{count} · never cleaned up")),
+        _ if bytes == totals.total_bytes() => (app.tab.label().to_string(), format!("{count} · {}", human_bytes(bytes))),
         _ => (app.tab.label().to_string(), format!("{count} · {} · {} in the whole library", human_bytes(bytes), human_bytes(totals.total_bytes()))),
     };
-    let header = row![
-        column![text(title).size(skin.type_size(Type::Title)).font(skin.type_font(Type::Title)).line_height(1.1), subtitle(skin, about)].spacing(4).width(Length::Fill),
-        row![
+    let picking = app.selecting();
+    let name = column![text(title).size(skin.type_size(Type::Title)).font(skin.type_font(Type::Title)).line_height(1.1), subtitle(skin, about)].spacing(4).width(Length::Fill);
+    let tools = row![
+            super::tooltip_key(
+                skin,
+                button(skin, if picking { Kind::Primary } else { Kind::Secondary }, Some(if picking { Icon::Check } else { Icon::CircleCheck }), if picking { "Done" } else { "Select" }, (picking || !items.is_empty()).then_some(Message::Picking(!picking)), Size::Md),
+                if picking { "Stop selecting" } else { "Pick several to change at once" },
+                if picking { "Esc" } else { "Ctrl click" },
+            ),
             search,
             super::dropdown::pick(skin, &LibrarySort::ALL, Some(app.library_sort), Message::SetLibrarySort),
             layout,
@@ -45,12 +52,9 @@ pub fn view(app: &Cinder) -> El<'_> {
             super::tooltip_key(skin, icon_button(skin, Icon::FolderOpen, Some(Message::OpenPath(app.config.storage.clips_dir.clone()))), "Open the clips folder", ""),
         ]
         .spacing(8)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(skin.sp(2.0))
-    .align_y(Alignment::Center);
-
-    let items = app.visible_items();
+        .align_y(Alignment::Center);
+    // Under the title where they don't fit beside it.
+    let header: El<'_> = if super::page_width(app) < 900.0 { column![name, tools].spacing(skin.sp(1.25)).into() } else { row![name, tools].spacing(skin.sp(2.0)).align_y(Alignment::Center).into() };
 
     let content: El<'_> = if app.library.is_empty() {
         empty_state(
@@ -85,13 +89,18 @@ pub fn view(app: &Cinder) -> El<'_> {
             text(what).size(skin.type_size(Type::Label)).style(skin.muted_text()).width(Length::Fill),
             button(skin, Kind::Secondary, None, "Hotkey settings", Some(Message::OpenHotkeySettings), Size::Sm),
         ];
-        main = main.push(guttered(skin, container(line.spacing(10).align_y(Alignment::Center)).padding([8.0, 14.0]).style(skin.well())));
-    }
-    if !app.marked.is_empty() {
-        main = main.push(guttered(skin, bulk_bar(app)));
+        let note = container(line.spacing(10).align_y(Alignment::Center)).padding([8.0, 14.0]).style(skin.well());
+        main = main.push(guttered(skin, note));
     }
     let shown = crate::transitions::reveal(container(content).width(Length::Fill).height(Length::Fill), app.anim_progress(crate::app::Anim::LibraryView), 10.0, skin.bg);
-    body = body.push(main.push(shown));
+    // Over the captures, so nothing moves from under the pointer.
+    let mut over = stack![shown];
+    let t = app.drawer_progress(crate::app::Drawer::Picked);
+    if t > 0.0 {
+        let bar = crate::transitions::inert(crate::transitions::panel(bulk_bar(app), t, 28.0, skin), !app.selecting());
+        over = over.push(container(iced::widget::opaque(bar)).padding(iced::Padding { right: skin.gutter(), bottom: 14.0, ..Default::default() }).center_x(Length::Fill).align_bottom(Length::Fill));
+    }
+    body = body.push(main.push(over));
     column![guttered(skin, header), body].spacing(skin.sp(2.5)).into()
 }
 
@@ -102,31 +111,120 @@ fn guttered<'a>(skin: Skin, content: impl Into<El<'a>>) -> El<'a> {
 
 // ---- bulk actions ----------------------------------------------------------------------
 
-/// Shown while several captures are selected: what can be done to all.
+/// How tall the bar is, with the room around it.
+const BAR_ROOM: f32 = 84.0;
+
+/// Shown while captures are picked: what can be done to all of them.
 fn bulk_bar(app: &Cinder) -> El<'_> {
+    use crate::app::BulkKind;
     let skin = app.skin;
-    let n = app.marked.len();
-    let marked: Vec<&LibraryItem> = app.library.iter().filter(|i| app.marked.contains(&i.path)).collect();
+    // (What it was about, while it leaves.)
+    let paths = if app.selecting() { &app.marked } else { &app.marks_shown };
+    let n = paths.len();
+    let marked: Vec<&LibraryItem> = app.library.iter().filter(|i| paths.contains(&i.path)).collect();
     let bytes: u64 = marked.iter().map(|i| i.bytes).sum();
     let all_starred = !marked.is_empty() && marked.iter().all(|i| i.starred);
-    let videos = marked.iter().filter(|i| i.is_video()).count();
+    let videos = marked.iter().any(|i| i.is_video());
+    let any = |m: Message| (n > 0).then_some(m);
+    let list = || paths.iter().cloned().collect::<Vec<_>>();
+    // The words go first where there is no room for them.
+    let roomy = super::page_width(app) > 930.0;
+    let act = |glyph: Icon, label: &'static str, what: &'static str, m: Option<Message>| {
+        super::tooltip_key(skin, button(skin, Kind::Quiet, Some(glyph), if roomy { label } else { "" }, m, Size::Md), what, "")
+    };
+    let words = if n == 0 { ("Select captures".to_string(), "Click the ones you want".to_string()) } else { (format!("{n} selected"), if bytes > 0 { human_bytes(bytes) } else { String::new() }) };
+    let folder: El<'_> = if n > 0 {
+        super::dropdown::marked(skin, Some(super::dropdown::Mark::Icon(Icon::Folder, skin.muted)), if roomy { "Folder" } else { "" }, folder_choices(app, Message::BulkFolder), None)
+    } else {
+        button(skin, Kind::Secondary, Some(Icon::Folder), if roomy { "Folder" } else { "" }, None, Size::Md)
+    };
+    let every = app.visible_items().iter().all(|i| app.marked.contains(&i.path));
     let r = row![
-        icon(Icon::CircleCheck, 16.0, skin.accent),
         column![
-            text(format!("{n} selected")).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)),
-            text(format!("{} · Ctrl click to add or remove, Shift click for a run", human_bytes(bytes))).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+            text(words.0).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)).wrapping(iced::widget::text::Wrapping::None),
+            text(words.1).size(skin.type_size(Type::Caption)).style(skin.muted_text()).wrapping(iced::widget::text::Wrapping::None),
         ]
-        .spacing(1),
-        space::horizontal(),
-        button(skin, Kind::Quiet, Some(Icon::Star), if all_starred { "Remove from Favourites" } else { "Add to Favourites" }, Some(Message::BulkStar(!all_starred)), Size::Sm),
-        super::dropdown::marked(skin, Some(super::dropdown::Mark::Icon(Icon::Folder, skin.muted)), "Move to folder", folder_choices(app, Message::BulkFolder), None),
-        button(skin, Kind::Quiet, Some(Icon::Film), "Add to Editor", (videos > 0).then_some(Message::BulkToEditor), Size::Sm),
-        button(skin, Kind::Danger, Some(Icon::Trash2), "Move to trash", Some(Message::BulkTrash), Size::Sm),
-        super::tooltip_key(skin, icon_button(skin, Icon::X, Some(Message::ClearMarks)), "Clear selection", "Esc"),
+        .spacing(1)
+        .width(if n == 0 { 150 } else { 92 }),
+        button(skin, Kind::Ghost, None, "Select all", (!every).then_some(Message::MarkAll), Size::Md),
+        act(Icon::Star, if all_starred { "Unfavourite" } else { "Favourite" }, if all_starred { "Remove from Favourites" } else { "Add to Favourites" }, any(Message::BulkStar(!all_starred))),
+        act(Icon::Tag, "Tags", "Add or remove tags on all of them", any(Message::BulkOpen(BulkKind::Tags, list()))),
+        act(Icon::Gamepad2, "Game", "Say which game they are from", any(Message::BulkOpen(BulkKind::Game, list()))),
+        folder,
+        act(Icon::Film, "Edit", "Add them to the Editor", videos.then_some(Message::BulkToEditor)),
+        super::tooltip_key(skin, button(skin, if n > 0 { Kind::Danger } else { Kind::Quiet }, Some(Icon::Trash2), "", any(Message::BulkTrash), Size::Md), "Move to trash", "Del"),
+        super::tooltip_key(skin, icon_button(skin, Icon::X, Some(Message::ClearMarks)), "Stop selecting", "Esc"),
     ]
-    .spacing(8)
+    .spacing(6)
     .align_y(Alignment::Center);
-    container(r).padding([8, 12]).width(Length::Fill).style(skin.raised()).into()
+    container(r).padding(iced::Padding { left: 18.0, right: 10.0, top: 10.0, bottom: 10.0 }).into()
+}
+
+/// Tags or the game of several captures at once.
+pub fn bulk_layer(app: &Cinder) -> Option<El<'_>> {
+    use crate::app::BulkKind;
+    let crate::transitions::Shown { it: b, t, leaving } = app.bulk.shown(app.now)?;
+    let skin = app.skin;
+    let n = b.paths.len();
+    let several = if n == 1 { "1 capture".to_string() } else { format!("{n} captures") };
+    let (glyph, tint, title, hint) = match b.kind {
+        BulkKind::Tags => (Icon::Tag, skin.accent, format!("Tags on {several}"), "New tag, such as clutch or funny"),
+        BulkKind::Game => (Icon::Gamepad2, super::hue::GREEN, format!("Game of {several}"), "Which game are they from?"),
+    };
+    let q = b.input.trim().to_lowercase();
+    let chip = |label: String, have: usize, m: Message| -> El<'_> {
+        // On all, on some, on none.
+        let (glyph, color) = if have == n { (Icon::Check, skin.accent) } else if have > 0 { (Icon::Minus, skin.accent) } else { (glyph, skin.muted) };
+        let words = if have > 0 && have < n { format!("{label} · {have} of {n}") } else { label };
+        pressable(row![icon(glyph, 12.0, color), text(words).size(skin.type_size(Type::Caption) + 0.5).font(skin.weight(Weight::Medium))].spacing(6).align_y(Alignment::Center))
+            .on_press(m)
+            .selected(have == n)
+            .padding([5.0, 11.0])
+            .speed(skin.motion)
+            .style(skin.chip_i())
+            .into()
+    };
+    let chips: Vec<El<'_>> = match b.kind {
+        BulkKind::Tags => {
+            let mut tags = b.add.clone();
+            tags.extend(crate::library::known_tags(&app.library).into_iter().filter(|t| !b.add.iter().any(|a| a.eq_ignore_ascii_case(t))));
+            tags.into_iter().filter(|t| q.is_empty() || t.to_lowercase().contains(&q)).take(24).map(|t| chip(t.clone(), b.having(&t, &app.library), Message::BulkTag(t))).collect()
+        }
+        BulkKind::Game => {
+            let mut games: Vec<&String> = app.library.iter().map(|i| &i.game).filter(|g| !g.is_empty()).collect();
+            games.sort_by_key(|g| g.to_lowercase());
+            games.dedup();
+            games.into_iter().take(24).map(|g| chip(g.clone(), if g.to_lowercase() == q { n } else { 0 }, Message::BulkInput(g.clone()))).collect()
+        }
+    };
+    let field = text_input(hint, &b.input)
+        .id(iced::widget::Id::new("bulk-input"))
+        .on_input(Message::BulkInput)
+        .on_submit(if b.kind == BulkKind::Tags && !q.is_empty() { Message::BulkAdd } else { Message::BulkSave })
+        .padding([9, 12])
+        .size(skin.type_size(Type::Body))
+        .style(skin.input());
+    let mut typed = row![field].spacing(8).align_y(Alignment::Center);
+    if b.kind == BulkKind::Tags {
+        typed = typed.push(button(skin, Kind::Secondary, Some(Icon::Plus), "Add", (!q.is_empty()).then_some(Message::BulkAdd), Size::Md));
+    }
+    let about = match b.kind {
+        BulkKind::Tags => "Click a tag to put it on all of them, or take it off.",
+        BulkKind::Game => "Leave it blank to remove the game.",
+    };
+    let none = chips.is_empty() && b.kind == BulkKind::Game;
+    let changes = b.kind == BulkKind::Game || !q.is_empty() || !b.add.is_empty() || !b.drop.is_empty();
+    let body = column![
+        row![container(icon(glyph, 18.0, tint)).padding(9).style(skin.fill(skin.soft(tint, 0.14), 20.0)), text(title).size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading))].spacing(12).align_y(Alignment::Center),
+        typed,
+    ]
+    .push((!none).then(|| crate::transitions::settle(skin, "bulk", column![Row::with_children(chips).spacing(6).wrap()].width(Length::Fill))))
+    .extend([
+        text(about).size(skin.type_size(Type::Caption)).style(skin.muted_text()).into(),
+        row![space::horizontal(), button(skin, Kind::Secondary, None, "Cancel", Some(Message::BulkClose), Size::Md), button(skin, Kind::Primary, Some(Icon::Check), "Save", changes.then_some(Message::BulkSave), Size::Md)].spacing(8).into(),
+    ])
+    .spacing(skin.sp(1.75));
+    Some(super::modal(skin, container(body).padding(skin.sp(2.5)).width(500), (t, leaving), 0.45, Message::BulkClose))
 }
 
 // ---- the sidebar's Folders -------------------------------------------------------------
@@ -306,7 +404,7 @@ fn grid<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
             }
             r.into()
         });
-        skin.page(Column::new().spacing(gap).extend(rows).padding(iced::Padding { bottom: 8.0, ..Default::default() }))
+        skin.page(Column::new().spacing(gap).extend(rows).padding(iced::Padding { bottom: 8.0 + BAR_ROOM * app.drawer_progress(crate::app::Drawer::Picked), ..Default::default() }))
             .height(Length::Fill)
             .into()
     })
@@ -316,11 +414,7 @@ fn grid<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
 fn card<'a>(app: &'a Cinder, item: &'a LibraryItem, thumb_h: f32) -> El<'a> {
     let skin = app.skin;
     let marked = app.marked.contains(&item.path);
-    let picture: El<'a> = if marked {
-        stack![thumb(app, item, thumb_h, skin.radius), container(check_badge(app)).padding(8).align_bottom(thumb_h)].into()
-    } else {
-        thumb(app, item, thumb_h, skin.radius)
-    };
+    let picture: El<'a> = stack![thumb(app, item, thumb_h, skin.radius), container(crate::transitions::tick_over(skin, marked, app.selecting(), Message::Mark(item.path.clone()))).width(Length::Fill).height(thumb_h)].into();
     // When, how big, how much: one quiet line.
     let mut facts = vec![item.when()];
     if item.width > 0 {
@@ -360,7 +454,7 @@ fn card<'a>(app: &'a Cinder, item: &'a LibraryItem, thumb_h: f32) -> El<'a> {
     .spacing(10);
     // A click opens the clip; right-click (or ⋮) has every action.
     let tile = pressable(container(body).clip(true))
-        .on_press(Message::SelectItem(Some(item.path.clone())))
+        .on_press(press(app, &item.path))
         .on_down(Message::LibDragDown(item.path.clone()))
         .selected(marked)
         .padding(6)
@@ -368,16 +462,18 @@ fn card<'a>(app: &'a Cinder, item: &'a LibraryItem, thumb_h: f32) -> El<'a> {
         .speed(skin.motion)
         .style(skin.tile_i());
     let tile = with_menu(tile, MenuTarget::LibraryItem(item.path.clone()));
-    container(crate::transitions::reveal(tile, app.arrived(&item.path), 0.0, skin.bg)).width(Length::FillPortion(1)).into()
+    let tile = crate::transitions::reveal(tile, app.arrived(&item.path), 0.0, skin.bg);
+    container(crate::transitions::glide(skin, list_shown(app), &item.path, tile)).width(Length::FillPortion(1)).into()
 }
 
-/// The tick on a selected capture.
-fn check_badge(app: &Cinder) -> El<'_> {
-    let skin = app.skin;
-    container(icon(Icon::Check, 13.0, skin.on_accent))
-        .padding(4)
-        .style(move |_| iced::widget::container::Style { background: Some(skin.accent.into()), border: Border { radius: 999.0.into(), ..Border::default() }, ..Default::default() })
-        .into()
+/// A click opens a capture, or picks it while picking.
+fn press(app: &Cinder, path: &std::path::Path) -> Message {
+    if app.selecting() { Message::Mark(path.into()) } else { Message::SelectItem(Some(path.into())) }
+}
+
+/// Which list this is: captures only glide about within one.
+fn list_shown(app: &Cinder) -> (crate::app::Tab, Option<&String>, bool, bool) {
+    (app.tab, app.library_folder.as_ref(), app.library_layout == LibraryLayout::Grid, app.library_filter == LibraryFilter::Starred)
 }
 
 #[allow(dead_code)]
@@ -486,12 +582,12 @@ pub fn thumb<'a>(app: &'a Cinder, item: &'a LibraryItem, height: f32, radius: f3
 fn list<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
     let skin = app.skin;
     let head = row![
-        space::horizontal().width(145),
-        text("Name").width(Length::FillPortion(5)),
-        text("Game").width(Length::FillPortion(3)),
-        text("Length").width(80),
-        text("Size").width(80),
-        text("Added").width(110),
+        space::horizontal().width(136),
+        text("Name").size(skin.type_size(Type::Caption)).width(Length::FillPortion(5)),
+        text("Game").size(skin.type_size(Type::Caption)).width(Length::FillPortion(3)),
+        text("Length").size(skin.type_size(Type::Caption)).width(80),
+        text("Size").size(skin.type_size(Type::Caption)).width(80),
+        text("Added").size(skin.type_size(Type::Caption)).width(110),
         space::horizontal().width(25),
     ]
     .spacing(12)
@@ -502,7 +598,7 @@ fn list<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
         let selected = marked || app.selected.as_ref() == Some(&item.path);
         let len = item.duration.map(|d| crate::app::fmt_duration(std::time::Duration::from_secs_f64(d))).unwrap_or_else(|| if item.is_video() { "…".into() } else { "—".into() });
         let r = row![
-            container(if marked { check_badge(app) } else { space::horizontal().width(21).into() }).width(21),
+            crate::transitions::tick(skin, marked, app.selecting(), Message::Mark(item.path.clone())),
             container(thumb(app, item, 56.0, skin.r_sm())).width(100),
             row![
                 text(item.display_title().to_string()).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)),
@@ -511,7 +607,7 @@ fn list<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
             .spacing(6)
             .align_y(Alignment::Center)
             .width(Length::FillPortion(5)),
-            text(if item.game.is_empty() { "—".to_string() } else { item.game.clone() }).style(skin.muted_text()).width(Length::FillPortion(3)),
+            text(if item.game.is_empty() { "—".to_string() } else { item.game.clone() }).size(skin.type_size(Type::Label)).style(skin.muted_text()).width(Length::FillPortion(3)),
             text(len).font(skin.mono()).size(skin.type_size(Type::Caption)).width(80),
             text(human_bytes(item.bytes)).size(skin.type_size(Type::Caption)).style(skin.muted_text()).width(80),
             text(item.when()).size(skin.type_size(Type::Caption)).style(skin.muted_text()).width(110),
@@ -519,12 +615,12 @@ fn list<'a>(app: &'a Cinder, items: Vec<&'a LibraryItem>) -> El<'a> {
         ]
         .spacing(12)
         .align_y(Alignment::Center);
-        let line = pressable(r).on_press(Message::SelectItem(Some(item.path.clone()))).selected(selected).padding([6.0, 10.0]).width(Length::Fill).speed(skin.motion).style(skin.row_i());
-        with_menu(line, MenuTarget::LibraryItem(item.path.clone()))
+        let line = pressable(r).on_press(press(app, &item.path)).selected(selected).padding([6.0, 10.0]).width(Length::Fill).speed(skin.motion).style(skin.row_i());
+        crate::transitions::glide(skin, list_shown(app), &item.path, with_menu(line, MenuTarget::LibraryItem(item.path.clone()))).into()
     });
     column![
         container(column![head, divider(skin)].spacing(8)).padding(iced::Padding { right: skin.gutter(), ..Default::default() }),
-        skin.page(Column::with_children(rows).spacing(2)).height(Length::Fill)
+        skin.page(Column::with_children(rows).spacing(2).padding(iced::Padding { bottom: BAR_ROOM * app.drawer_progress(crate::app::Drawer::Picked), ..Default::default() })).height(Length::Fill)
     ]
     .spacing(8)
     .into()

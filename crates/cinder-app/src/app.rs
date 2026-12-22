@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
     Home,
     /// The three kinds of capture, each a page of its own.
@@ -210,8 +210,52 @@ pub enum Drawer {
     Quality,
     /// A setup step's Advanced; each step begins with it closed.
     Setup,
+    /// What can be done with the picked captures.
+    Picked,
     /// What it means that a shortcut is off, by its place in `KEYS`.
     KeyOff(u8),
+}
+
+/// What is being changed on several captures at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkKind {
+    Tags,
+    Game,
+}
+
+/// The popup for it. Nothing changes before Save.
+#[derive(Debug, Clone)]
+pub struct BulkEdit {
+    pub kind: BulkKind,
+    pub paths: Vec<PathBuf>,
+    pub input: String,
+    /// Tags to put on all of them, and to take off.
+    pub add: Vec<String>,
+    pub drop: Vec<String>,
+}
+
+impl BulkEdit {
+    /// How many of them will have this tag.
+    pub fn having(&self, tag: &str, library: &[LibraryItem]) -> usize {
+        let is = |t: &String| t.eq_ignore_ascii_case(tag);
+        match (self.add.iter().any(is), self.drop.iter().any(is)) {
+            (true, _) => self.paths.len(),
+            (_, true) => 0,
+            _ => library.iter().filter(|i| i.tags.iter().any(is) && self.paths.contains(&i.path)).count(),
+        }
+    }
+
+    fn put(&mut self, tag: &str, on: bool) {
+        self.add.retain(|t| !t.eq_ignore_ascii_case(tag));
+        self.drop.retain(|t| !t.eq_ignore_ascii_case(tag));
+        if on { self.add.push(tag.into()) } else { self.drop.push(tag.into()) }
+    }
+
+    fn add_typed(&mut self) {
+        for t in library::split_tags(&std::mem::take(&mut self.input)) {
+            self.put(&t, true);
+        }
+    }
 }
 
 /// The shortcuts that can be switched off, as Settings lists them.
@@ -466,6 +510,21 @@ pub enum Message {
     /// Select every capture in view (Ctrl A).
     MarkAll,
     ClearMarks,
+    /// Pick it, or no longer (a click on its tick, or anywhere on it while
+    /// picking).
+    Mark(PathBuf),
+    /// "Select": clicks pick captures until it is done.
+    Picking(bool),
+    /// Tags or the game of several captures at once.
+    BulkOpen(BulkKind, Vec<PathBuf>),
+    BulkInput(String),
+    /// This tag on all of them, or on none.
+    BulkTag(String),
+    BulkAdd,
+    BulkSave,
+    BulkClose,
+    BulkCopy,
+    BulkCopied(usize, bool),
     BulkStar(bool),
     BulkFolder(Option<String>),
     BulkTrash,
@@ -741,6 +800,11 @@ pub struct Cinder {
     pub selected: Option<PathBuf>,
     /// Captures selected together (Ctrl or Shift click) for bulk actions.
     pub marked: std::collections::BTreeSet<PathBuf>,
+    /// "Select" is on: a click picks a capture rather than open it.
+    pub picking: bool,
+    /// What the bar for them says, also while it leaves.
+    pub marks_shown: std::collections::BTreeSet<PathBuf>,
+    pub bulk: Layer<BulkEdit>,
     /// Where a Shift click's range starts.
     mark_anchor: Option<PathBuf>,
     pub library_sort: LibrarySort,
@@ -865,6 +929,9 @@ impl Cinder {
             library_search: String::new(),
             selected: None,
             marked: Default::default(),
+            picking: false,
+            marks_shown: Default::default(),
+            bulk: Layer::dialog(),
             mark_anchor: None,
             library_sort: LibrarySort::Newest,
             last_trashed: Vec::new(),
@@ -1095,7 +1162,7 @@ impl Cinder {
         if self.selected.as_ref().is_some_and(|s| paths.contains(s)) {
             self.selected = None;
         }
-        self.marked.clear();
+        self.stop_marking();
         // Gone from view at once. On another drive than the trash each file
         // is copied over, which can take a while; any that can't be moved
         // comes back with the next look at the folders.
@@ -1270,6 +1337,7 @@ impl Cinder {
             || self.choices.is_animating(now)
             || self.app_picker.is_animating(now)
             || self.confirm.is_animating(now)
+            || self.bulk.is_animating(now)
             || self.key_capture.is_animating(now)
             || self.new_folder.is_animating(now)
             || self.wizard.is_animating(now)
@@ -1294,6 +1362,7 @@ impl Cinder {
         self.choices.sweep(now);
         self.app_picker.sweep(now);
         self.confirm.sweep(now);
+        self.bulk.sweep(now);
         self.key_capture.sweep(now);
         self.new_folder.sweep(now);
         self.wizard.sweep(now);
@@ -1339,6 +1408,66 @@ impl Cinder {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        // The bar for what is picked follows, however it came to be picked.
+        let selecting = self.selecting();
+        self.set_drawer(Drawer::Picked, selecting);
+        if selecting && self.marks_shown != self.marked {
+            self.marks_shown = self.marked.clone();
+        }
+        task
+    }
+
+    /// Whether a click on a capture picks it.
+    pub fn selecting(&self) -> bool {
+        self.picking || !self.marked.is_empty()
+    }
+
+    /// Pick `p`, or no longer; with Shift the run from the last one picked.
+    fn mark(&mut self, p: PathBuf) {
+        self.selected = None;
+        if self.mods.shift()
+            && let Some(a) = self.mark_anchor.clone()
+        {
+            let order: Vec<PathBuf> = self.visible_items().iter().map(|i| i.path.clone()).collect();
+            if let (Some(x), Some(y)) = (order.iter().position(|q| *q == a), order.iter().position(|q| *q == p)) {
+                self.marked.extend(order[x.min(y)..=x.max(y)].iter().cloned());
+                return;
+            }
+        }
+        if !self.marked.remove(&p) {
+            self.marked.insert(p.clone());
+        }
+        self.mark_anchor = Some(p);
+    }
+
+    fn stop_marking(&mut self) {
+        self.marked.clear();
+        self.picking = false;
+    }
+
+    /// Change what is said about these: shown at once, then written down.
+    pub fn change_meta(&mut self, paths: &[PathBuf], mut change: impl FnMut(&mut library::Meta)) -> Task<Message> {
+        let mut changed = Vec::new();
+        for item in self.library.iter_mut().filter(|i| paths.contains(&i.path)) {
+            let was = library::Meta::of(item);
+            let mut m = was.clone();
+            change(&mut m);
+            if m != was {
+                item.title = m.title.clone();
+                item.game = m.game.clone();
+                item.tags = library::split_tags(&m.tags);
+                item.notes = m.notes.clone();
+                changed.push((item.path.clone(), m));
+            }
+        }
+        if changed.is_empty() {
+            return Task::none();
+        }
+        self.library_op(move |db| changed.iter().try_for_each(|(p, m)| library::set_meta(db, p, m)).map_err(|e| e.to_string()))
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::WindowOpened(id) => {
                 self.now = Instant::now();
@@ -1446,7 +1575,7 @@ impl Cinder {
                 if tab != self.tab {
                     self.page_anim = Animation::new(false).duration(self.skin.ms(240)).easing(Easing::EaseOutCubic).go(true, self.now);
                     if self.tab.is_library() {
-                        self.marked.clear();
+                        self.stop_marking();
                     }
                     // The options are as wide as they go each time.
                     self.editor.panel_w = None;
@@ -1730,33 +1859,17 @@ impl Cinder {
             }
             Message::LibrarySearch(q) => self.library_search = q,
             Message::SelectItem(Some(p)) if self.mods.control() || self.mods.shift() => {
-                // Ctrl click toggles one; Shift click takes the run from the
-                // last one clicked. The open item joins the selection.
-                if self.marked.is_empty()
-                    && let Some(open) = self.selected.clone() {
-                        self.marked.insert(open);
-                    }
-                let anchor = self.mark_anchor.clone().or_else(|| self.selected.clone());
-                if self.mods.shift()
-                    && let Some(a) = anchor {
-                        let order: Vec<PathBuf> = self.visible_items().iter().map(|i| i.path.clone()).collect();
-                        if let (Some(x), Some(y)) = (order.iter().position(|q| *q == a), order.iter().position(|q| *q == p)) {
-                            self.marked.extend(order[x.min(y)..=x.max(y)].iter().cloned());
-                        } else {
-                            self.marked.insert(p.clone());
-                        }
-                    } else if !self.marked.remove(&p) {
-                        self.marked.insert(p.clone());
-                        self.mark_anchor = Some(p);
-                    }
-                // Details of one capture make no sense for several.
-                if self.marked.len() > 1 {
-                    self.selected = None;
-                }
+                self.mark(p);
+            }
+            Message::Mark(_) if self.drag_ended.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) => {}
+            Message::Mark(p) => self.mark(p),
+            Message::Picking(on) => {
+                self.selected = None;
+                if on { self.picking = true } else { self.stop_marking() }
             }
             Message::SelectItem(_) if self.drag_ended.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) => {}
             Message::SelectItem(p) => {
-                self.marked.clear();
+                self.stop_marking();
                 self.mark_anchor = p.clone();
                 // A capture opens in the popup; None closes it.
                 match p {
@@ -1776,7 +1889,71 @@ impl Cinder {
                 self.marked = all.into_iter().collect();
                 self.selected = None;
             }
-            Message::ClearMarks => self.marked.clear(),
+            Message::ClearMarks => self.stop_marking(),
+            Message::BulkOpen(kind, paths) => {
+                if paths.is_empty() {
+                    return Task::none();
+                }
+                // The game they all have, to change it.
+                let mut games = self.library.iter().filter(|i| paths.contains(&i.path)).map(|i| &i.game);
+                let first = games.next().cloned().unwrap_or_default();
+                let input = if kind == BulkKind::Game && games.all(|g| *g == first) { first } else { String::new() };
+                self.bulk.open(BulkEdit { kind, paths, input, add: Vec::new(), drop: Vec::new() }, self.skin);
+                return iced::widget::operation::focus(iced::widget::Id::new("bulk-input"));
+            }
+            Message::BulkInput(s) => {
+                if let Some(b) = self.bulk.as_mut() {
+                    b.input = s;
+                }
+            }
+            Message::BulkTag(tag) => {
+                if let Some(b) = self.bulk.as_mut() {
+                    let all = b.having(&tag, &self.library) == b.paths.len();
+                    b.put(&tag, !all);
+                }
+            }
+            Message::BulkAdd => {
+                if let Some(b) = self.bulk.as_mut() {
+                    b.add_typed();
+                }
+            }
+            Message::BulkClose => self.bulk.close(self.skin),
+            Message::BulkSave => {
+                let Some(mut b) = self.bulk.take(self.skin) else { return Task::none() };
+                let n = b.paths.len();
+                let (task, title) = match b.kind {
+                    BulkKind::Tags => {
+                        b.add_typed();
+                        let change = |m: &mut library::Meta| {
+                            let mut tags = library::split_tags(&m.tags);
+                            tags.retain(|t| !b.drop.iter().any(|d| d.eq_ignore_ascii_case(t)));
+                            for a in &b.add {
+                                if !tags.iter().any(|t| t.eq_ignore_ascii_case(a)) {
+                                    tags.push(a.clone());
+                                }
+                            }
+                            m.tags = tags.join(", ");
+                        };
+                        if b.add.is_empty() && b.drop.is_empty() {
+                            return Task::none();
+                        }
+                        (self.change_meta(&b.paths, change), "Tags changed")
+                    }
+                    BulkKind::Game => {
+                        let game = b.input.trim();
+                        (self.change_meta(&b.paths, |m| m.game = game.into()), if game.is_empty() { "Game removed" } else { "Game changed" })
+                    }
+                };
+                self.toast(ToastKind::Info, title, &if n == 1 { "1 capture".to_string() } else { format!("{n} captures") }, None);
+                return task;
+            }
+            Message::BulkCopy => {
+                let paths = self.targets();
+                let n = paths.len();
+                return Task::perform(blocking(move || Ok(cinder_engine::screenshot::copy_files_to_clipboard(paths))), move |r| Message::BulkCopied(n, r == Ok(true)));
+            }
+            Message::BulkCopied(n, true) => self.toast(ToastKind::Info, &format!("Copied {n} file{}", if n == 1 { "" } else { "s" }), "Paste them into a chat or a folder with Ctrl V", None),
+            Message::BulkCopied(_, false) => self.toast(ToastKind::Error, "Could not copy the files", "Drag them from their folder instead", None),
             Message::Modifiers(m) => {
                 self.mods = m;
                 if let Some(k) = self.key_capture.as_mut() {
@@ -1915,7 +2092,7 @@ impl Cinder {
                 let videos: Vec<PathBuf> = self.library.iter().filter(|i| i.is_video() && (self.marked.contains(&i.path) || (self.marked.is_empty() && self.selected.as_ref() == Some(&i.path)))).map(|i| i.path.clone()).collect();
                 // In the Library's order, so clips land on the timeline as listed.
                 let order: Vec<PathBuf> = self.visible_items().iter().map(|i| i.path.clone()).filter(|p| videos.contains(p)).collect();
-                self.marked.clear();
+                self.stop_marking();
                 return Task::batch([crate::editor::update(self, crate::editor::EdMsg::Picked(Ok(order))), self.update(Message::SelectTab(Tab::Editor))]);
             }
             Message::UndoTrash => {
@@ -2278,6 +2455,12 @@ impl Cinder {
                     self.new_folder.close(self.skin);
                     return Task::none();
                 }
+                if self.bulk.is_some() {
+                    if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+                        self.bulk.close(self.skin);
+                    }
+                    return Task::none();
+                }
                 if self.editor.save.is_some() {
                     return match key.as_ref() {
                         Key::Named(Named::Escape) => crate::editor::update(self, EdMsg::SaveClose),
@@ -2325,7 +2508,7 @@ impl Cinder {
                         (Key::Character("a"), true) => Message::MarkAll,
                         (Key::Character("f"), true) => return iced::widget::operation::focus(crate::views::SEARCH_INPUT),
                         (Key::Character("z"), true) => Message::UndoTrash,
-                        (Key::Named(Named::Escape), _) if !self.marked.is_empty() => Message::ClearMarks,
+                        (Key::Named(Named::Escape), _) if self.selecting() => Message::ClearMarks,
                         (Key::Named(Named::Escape), _) => Message::SelectItem(None),
                         (Key::Named(Named::Delete), _) => Message::BulkTrash,
                         (Key::Named(Named::F5), _) => Message::RefreshLibrary,
@@ -3273,6 +3456,8 @@ pub enum Anim {
     EditorPanel,
     /// The Editor back at adding clips, after Clear.
     EditorCleared,
+    /// Share's file for chats: asked for, being made, there.
+    ShareStep,
     /// The Save popup, another place picked.
     SavePlace,
     SettingsPage,

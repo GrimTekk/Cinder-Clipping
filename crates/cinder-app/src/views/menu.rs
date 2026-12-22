@@ -7,7 +7,7 @@
 //! pressing Escape, switching tabs or resizing the window closes it.
 
 use super::{icon, El};
-use crate::app::{Cinder, Message};
+use crate::app::{BulkKind, Cinder, Message};
 use crate::editor::EdMsg;
 use crate::icons::Icon;
 use crate::style::Type;
@@ -82,19 +82,30 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
             let n = app.marked.len();
             let marked: Vec<_> = app.library.iter().filter(|i| app.marked.contains(&i.path)).collect();
             let all_starred = marked.iter().all(|i| i.starred);
+            let paths: Vec<PathBuf> = app.marked.iter().cloned().collect();
+            let bytes = marked.iter().map(|i| i.bytes).sum();
             let mut v = vec![
-                Entry::Header(format!("{n} selected")),
-                item(Icon::Star, if all_starred { "Remove stars" } else { "Star all" }, Message::BulkStar(!all_starred)),
-                item(Icon::Folder, "Take out of folders", Message::BulkFolder(None)),
+                Entry::Header(format!("{n} selected · {}", crate::library::human_bytes(bytes))),
+                item(Icon::Tag, "Change tags…", Message::BulkOpen(BulkKind::Tags, paths.clone())),
+                item(Icon::Gamepad2, "Set the game…", Message::BulkOpen(BulkKind::Game, paths)),
+                item(Icon::Star, if all_starred { "Remove from Favourites" } else { "Add to Favourites" }, Message::BulkStar(!all_starred)),
             ];
-            for f in app.folders.iter().take(6) {
+            if marked.iter().any(|i| i.is_video()) {
+                v.push(item(Icon::Film, "Add to the Editor", Message::BulkToEditor));
+            }
+            v.push(item(Icon::CopyPlus, format!("Copy {n} files"), Message::BulkCopy));
+            v.push(Entry::Separator);
+            for f in app.folders.iter().filter(|f| !marked.iter().all(|i| i.folder.as_ref() == Some(f))).take(5) {
                 v.push(item(Icon::Folder, format!("Move to {f}"), Message::BulkFolder(Some(f.clone()))));
             }
-            if marked.iter().any(|i| i.is_video()) {
-                v.push(item(Icon::Film, "Add to Editor", Message::BulkToEditor));
+            if marked.iter().any(|i| i.folder.is_some()) {
+                v.push(item(Icon::Folder, "Take out of folders", Message::BulkFolder(None)));
             }
-            v.push(Entry::Separator);
-            v.push(keyed(Icon::X, "Clear selection", "Esc", Some(Message::ClearMarks)));
+            if !matches!(v.last(), Some(Entry::Separator)) {
+                v.push(Entry::Separator);
+            }
+            v.push(keyed(Icon::CircleCheck, "Select all", "Ctrl A", Some(Message::MarkAll)));
+            v.push(keyed(Icon::X, "Stop selecting", "Esc", Some(Message::ClearMarks)));
             v.push(Entry::Separator);
             v.push(danger(Icon::Trash2, format!("Move {n} to trash"), "Del", Message::BulkTrash));
             v
@@ -113,6 +124,10 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
             }
             v.push(item(Icon::Pencil, "Rename…", Message::StartRename(path.clone())));
             v.push(item(Icon::Star, if it.starred { "Remove from Favourites" } else { "Add to Favourites" }, Message::ToggleStar(path.clone())));
+            v.push(item(Icon::Tag, "Change tags…", Message::BulkOpen(BulkKind::Tags, vec![path.clone()])));
+            if app.tab.is_library() {
+                v.push(keyed(Icon::CircleCheck, if app.marked.contains(path) { "Deselect" } else { "Select" }, "Ctrl click", Some(Message::Mark(path.clone()))));
+            }
             v.push(Entry::Separator);
             v.push(item(Icon::FolderOpen, "Show in folder", Message::Reveal(path.clone())));
             v.push(item(Icon::CopyPlus, "Copy file path", Message::CopyPath(path.clone())));

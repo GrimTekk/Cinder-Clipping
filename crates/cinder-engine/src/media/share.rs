@@ -44,9 +44,13 @@ impl Quality {
 /// Room kept for the MP4's own bookkeeping.
 const OVERHEAD: f64 = 0.96;
 /// Bits per pixel per frame H.264 needs for clean game footage, and the
-/// least that is still watchable.
-const CLEAN_BPP: f64 = 0.075;
-const LOW_BPP: f64 = 0.04;
+/// least that is still watchable. At 60 fps a frame has less new in it.
+fn clean_bpp(fps: u32) -> f64 {
+    if fps > 30 { 0.055 } else { 0.075 }
+}
+fn low_bpp(fps: u32) -> f64 {
+    if fps > 30 { 0.032 } else { 0.04 }
+}
 
 /// The size and frame rate a `duration`-second copy of a `src_h` p,
 /// `src_fps` fps clip gets under `max_bytes`.
@@ -56,20 +60,16 @@ pub fn plan(duration: f64, src_h: u32, src_fps: f64, max_bytes: u64) -> Fit {
     let audio_kbps = if total_kbps < 900.0 { 64 } else { 128 };
     let video_kbps = (total_kbps - audio_kbps as f64).max(48.0);
     let src_fps = if src_fps > 1.0 { src_fps } else { 60.0 };
-    let ladder = [(1080, 60), (1080, 30), (720, 60), (720, 30), (480, 30), (360, 30)];
-    let options: Vec<(u32, u32)> = ladder.into_iter().filter(|&(h, f)| h <= src_h.max(360) && f as f64 <= src_fps + 1.0).collect();
+    // Games are watched for their motion: a smaller picture at 60 fps before
+    // a larger one at 30.
+    let options = |fps: u32| [1080, 900, 720, 540, 480, 360].into_iter().filter(move |&h| h <= src_h.max(360) && fps as f64 <= src_fps + 1.0 && (fps == 30 || h >= 480)).map(move |h| (h, fps));
     let bpp = |h: u32, f: u32| video_kbps * 1000.0 / ((h as f64 * 16.0 / 9.0) * h as f64 * f as f64);
-    let pick = options.iter().copied().find(|&(h, f)| bpp(h, f) >= CLEAN_BPP).or_else(|| options.iter().copied().find(|&(h, f)| bpp(h, f) >= LOW_BPP));
+    let largest = options(60).chain(options(30)).next();
+    let pick = [60, 30].into_iter().find_map(|f| options(f).find(|&(h, f)| bpp(h, f) >= clean_bpp(f)).or_else(|| options(f).find(|&(h, f)| bpp(h, f) >= low_bpp(f))));
     let (height, fps, quality) = match pick {
-        Some((h, f)) => {
-            let b = bpp(h, f);
-            let first = options.first() == Some(&(h, f));
-            (h, f, if b >= CLEAN_BPP && first { Quality::Great } else if b >= CLEAN_BPP { Quality::Good } else { Quality::Low })
-        }
-        None => {
-            let (h, f) = options.last().copied().unwrap_or((360, 30));
-            (h, f, Quality::Poor)
-        }
+        Some((h, f)) if bpp(h, f) < clean_bpp(f) => (h, f, Quality::Low),
+        Some((h, f)) => (h, f, if largest == pick { Quality::Great } else { Quality::Good }),
+        None => (360, 30, Quality::Poor),
     };
     Fit { height, fps, video_kbps: video_kbps as u32, audio_kbps, quality }
 }
@@ -467,6 +467,10 @@ mod tests {
         assert!(b.height <= 720, "{b:?}");
         let c = plan(300.0, 1440, 60.0, 10 * MB);
         assert_eq!(c.quality, Quality::Poor);
+        // Half a minute keeps its 60 fps, and so does a longer one.
+        let e = plan(31.0, 1440, 120.0, 20 * MB);
+        assert_eq!((e.height, e.fps, e.quality), (900, 60, Quality::Good), "{e:?}");
+        assert_eq!(plan(120.0, 1440, 120.0, 20 * MB).fps, 60);
         // Never bigger or faster than the source.
         let d = plan(5.0, 720, 30.0, 500 * MB);
         assert_eq!((d.height, d.fps), (720, 30));
