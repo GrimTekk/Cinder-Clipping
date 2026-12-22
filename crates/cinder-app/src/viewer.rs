@@ -552,6 +552,10 @@ fn begin_share(app: &mut Cinder) -> Task<Message> {
     let window = app.window;
     let Some(v) = app.viewer.as_mut() else { return Task::none() };
     v.drop_copy();
+    // A link is one click away now. (Not from tests: it is a real one.)
+    if !cfg!(test) {
+        cinder_engine::link::warm();
+    }
     static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = COPIES.fetch_add(1, Ordering::Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -955,7 +959,7 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
             v.renew_asked = false;
             let (path, tracks) = (v.path.clone(), v.picked_tracks());
             let stop = crate::links::drop_link(app, &path);
-            // (In turn: the tunnel closes with the last link.)
+            // (In turn: the new one takes the old one's place.)
             return stop.chain(Task::done(Message::Link(crate::links::LinkMsg::Make(path, tracks))));
         }
         ViewMsg::DragReady(ok, picture) => {

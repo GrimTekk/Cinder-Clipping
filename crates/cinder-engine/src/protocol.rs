@@ -172,6 +172,12 @@ pub enum Event {
     Levels(TrackLevels),
     /// The apps playing sound changed.
     Playing(Vec<PlayingApp>),
+    /// A clip is being written to `path`. [`Event::ClipSaved`] or
+    /// [`Event::ClipFailed`] follows.
+    ClipSaving { path: PathBuf },
+    ClipFailed { path: PathBuf, error: String },
+    /// A copy of a clip in another format was made beside it.
+    CopyMade { path: PathBuf },
     ClipSaved {
         path: PathBuf,
         duration: Duration,

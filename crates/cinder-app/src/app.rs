@@ -294,6 +294,10 @@ pub struct Toast {
     pub path: Option<PathBuf>,
     /// Offers to put back what was just moved to the trash.
     pub undo: bool,
+    /// The file being saved, until it is: then it says so in its place.
+    pub busy: Option<PathBuf>,
+    /// When that happened, for its buttons to unfold.
+    pub settled: Option<Instant>,
     pub born: Instant,
     pub visible: Animation<bool>,
 }
@@ -302,6 +306,9 @@ impl Toast {
     const LIFETIME: Duration = Duration::from_millis(3500);
     /// Errors stay long enough to read what to do about them.
     pub fn lifetime(&self) -> Duration {
+        if self.busy.is_some() {
+            return Duration::from_secs(120);
+        }
         if self.undo {
             return Duration::from_secs(8);
         }
@@ -695,6 +702,8 @@ pub struct Cinder {
     pub folder_looks: HashMap<String, library::FolderLook>,
     pub thumbs: HashMap<PathBuf, iced::widget::image::Handle>,
     thumbs_pending: HashSet<PathBuf>,
+    /// Captures that are new in the list, and when each starts to show.
+    arriving: HashMap<PathBuf, Instant>,
     /// Sharp stills, for the pictures on screen.
     pub stills: crate::pictures::Stills,
     /// The clip playing under the pointer.
@@ -804,6 +813,7 @@ impl Cinder {
             folder_looks: HashMap::new(),
             thumbs: HashMap::new(),
             thumbs_pending: HashSet::new(),
+            arriving: HashMap::new(),
             stills: Default::default(),
             hover: Default::default(),
             probes_pending: HashSet::new(),
@@ -880,11 +890,25 @@ impl Cinder {
         let now = Instant::now();
         // Ease in and out the same way, so leaving is as smooth as arriving.
         let visible = Animation::new(false).duration(self.skin.ms(260)).easing(Easing::EaseInOutCubic).go(true, now);
-        self.toasts.push(Toast { id: self.next_toast, kind, title, body, path, undo: false, born: now, visible });
+        self.toasts.push(Toast { id: self.next_toast, kind, title, body, path, undo: false, busy: None, settled: None, born: now, visible });
         // Keep at most four on screen.
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
+    }
+
+    /// `file` is saved, or isn't: the notice that it was being saved says
+    /// how it went, or a new one does.
+    fn settle_toast(&mut self, file: &std::path::Path, kind: ToastKind, title: &str, body: &str, open: Option<PathBuf>) {
+        let now = Instant::now();
+        let Some(i) = self.toasts.iter().position(|t| t.busy.as_deref() == Some(file) && t.visible.value()) else {
+            self.toasts.retain(|t| t.busy.as_deref() != Some(file));
+            return self.toast(kind, title, body, open);
+        };
+        let (title, body) = if kind == ToastKind::Error { crate::advice::explain(title, body) } else { (title.into(), body.into()) };
+        let t = &mut self.toasts[i];
+        (t.kind, t.title, t.body, t.path) = (kind, title, body, open);
+        (t.busy, t.settled, t.born) = (None, Some(now), now);
     }
 
     fn send(&self, cmd: Command) {
@@ -1173,6 +1197,7 @@ impl Cinder {
     /// Whether a popup, menu or dialog is coming or going.
     fn layers_moving(&self, now: Instant) -> bool {
         self.menu.is_animating(now)
+            || !self.arriving.is_empty()
             || self.hover.is_animating()
             || self.stills.is_animating(now)
             || self.choices.is_animating(now)
@@ -1191,6 +1216,7 @@ impl Cinder {
     fn sweep_layers(&mut self) {
         let now = self.now;
         self.hover.sweep(now);
+        self.arriving.retain(|_, at| now < *at + ARRIVE);
         self.menu.sweep(now);
         self.choices.sweep(now);
         self.app_picker.sweep(now);
@@ -1449,6 +1475,12 @@ impl Cinder {
             }
             Message::LibraryLoaded(res) => match res {
                 Ok(snap) => {
+                    // One or two new ones come in softly, with their picture.
+                    let new: Vec<PathBuf> = snap.items.iter().filter(|n| !self.library.iter().any(|i| i.path == n.path)).take(4).map(|i| i.path.clone()).collect();
+                    if !self.library.is_empty() && new.len() < 4 && self.skin.motion > 0.0 {
+                        let at = Instant::now() + ARRIVE_WAIT;
+                        self.arriving.extend(new.into_iter().map(|p| (p, at)));
+                    }
                     self.library = snap.items;
                     self.library.retain(|i| !self.trashing.contains(&i.path));
                     self.folders = snap.folders;
@@ -1941,6 +1973,9 @@ impl Cinder {
             Message::Pic(m) => return crate::pictures::update(self, m),
             Message::ThumbReady(path, handle) => {
                 self.thumbs_pending.remove(&path);
+                if let Some(t) = self.arriving.get_mut(&path) {
+                    *t = (*t).min(Instant::now());
+                }
                 if let Some(h) = handle {
                     self.thumbs.insert(path, h);
                 }
@@ -2625,20 +2660,18 @@ impl Cinder {
         Task::none()
     }
 
-    /// Remember which game a new capture came from.
+    /// Put a new capture in the Library at once, with the game it came from;
+    /// then look at the folders and the storage rules, which takes longer.
     fn index_capture(&self, path: PathBuf, game: Option<String>) -> Task<Message> {
-        let Some(game) = game else {
-            return Task::none();
-        };
         let config = self.config.clone();
-        self.library_op(move |db| {
-            // The file may not be indexed yet: index first, then tag.
-            library::sync(db, &config).map_err(|e| e.to_string())?;
-            library::set_game_if_empty(db, &path, &game).map_err(|e| e.to_string())?;
-            // Each game gets a folder of its own, made the first time.
-            library::add_folder(db, &game).map_err(|e| e.to_string())?;
-            library::set_folder(db, &path, Some(&game)).map_err(|e| e.to_string())?;
-            Ok(())
+        self.library_op(move |db| library::add_capture(db, &config, &path, game.as_deref()).map_err(|e| e.to_string())).chain(self.refresh_library())
+    }
+
+    /// How far a capture new in the list has come in, 0 to 1.
+    pub fn arrived(&self, path: &std::path::Path) -> f32 {
+        self.arriving.get(path).map_or(1.0, |at| {
+            let x = (self.now.saturating_duration_since(*at).as_secs_f32() / ARRIVE.as_secs_f32()).min(1.0);
+            1.0 - (1.0 - x).powi(3)
         })
     }
 
@@ -2740,6 +2773,23 @@ impl Cinder {
                 }
             }
             Event::Playing(apps) => self.playing = apps,
+            Event::ClipSaving { path } => {
+                self.toast(ToastKind::Clip, "Saving clip…", "Writing it to your Library", None);
+                if let Some(t) = self.toasts.last_mut().filter(|_| self.window.is_some()) {
+                    t.busy = Some(path.clone());
+                }
+                if self.notify_saves() {
+                    crate::notify::saving(path);
+                }
+            }
+            Event::ClipFailed { path, error } => {
+                if self.notify_saves() {
+                    let (title, body) = crate::advice::explain(crate::advice::VAGUE, &error);
+                    crate::notify::send_for(&path, title, body, crate::notify::About::Nothing);
+                }
+                self.settle_toast(&path, ToastKind::Error, crate::advice::VAGUE, &error, None);
+            }
+            Event::CopyMade { .. } => return self.refresh_library(),
             Event::ClipSaved { path, duration, bytes, game, buffer_cleared, started } => {
                 self.save_keys(&path, started, duration);
                 let mut body = format!("{:.0}s, {}", duration.as_secs_f32(), library::human_bytes(bytes));
@@ -2749,15 +2799,15 @@ impl Cinder {
                 if buffer_cleared {
                     body.push_str(" · buffer cleared");
                 }
-                self.toast(ToastKind::Clip, "Clip saved", &body, Some(path.clone()));
+                self.settle_toast(&path, ToastKind::Clip, "Clip saved", &body, Some(path.clone()));
                 if self.config.feedback.sound {
                     self.play_cue(cinder_engine::media::preview_audio::Cue::Saved);
                 }
                 if self.notify_saves() {
                     let about = crate::notify::About::Clip { path: path.clone(), limit: self.config.storage.share_limit_bytes() };
-                    crate::notify::send("Clip saved".into(), format!("{}\n{body}", library::file_name(&path)), about);
+                    crate::notify::send_for(&path, "Clip saved".into(), format!("{}\n{body}", library::file_name(&path)), about);
                 }
-                return Task::batch([self.index_capture(path, game), self.refresh_library()]);
+                return self.index_capture(path, game);
             }
             Event::Preview(frame) => {
                 if self.preview_sent.is_some() {
@@ -2773,7 +2823,7 @@ impl Cinder {
                 if self.notify_saves() {
                     crate::notify::send(title.into(), format!("{}\n{body}", library::file_name(&path)), crate::notify::About::Recording(path.clone()));
                 }
-                return Task::batch([self.index_capture(path, game), self.refresh_library()]);
+                return self.index_capture(path, game);
             }
             Event::Recovered { path, duration, session, clip, game, .. } => {
                 let what = if clip { "clip" } else if session { "session" } else { "recording" };
@@ -2782,7 +2832,7 @@ impl Cinder {
                 self.toast(ToastKind::Recording, &title, &body, Some(path.clone()));
                 // Shown even with save notifications off: it's news.
                 crate::notify::send(title, format!("{}\n{body}", library::file_name(&path)), crate::notify::About::Recording(path.clone()));
-                return Task::batch([self.index_capture(path, game), self.refresh_library()]);
+                return self.index_capture(path, game);
             }
             Event::ScreenshotSaved { path, copied_to_clipboard } => {
                 let body = if copied_to_clipboard { "Copied to clipboard" } else { "Saved" };
@@ -3190,6 +3240,10 @@ pub struct LibrarySnapshot {
 fn snap_contains(items: &[LibraryItem], p: &std::path::Path) -> bool {
     items.iter().any(|i| i.path == p)
 }
+
+/// A new capture waits this long for its picture, then fades in without.
+const ARRIVE_WAIT: Duration = Duration::from_millis(500);
+const ARRIVE: Duration = Duration::from_millis(280);
 
 /// Limits background thumbnail and probe work to two files at a time.
 static WORK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);

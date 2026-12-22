@@ -268,10 +268,12 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for Reveal<'a, Message> {
             let child = |renderer: &mut Renderer| self.content.as_widget().draw(&tree.children[0], renderer, theme, &style, layout, cursor, viewport);
             if content >= 1.0 {
                 child(renderer);
-            } else if content > 0.0 {
-                renderer.with_layer(bounds, child);
+            } else if content > 0.0
+                && let Some(seen) = bounds.intersection(viewport)
+            {
+                renderer.with_layer(seen, child);
                 // A layer of its own: over the text and pictures too.
-                renderer.with_layer(bounds, |renderer| {
+                renderer.with_layer(seen, |renderer| {
                     // (Inside the panel's border, which is there already.)
                     let inset = self.panel.map_or(0.0, |p| p.border.width);
                     renderer.fill_quad(

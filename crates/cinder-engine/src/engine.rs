@@ -1227,12 +1227,16 @@ impl Engine {
             self.emit(Event::Error("Capture is still starting; try again in a moment.".into()));
             return;
         };
+        let (container, ext) = self.container();
+        let path = self.output_path(CaptureKind::Clip, ext);
+        // First of all: whoever pressed the key wants to know it worked.
+        self.emit(Event::ClipSaving { path: path.clone() });
         let cap = &self.config.capture;
         let secs = secs.map(|s| s.clamp(1, cap.replay_seconds.max(1))).unwrap_or_else(|| cap.clip_length());
         let packets = self.ring.snapshot(secs as i64 * 1_000_000);
         let (start, end) = match (packets.first(), packets.last()) {
             (Some(a), Some(b)) => (a.pts_us, b.pts_us),
-            _ => return,
+            _ => return self.emit(Event::ClipFailed { path, error: "Nothing has been captured yet; try again in a moment.".into() }),
         };
         let duration = Duration::from_micros((end - start).max(0) as u64);
         let started = self.epoch_wall + Duration::from_micros(start.max(0) as u64);
@@ -1242,8 +1246,6 @@ impl Engine {
             self.ring.clear();
         }
         let game = self.game.clone();
-        let (container, ext) = self.container();
-        let path = self.output_path(CaptureKind::Clip, ext);
         let events = self.events.clone();
         let convert = self.config.capture.auto_convert_mp4 && container == Container::Mkv;
         let audio_offset = self.config.audio.sync_offset_us();
@@ -1257,14 +1259,16 @@ impl Engine {
                 Ok(()) => {
                     ticket.done();
                     let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    if convert {
-                        let _ = mux::remux(&path, &path.with_extension("mp4"), Container::Mp4);
+                    let _ = events.send(Event::ClipSaved { path: path.clone(), duration, bytes, game, buffer_cleared, started });
+                    // After the clip itself is there to use.
+                    let copy = path.with_extension("mp4");
+                    if convert && mux::remux(&path, &copy, Container::Mp4).is_ok() {
+                        let _ = events.send(Event::CopyMade { path: copy });
                     }
-                    let _ = events.send(Event::ClipSaved { path, duration, bytes, game, buffer_cleared, started });
                 }
                 Err(e) => {
                     ticket.done();
-                    let _ = events.send(Event::Error(format!("Could not save the clip: {e}")));
+                    let _ = events.send(Event::ClipFailed { path, error: format!("Could not save the clip: {e}") });
                 }
             }
         });

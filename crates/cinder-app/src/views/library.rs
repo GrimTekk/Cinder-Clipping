@@ -367,7 +367,8 @@ fn card<'a>(app: &'a Cinder, item: &'a LibraryItem, thumb_h: f32) -> El<'a> {
         .width(Length::Fill)
         .speed(skin.motion)
         .style(skin.tile_i());
-    container(with_menu(tile, MenuTarget::LibraryItem(item.path.clone()))).width(Length::FillPortion(1)).into()
+    let tile = with_menu(tile, MenuTarget::LibraryItem(item.path.clone()));
+    container(crate::transitions::reveal(tile, app.arrived(&item.path), 0.0, skin.bg)).width(Length::FillPortion(1)).into()
 }
 
 /// The tick on a selected capture.

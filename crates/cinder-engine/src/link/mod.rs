@@ -1,7 +1,9 @@
 //! Public links to clips. A small web server that only this PC can reach
 //! ([`server`]) is put on the internet by `cloudflared`'s free quick tunnel
 //! ([`tunnel`]). Links work while Cinder runs, or until they are stopped:
-//! nothing is uploaded, and the tunnel exists only while a link does.
+//! nothing is uploaded. The tunnel is opened as soon as a link looks likely
+//! ([`warm`]), as that takes the longest, and closes a few minutes after
+//! nothing is shared any more. Until something is, it leads to "not found".
 //!
 //! `cloudflared` is the user's to install; Cinder never downloads it.
 
@@ -14,6 +16,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tunnel::Tunnel;
 
 /// What is happening while a link is made.
@@ -39,7 +42,12 @@ struct Live {
     tunnel: Tunnel,
     /// Token of each clip shared.
     links: HashMap<PathBuf, String>,
+    /// Since when nothing has been shared.
+    idle: Option<Instant>,
 }
+
+/// How long the tunnel stays open for the next link when it has none.
+const KEEP: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(4 * 60) };
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 /// Held while a tunnel is being opened, so two links share one.
@@ -76,25 +84,118 @@ fn all_copies() -> PathBuf {
     cinder_core::Config::cache_dir().join("links")
 }
 
-/// Put a clip on a public link and return its address. Blocking.
-pub fn create(req: &Request, cancel: &AtomicBool, mut stage: impl FnMut(Stage)) -> Result<String, String> {
-    let program = cloudflared().ok_or("cloudflared isn't installed.")?;
-    let (video, thumb, info) = playable(req, cancel, |p| stage(Stage::Video(p)))?;
-    stage(Stage::Tunnel);
+/// Open the server and the tunnel to it, or keep those there are. Blocking.
+fn ensure_open(program: &Path) -> Result<(), String> {
     let _opening = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+    if live().as_ref().is_some_and(|l| !l.tunnel.ended()) {
+        return Ok(());
+    }
+    let server = Server::start().map_err(|e| format!("The local server couldn't start: {e}"))?;
+    // (The tests' stand-in has no address to be published.)
+    let open = if cfg!(test) { Tunnel::open_unchecked } else { Tunnel::open };
+    let tunnel = open(program, server.port(), &CLOSED, tunnel_ended)?;
+    server.set_base(Some(tunnel.url.clone()));
+    let new = Live { server, tunnel, links: HashMap::new(), idle: Some(Instant::now()) };
+    let mut guard = live();
+    // Checked under the lock `close_all` and `tunnel_ended` take.
+    if CLOSED.load(Ordering::SeqCst) || new.tunnel.ended() {
+        drop(guard);
+        return Err("The tunnel closed again. Try once more.".into());
+    }
+    let old = guard.replace(new);
+    drop(guard);
+    drop(old);
+    close_when_idle();
+    Ok(())
+}
+
+/// Get the tunnel ready in the background: a link may be wanted soon. Says
+/// nothing if it can't; making the link will.
+pub fn warm() {
+    /// When it last failed: not tried again at once.
+    static FAILED: Mutex<Option<Instant>> = Mutex::new(None);
+    let failed = || FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    if CLOSED.load(Ordering::SeqCst) || failed().is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        return;
+    }
+    if let Some(l) = live().as_mut() {
+        // Open already: a while longer.
+        l.idle = l.idle.map(|_| Instant::now());
+        return;
+    }
+    let Some(program) = cloudflared() else { return };
+    let _ = std::thread::Builder::new().name("cinder-link-warm".into()).spawn(move || {
+        let res = ensure_open(&program);
+        *FAILED.lock().unwrap_or_else(|e| e.into_inner()) = res.as_ref().err().map(|_| Instant::now());
+        if let Err(e) = res {
+            tracing::info!("no tunnel ready ahead of a link: {e}");
+        }
+    });
+}
+
+/// Close the tunnel once it has gone unused for [`KEEP`].
+fn close_when_idle() {
+    /// Changed only while `LIVE` is held, except on the way in.
+    static WATCHING: AtomicBool = AtomicBool::new(false);
+    if WATCHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let watch = || {
+        loop {
+            let mut guard = live();
+            let left = guard.as_ref().and_then(|l| l.idle).map(|t| KEEP.saturating_sub(t.elapsed()));
+            match left {
+                Some(left) if !left.is_zero() => {
+                    drop(guard);
+                    std::thread::sleep(left);
+                }
+                left => {
+                    WATCHING.store(false, Ordering::SeqCst);
+                    let unused = if left.is_some() { guard.take() } else { None };
+                    drop(guard);
+                    drop(unused);
+                    return;
+                }
+            }
+        }
+    };
+    if std::thread::Builder::new().name("cinder-link-idle".into()).spawn(watch).is_err() {
+        WATCHING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Put a clip on a public link and return its address. Blocking.
+pub fn create(req: &Request, cancel: &AtomicBool, stage: impl FnMut(Stage)) -> Result<String, String> {
+    create_with(cloudflared().ok_or("cloudflared isn't installed.")?, req, cancel, stage)
+}
+
+fn create_with(program: PathBuf, req: &Request, cancel: &AtomicBool, mut stage: impl FnMut(Stage)) -> Result<String, String> {
+    // The tunnel opens while the video is got ready.
+    let program2 = program.clone();
+    let opening = std::thread::Builder::new().name("cinder-link-open".into()).spawn(move || ensure_open(&program2)).map_err(|e| e.to_string())?;
+    let (video, thumb, info) = playable(req, cancel, |p| stage(Stage::Video(p)))?;
+    if !opening.is_finished() {
+        stage(Stage::Tunnel);
+    }
+    while !opening.is_finished() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    opening.join().unwrap_or_else(|_| Err("The tunnel couldn't open. Try again.".into()))?;
+    // A long video outlasts a tunnel that nothing uses.
     if live().is_none() {
-        let server = Server::start().map_err(|e| format!("The local server couldn't start: {e}"))?;
-        let tunnel = Tunnel::open(&program, server.port(), cancel, tunnel_ended)?;
-        server.set_base(Some(tunnel.url.clone()));
-        *live() = Some(Live { server, tunnel, links: HashMap::new() });
+        stage(Stage::Tunnel);
+        ensure_open(&program)?;
     }
     let mut guard = live();
     let l = guard.as_mut().ok_or("The tunnel closed again. Try once more.")?;
     // Checked under the lock `close_all` and `tunnel_ended` take.
     if CLOSED.load(Ordering::SeqCst) || cancel.load(Ordering::Relaxed) || l.tunnel.ended() {
-        let unused = if l.links.is_empty() || l.tunnel.ended() { guard.take() } else { None };
+        let dead = if l.tunnel.ended() { guard.take() } else { None };
         drop(guard);
-        drop(unused);
+        drop(dead);
         return Err(if cancel.load(Ordering::Relaxed) { "Cancelled".into() } else { "The tunnel closed again. Try once more.".to_string() });
     }
     let item = Item { video, thumb, title: req.title.clone(), width: info.width, height: info.height, duration: info.duration, source: req.clip.clone() };
@@ -105,6 +206,7 @@ pub fn create(req: &Request, cancel: &AtomicBool, mut stage: impl FnMut(Stage)) 
     let token = l.server.share(item).map_err(|e| e.to_string())?;
     let url = format!("{}/c/{token}", l.tunnel.url);
     l.links.insert(req.clip.clone(), token);
+    l.idle = None;
     Ok(url)
 }
 
@@ -124,7 +226,7 @@ pub fn is_live(url: &str) -> bool {
 }
 
 /// Stop one link, by its address: a newer link to the same clip stays. The
-/// tunnel closes with the last one.
+/// tunnel stays a few minutes after the last one, leading nowhere.
 pub fn stop(url: &str) {
     let mut guard = live();
     let Some(l) = guard.as_mut() else { return };
@@ -133,10 +235,11 @@ pub fn stop(url: &str) {
         l.links.retain(|_, t| t != token);
         l.server.revoke(token);
     }
-    let unused = if l.links.is_empty() { guard.take() } else { None };
-    drop(guard);
-    // Ends transfers and the tunnel; not under the lock, as it takes a moment.
-    drop(unused);
+    if l.links.is_empty() && l.idle.is_none() {
+        l.idle = Some(Instant::now());
+        drop(guard);
+        close_when_idle();
+    }
 }
 
 /// Stop every link for good: Cinder is quitting.
@@ -241,7 +344,7 @@ mod tests {
             share::web_copy(&clip, &out, &info, None, &AtomicBool::new(false), |_| {}).unwrap();
             assert!(share::plays_in_browsers(&out, &thumbs::info(&out).unwrap()));
             let token = server.share(Item { video: out, thumb: None, title: "x".into(), width: 1, height: 1, duration: 1.0, source: clip.clone() }).unwrap();
-            *live() = Some(Live { server, tunnel, links: HashMap::from([(clip.clone(), token.clone())]) });
+            *live() = Some(Live { server, tunnel, links: HashMap::from([(clip.clone(), token.clone())]), idle: None });
             (port, token, pid)
         };
         let url = |token: &str| format!("https://made-up-words-here.trycloudflare.com/c/{token}");
@@ -262,7 +365,13 @@ mod tests {
         assert!(running(pid) && is_live(&url(&token)), "only the link named is stopped");
         stop(&url(&token));
         assert!(!is_live(&url(&token)));
-        assert!(!running(pid), "the tunnel closes with the last link");
+        assert_eq!(get(port, &token).unwrap(), "HTTP/1.1 404", "at once");
+        assert!(running(pid), "ready for the next link");
+        let t = Instant::now();
+        while running(pid) && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!running(pid) && live().is_none() && t.elapsed() >= KEEP / 2, "and closed when none comes");
         assert_eq!(get(port, &token), None);
         assert!(lost.try_recv().is_err(), "stopping is not losing");
 
@@ -271,6 +380,32 @@ mod tests {
         assert_eq!(lost.blocking_recv(), Some(()));
         assert!(live().is_none());
         assert_eq!(get(port, &token), None);
+
+        // The real thing, with a tunnel that takes a second: the video is
+        // got ready meanwhile, and the next link doesn't wait for one.
+        let slow = dir.join("bin/slow");
+        std::fs::write(&slow, std::fs::read_to_string(&fake).unwrap().replace("#!/bin/sh\n", "#!/bin/sh\nsleep 1\n")).unwrap();
+        std::fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let req = Request { clip: clip.clone(), title: "x".into(), audio: None };
+        let make = || {
+            let (t, mut stages) = (Instant::now(), Vec::new());
+            let url = create_with(slow.clone(), &req, &AtomicBool::new(false), |s| stages.push((s, t.elapsed()))).unwrap();
+            (url, t.elapsed(), stages)
+        };
+        let (first, took, stages) = make();
+        println!("first link in {took:?}: {stages:?}");
+        assert!(is_live(&first) && took >= Duration::from_secs(1));
+        let video_done = stages.iter().find(|(s, _)| *s == Stage::Tunnel).expect("the tunnel was last").1;
+        assert!(took < video_done + Duration::from_millis(1000), "opened alongside, not after");
+        stop(&first);
+        assert!(!is_live(&first));
+        let (second, took, stages) = make();
+        println!("second link in {took:?}: {stages:?}");
+        assert!(second != first && !is_live(&first) && is_live(&second) && !stages.iter().any(|(s, _)| *s == Stage::Tunnel));
+        // In use, it stays however long.
+        std::thread::sleep(KEEP * 2);
+        assert!(is_live(&second));
+        drop(live().take());
 
         // Deleting the clip takes its link's copy offline too.
         let (port, token, _) = open();

@@ -56,11 +56,52 @@ impl About {
 /// Show a notification and return at once. Failures are logged, never
 /// shown: a desktop without a notification daemon just doesn't get them.
 pub fn send(title: String, body: String, about: About) {
+    spawn(title, body, about, None);
+}
+
+fn spawn(title: String, body: String, about: About, instead: Option<Pending>) {
     cinder_engine::dbus::spawn_detached(async move {
-        if let Err(e) = show(&title, &body, about).await {
+        if let Err(e) = show(&title, &body, about, instead).await {
             tracing::info!("desktop notification not shown: {e}");
         }
     });
+}
+
+/// The number of a notification on its way to the screen.
+type Pending = tokio::sync::oneshot::Receiver<u32>;
+
+/// "Saving" notifications of files still being saved.
+static SAVING: Mutex<Vec<(PathBuf, Pending)>> = Mutex::new(Vec::new());
+
+/// Say at once that a clip is being saved. [`send_for`] then says how it
+/// went, in the same notification.
+pub fn saving(path: PathBuf) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+        saving.retain(|(p, _)| *p != path);
+        saving.push((path, rx));
+    }
+    cinder_engine::dbus::spawn_detached(async move {
+        let shown = async {
+            let conn = connection().await?;
+            let proxy = zbus::Proxy::new(&conn, DEST, PATH, DEST).await?;
+            notify(&proxy, 0, "Saving clip…", "", vec![], None, 8000).await
+        };
+        match shown.await {
+            Ok(id) => _ = tx.send(id),
+            Err(e) => tracing::info!("desktop notification not shown: {e}"),
+        }
+    });
+}
+
+/// [`send`], in the place of the one that said `path` was being saved.
+pub fn send_for(path: &Path, title: String, body: String, about: About) {
+    let instead = {
+        let mut saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+        saving.iter().position(|(p, _)| p == path).map(|i| saving.remove(i).1)
+    };
+    spawn(title, body, about, instead);
 }
 
 /// Where button presses that need the app go, while it runs.
@@ -111,7 +152,7 @@ async fn still_of(path: &Path) -> Option<String> {
     Some(crate::library::file_uri(&file))
 }
 
-async fn show(title: &str, body: &str, about: About) -> zbus::Result<()> {
+async fn show(title: &str, body: &str, about: About, instead: Option<Pending>) -> zbus::Result<()> {
     let conn = connection().await?;
     let proxy = zbus::Proxy::new(&conn, DEST, PATH, DEST).await?;
     let mut invoked = proxy.receive_signal("ActionInvoked").await?;
@@ -119,7 +160,11 @@ async fn show(title: &str, body: &str, about: About) -> zbus::Result<()> {
         Some(p) => still_of(p).await,
         None => None,
     };
-    let id = notify(&proxy, 0, title, body, about.actions(), still.as_deref(), 8000).await?;
+    let instead = match instead {
+        Some(p) => tokio::time::timeout(Duration::from_secs(1), p).await.ok().and_then(Result::ok).unwrap_or(0),
+        None => 0,
+    };
+    let id = notify(&proxy, instead, title, body, about.actions(), still.as_deref(), 8000).await?;
     let Some(path) = about.path().map(Path::to_path_buf) else { return Ok(()) };
     let wait = async {
         while let Some(msg) = invoked.next().await {
@@ -243,15 +288,22 @@ mod tests {
             let Some(Message::PlayFromNotification(p)) = app.recv().await else { panic!("not Play") };
             assert_eq!(p, clip);
 
-            send("Clip saved".into(), "x".into(), About::Clip { path: clip.clone(), limit: 1024 * 1024 });
-            wait(2).await;
-            press(2, "discord").await;
-            let making = wait(3).await;
-            assert_eq!((making.0, making.1.as_str()), (2, "Making a copy for Discord"));
+            // Said at once, then in the same place how it went.
+            let t = std::time::Instant::now();
+            saving(clip.clone());
+            let first = wait(2).await;
+            println!("\"saving\" within {:?}", t.elapsed());
+            assert_eq!((first.0, first.1.as_str()), (0, "Saving clip…"));
+            send_for(&clip, "Clip saved".into(), "x".into(), About::Clip { path: clip.clone(), limit: 1024 * 1024 });
+            let saved = wait(3).await;
+            assert_eq!((saved.0, saved.1.as_str()), (2, "Clip saved"));
+            press(3, "discord").await;
+            let making = wait(4).await;
+            assert_eq!((making.0, making.1.as_str()), (3, "Making a copy for Discord"));
             // No display here, so the clipboard refuses, and it says so.
-            let end = wait(4).await;
+            let end = wait(5).await;
             println!("{end:?}");
-            assert_eq!((end.0, end.1.as_str()), (3, "Could not copy for Discord"));
+            assert_eq!((end.0, end.1.as_str()), (4, "Could not copy for Discord"));
             let copies: Vec<_> = std::fs::read_dir(cinder_core::Config::cache_dir().join("share")).unwrap().collect();
             assert_eq!(copies.len(), 1);
         });

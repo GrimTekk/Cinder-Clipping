@@ -617,6 +617,7 @@ fn toast<'a>(app: &'a Cinder, t: &'a Toast) -> El<'a> {
     let now = app.now;
     let alpha = t.visible.interpolate(0.0, 1.0, now);
     let (accent, glyph) = match t.kind {
+        ToastKind::Clip if t.busy.is_some() => (skin.accent, Icon::History),
         ToastKind::Clip => (skin.accent, Icon::CircleCheck),
         ToastKind::Recording => (skin.recording, Icon::Video),
         ToastKind::Screenshot => (skin.success, Icon::Camera),
@@ -674,8 +675,15 @@ fn toast<'a>(app: &'a Cinder, t: &'a Toast) -> El<'a> {
     ]
     .spacing(10);
     if t.path.is_some() || t.undo {
-        body = body.push(actions);
+        // Unfolds where a notice that was already there gets its buttons.
+        let open = match t.settled {
+            Some(at) if skin.motion > 0.0 => 1.0 - (1.0 - (now.saturating_duration_since(at).as_secs_f32() / 0.22).min(1.0)).powi(3),
+            _ => 1.0,
+        };
+        body = body.push(transitions::fold(actions, open));
     }
+    // While it is being saved: a light going back and forth.
+    let remaining = if t.busy.is_some() { crate::app::pulse(now) } else { remaining };
     let body = body.push(progress_bar_colored(skin, remaining, fade(accent), fade(skin.wash(0.06)), 2.0));
 
     // Content fades a little ahead of the card, so nothing is left floating

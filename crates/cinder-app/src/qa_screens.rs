@@ -385,6 +385,62 @@ fn qa_screens_previews() {
     }
 }
 
+/// A clip being saved: said at once, then how it went in the same place,
+/// and the clip in the list without looking through the folders.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_saving() {
+    use cinder_engine::Event;
+    let clip = library_with_clip();
+    let mut s = Stage::new(Size::new(1280.0, 860.0));
+    s.send(Message::WizardClose);
+    s.send(Message::RefreshLibrary);
+    s.send(Message::SelectTab(crate::app::Tab::Clips));
+    s.app.toasts.clear();
+    let new = clip.with_file_name("Deep Rock Galactic_2026-12-22_20-00-00_clip.mkv");
+    s.send(Message::Engine(Event::ClipSaving { path: new.clone() }));
+    s.shoot_after("saving", Duration::from_millis(700));
+    std::fs::copy(&clip, &new).unwrap();
+    // The first look at the Library, before the folders are read again.
+    let bytes = std::fs::metadata(&new).unwrap().len();
+    let t = Instant::now();
+    {
+        let mut db = crate::library::open_db(&crate::library::db_path()).unwrap();
+        crate::library::add_capture(&mut db, &s.app.config, &new, Some("Deep Rock Galactic")).unwrap();
+        println!("in the Library after {:?}", t.elapsed());
+        let items = crate::library::items(&db).unwrap();
+        let i = items.iter().find(|i| i.path == new).unwrap();
+        assert_eq!((i.game.as_str(), i.folder.as_deref(), i.kind), ("Deep Rock Galactic", Some("Deep Rock Galactic"), cinder_core::cleanup::MediaKind::Clip));
+        assert!(i.duration.is_some_and(|d| d > 1.0) && i.width > 0 && i.audio_tracks == 2, "all there is to show");
+        // Known already, what was said about it stays.
+        crate::library::set_starred(&db, &new, true).unwrap();
+        crate::library::add_capture(&mut db, &s.app.config, &new, Some("Deep Rock Galactic")).unwrap();
+        assert!(crate::library::items(&db).unwrap().iter().any(|i| i.path == new && i.starred));
+    }
+    let saved = |path: &PathBuf| Event::ClipSaved { path: path.clone(), duration: Duration::from_secs(8), bytes, game: Some("Deep Rock Galactic".into()), buffer_cleared: false, started: std::time::SystemTime::now() };
+    s.send(Message::Engine(saved(&new)));
+    assert_eq!((s.app.toasts.len(), s.app.toasts[0].title.as_str()), (1, "Clip saved"), "in the same place");
+    assert!(s.app.arrived(&new) <= 1.0 && s.app.library.iter().any(|i| i.path == new));
+    // (Sending waits for everything here: the start of it again.)
+    s.app.toasts[0].settled = Some(Instant::now());
+    s.shoot_after("saved-turning", Duration::from_millis(60));
+    s.shoot_after("saved", Duration::from_millis(900));
+    // One that can't be saved says why, there too; one that was closed anew.
+    s.app.toasts.clear();
+    let bad = clip.with_file_name("bad.mkv");
+    s.send(Message::Engine(Event::ClipSaving { path: bad.clone() }));
+    let full = std::io::Error::from_raw_os_error(28);
+    s.send(Message::Engine(Event::ClipFailed { path: bad.clone(), error: format!("Could not save the clip: {full}") }));
+    assert_eq!(s.app.toasts.len(), 1);
+    assert!(s.app.toasts[0].kind == crate::app::ToastKind::Error && s.app.toasts[0].busy.is_none());
+    s.shoot_after("not-saved", Duration::from_millis(900));
+    s.app.toasts.clear();
+    s.send(Message::Engine(Event::ClipSaving { path: bad.clone() }));
+    s.app.toasts.clear();
+    s.send(Message::Engine(saved(&new)));
+    assert_eq!(s.app.toasts.len(), 1);
+}
+
 /// The same popups in the smallest window.
 #[test]
 #[ignore = "draws pictures to look at"]

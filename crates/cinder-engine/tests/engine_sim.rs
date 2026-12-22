@@ -45,8 +45,13 @@ fn clip_recording_and_screenshot() {
     // Let the buffer fill a little.
     wait_for(&mut rx, 10, |e| matches!(e, Event::Status(s) if s.buffered >= Duration::from_secs(2)));
 
+    let pressed = Instant::now();
     h.send(Command::SaveClip);
+    let Event::ClipSaving { path: saving } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaving { .. } | Event::ClipSaved { .. })) else { panic!("says so before it is saved") };
+    println!("saving after {:?}", pressed.elapsed());
     let Event::ClipSaved { path, duration, bytes, .. } = wait_for(&mut rx, 10, |e| matches!(e, Event::ClipSaved { .. })) else { unreachable!() };
+    println!("saved after {:?}", pressed.elapsed());
+    assert_eq!(saving, path);
     assert_eq!(path.extension().unwrap(), "mkv");
     assert!(bytes > 10_000, "clip has real data ({bytes} bytes)");
     assert!(duration >= Duration::from_millis(1500));

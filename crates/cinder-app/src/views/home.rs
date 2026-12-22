@@ -175,7 +175,8 @@ fn featured<'a>(app: &'a Cinder, item: &'a LibraryItem, h: f32) -> El<'a> {
     .align_y(Alignment::Center);
     let card = column![container(pic).padding(iced::Padding { bottom: 0.0, ..iced::Padding::new(INSET) }), container(info).padding([skin.sp(1.5), skin.sp(2.0)])].spacing(0);
     let tile = container(card).width(Length::Fill).clip(true).style(skin.card());
-    super::menu::with_menu(tile, super::menu::MenuTarget::LibraryItem(item.path.clone()))
+    let tile = super::menu::with_menu(tile, super::menu::MenuTarget::LibraryItem(item.path.clone()));
+    crate::transitions::reveal(tile, app.arrived(&item.path), 0.0, skin.bg).into()
 }
 
 fn side_clip<'a>(app: &'a Cinder, item: &'a LibraryItem) -> El<'a> {
@@ -193,7 +194,8 @@ fn side_clip<'a>(app: &'a Cinder, item: &'a LibraryItem) -> El<'a> {
     }
     let body = row![pic, column![words, actions(app, item, false)].spacing(10).width(Length::Fill).clip(true)].spacing(skin.sp(1.5)).align_y(Alignment::Center);
     let tile = pressable(body).on_press(Message::SelectItem(Some(item.path.clone()))).padding(6.0).width(Length::Fill).speed(skin.motion).style(skin.row_i());
-    super::menu::with_menu(tile, super::menu::MenuTarget::LibraryItem(item.path.clone()))
+    let tile = super::menu::with_menu(tile, super::menu::MenuTarget::LibraryItem(item.path.clone()));
+    crate::transitions::reveal(tile, app.arrived(&item.path), 0.0, skin.bg).into()
 }
 
 /// Edit, open, show, trash: the same small row everywhere on Home.

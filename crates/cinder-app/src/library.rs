@@ -311,6 +311,32 @@ pub fn sync(conn: &mut Connection, config: &Config) -> rusqlite::Result<Vec<Libr
     items(conn)
 }
 
+/// Add one capture that was just saved, with everything the Library shows
+/// about it, without looking through the folders.
+pub fn add_capture(conn: &mut Connection, config: &Config, path: &Path, game: Option<&str>) -> rusqlite::Result<()> {
+    let s = &config.storage;
+    let kind = if s.sessions_dir != s.clips_dir && path.starts_with(&s.sessions_dir) && !(s.clips_dir.starts_with(&s.sessions_dir) && path.starts_with(&s.clips_dir)) { MediaKind::Session } else { MediaKind::Clip };
+    // Moved or deleted in this moment: the next look at the folders tells.
+    let Ok(meta) = std::fs::metadata(path) else { return Ok(()) };
+    let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+    let info = cinder_engine::media::thumbs::info(path).ok();
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO media(path, kind, bytes, modified, added) VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(path) DO NOTHING",
+        params![path.to_string_lossy(), kind_str(kind), meta.len() as i64, secs(modified), secs(SystemTime::now())],
+    )?;
+    if let Some(info) = info {
+        set_probe(&tx, path, &info)?;
+    }
+    if let Some(game) = game {
+        set_game_if_empty(&tx, path, game)?;
+        // Each game gets a folder of its own, made the first time.
+        add_folder(&tx, game)?;
+        set_folder(&tx, path, Some(game))?;
+    }
+    tx.commit()
+}
+
 pub fn items(conn: &Connection) -> rusqlite::Result<Vec<LibraryItem>> {
     let mut stmt = conn.prepare(
         "SELECT path, kind, bytes, modified, starred, title, game, tags, notes, folder, duration, width, height, audio_tracks
