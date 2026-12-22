@@ -303,6 +303,10 @@ impl EditorState {
     pub fn is_selected(&self, id: u64) -> bool {
         self.selection.contains(&id)
     }
+    /// Being saved over the clip it came from, so it can't be changed now.
+    pub fn saving_over(&self) -> bool {
+        self.export.as_ref().is_some_and(|j| j.over)
+    }
     /// How many clips are selected.
     pub fn selected_count(&self) -> usize {
         self.selection.len()
@@ -1544,6 +1548,8 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             e.timeline.export = export;
             e.select_only(None);
             e.playhead = 0.0;
+            (e.zoom, e.scroll) = (1.0, 0.0);
+            (e.typing, e.renaming, e.trim_preview, e.span_lock) = (None, None, None, None);
             e.frame = None;
             // Nothing left to show: close the files the previewer had open.
             if let Some(p) = &e.previewer {

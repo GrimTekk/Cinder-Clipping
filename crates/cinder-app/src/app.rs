@@ -210,6 +210,17 @@ pub enum Drawer {
     Quality,
     /// A setup step's Advanced; each step begins with it closed.
     Setup,
+    /// What it means that a shortcut is off, by its place in `KEYS`.
+    KeyOff(u8),
+}
+
+/// The shortcuts that can be switched off, as Settings lists them.
+const KEYS: [Action; 6] = [Action::SaveClip, Action::ToggleRecording, Action::TogglePause, Action::Screenshot, Action::ScreenshotRegion, Action::ToggleMic];
+
+impl Drawer {
+    pub fn key_off(a: Action) -> Option<Self> {
+        KEYS.iter().position(|k| *k == a).map(|i| Self::KeyOff(i as u8))
+    }
 }
 
 /// The Custom preset's sliders while they are dragged. Changing the quality
@@ -464,6 +475,8 @@ pub enum Message {
     /// The delete question was answered yes.
     TrashConfirmed(Vec<PathBuf>),
     DeleteFolderConfirmed(String),
+    AskClearEdit,
+    ClearEdit,
     BulkToEditor,
     /// Put back what was last moved to the trash.
     UndoTrash,
@@ -787,6 +800,7 @@ impl Cinder {
         let def = ThemeDef::by_name(&config.appearance.theme, &user_themes);
         let skin = Skin::new(&def, &config.appearance);
         let now = Instant::now();
+        let keys_off: Vec<Drawer> = KEYS.iter().filter(|a| !config.hotkeys.is_on(**a)).filter_map(|a| Drawer::key_off(*a)).collect();
         let own_quality = config.capture.preset == cinder_core::preset::Preset::Custom && !QualityDraft::of(&config.capture.custom).is_preset();
 
         let mut app = Self {
@@ -805,7 +819,7 @@ impl Cinder {
             quality_draft: None,
             quality_gen: 0,
             // (With values of one's own, the sliders are there to begin with.)
-            drawers: if own_quality { [(Drawer::Quality, Animation::new(true).easing(Easing::EaseOutCubic))].into() } else { Default::default() },
+            drawers: own_quality.then_some(Drawer::Quality).into_iter().chain(keys_off).map(|d| (d, Animation::new(true).easing(Easing::EaseOutCubic))).collect(),
             now,
             last_frame: now,
             refresh_dt: 0.0,
@@ -1536,8 +1550,8 @@ impl Cinder {
                 return self.update(crate::views::settings::custom(move |p| {
                     if d.kbps != p.bitrate_kbps {
                         p.max_bitrate_kbps = d.kbps / 2 * 3;
-                        if !p.rate_control.uses_bitrate() {
-                            p.rate_control = cinder_core::preset::RateControl::Vbr;
+                        if p.rate_control == cinder_core::preset::RateControl::Cqp {
+                            p.rate_control = cinder_core::preset::RateControl::Quality;
                         }
                     }
                     (p.width, p.height, p.fps, p.bitrate_kbps) = (d.width, d.height, d.fps, d.kbps);
@@ -1592,10 +1606,13 @@ impl Cinder {
                 self.send(Command::ApplyConfig(Box::new(self.config.clone())));
                 self.save_config();
                 self.publish_tray();
+                for (a, d) in KEYS.iter().filter_map(|a| Some((*a, Drawer::key_off(*a)?))) {
+                    self.set_drawer(d, !self.config.hotkeys.is_on(a));
+                }
                 if self.config.hotkeys != self.hotkeys_live {
                     self.hotkeys_gen += 1;
                     let generation = self.hotkeys_gen;
-                    return Task::perform(tokio::time::sleep(Duration::from_millis(900)), move |_| Message::HotkeysSettled(generation));
+                    return Task::perform(async { tokio::time::sleep(Duration::from_millis(900)).await }, move |_| Message::HotkeysSettled(generation));
                 }
             }
             Message::HotkeysSettled(generation) => {
@@ -1872,6 +1889,17 @@ impl Cinder {
                     let _ = crate::viewer::update(self, crate::viewer::ViewMsg::Close);
                 }
                 return self.trash(paths);
+            }
+            Message::AskClearEdit => {
+                if !self.editor.timeline.is_empty() {
+                    self.confirm.open(Confirm::ClearEdit, self.skin);
+                }
+            }
+            Message::ClearEdit => {
+                self.confirm.close(self.skin);
+                self.set_drawer(Drawer::AddClip, false);
+                self.kick(Anim::EditorCleared, 260);
+                return crate::editor::update(self, crate::editor::EdMsg::Clear);
             }
             Message::DeleteFolderConfirmed(name) => {
                 self.confirm.close(self.skin);
@@ -3225,6 +3253,8 @@ pub enum Confirm {
     Trash(Vec<PathBuf>),
     /// Delete a folder (its captures stay).
     DeleteFolder(String),
+    /// Empty the Editor's timeline.
+    ClearEdit,
     /// The window's close button: tray or quit?
     Close(window::Id),
 }
@@ -3241,6 +3271,8 @@ pub enum Anim {
     LibraryView,
     WizardStep,
     EditorPanel,
+    /// The Editor back at adding clips, after Clear.
+    EditorCleared,
     /// The Save popup, another place picked.
     SavePlace,
     SettingsPage,

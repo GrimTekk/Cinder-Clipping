@@ -682,13 +682,14 @@ pub(super) fn own_quality(app: &Cinder) -> El<'_> {
     let fps = slider_of(&RATES, d.fps, format!("{} fps", d.fps), |d, v| d.fps = v);
     let rate = slider_of(&MEGABITS, d.kbps / 1000, format!("{} Mb/s", d.kbps / 1000), |d, v| d.kbps = v * 1000);
     let (words, warn) = quality_words(d);
+    let limit = p.rate_control == RateControl::Quality;
     let about = row![
         icon(if warn { Icon::CircleAlert } else { Icon::Info }, 14.0, if warn { skin.warning } else { skin.muted }),
-        text(format!("{} a minute. {words}", human_bytes(d.kbps as u64 * 1000 / 8 * 60))).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+        text(format!("{}{} a minute. {words}", if limit { "Up to " } else { "" }, human_bytes(d.kbps as u64 * 1000 / 8 * 60))).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-    let body = container(column![line(skin, "Size", size), line(skin, "Smoothness", fps), line(skin, "Bitrate", rate), about].spacing(skin.sp(1.5))).padding(skin.sp(2.0)).width(Length::Fill).style(skin.well());
+    let body = container(column![line(skin, "Size", size), line(skin, "Smoothness", fps), line(skin, if limit { "Bitrate limit" } else { "Bitrate" }, rate), about].spacing(skin.sp(1.5))).padding(skin.sp(2.0)).width(Length::Fill).style(skin.well());
     crate::transitions::fold(container(body).padding(iced::Padding { top: skin.sp(1.5), ..Default::default() }), app.drawer_progress(Drawer::Quality)).into()
 }
 
@@ -711,7 +712,7 @@ fn quality_words(d: crate::app::QualityDraft) -> (&'static str, bool) {
         x if x < 0.04 => ("Too little for this size: fast scenes will look blocky.", true),
         x if x < 0.08 => ("A bit low for this size. Fast scenes may look soft.", false),
         x if x < 0.35 => ("A good fit for this size.", false),
-        _ => ("More than this size needs, so files are big for no gain.", false),
+        _ => ("More than this size needs.", false),
     }
 }
 
@@ -729,7 +730,8 @@ pub(super) fn buffer_estimate(app: &Cinder) -> El<'_> {
     let cap = &app.config.capture;
     let est = cap.buffer_estimate();
     let p = cap.profile();
-    let mut first = format!("≈ {} in RAM", human_bytes(est.ram));
+    let by_quality = p.rate_control == RateControl::Quality;
+    let mut first = format!("{} {} in RAM", if by_quality { "Up to" } else { "≈" }, human_bytes(est.ram));
     if est.disk > 0 {
         first.push_str(&format!(" + {} on disk", human_bytes(est.disk)));
     }
@@ -739,7 +741,7 @@ pub(super) fn buffer_estimate(app: &Cinder) -> El<'_> {
         if est.frames_on_gpu { "video memory" } else { "RAM" }
     ));
     let depth = if p.hdr != HdrMode::Off { "10-bit HDR".to_string() } else { format!("{}-bit", p.bit_depth) };
-    let mut detail = format!("{}×{} at {} fps, {}, {} a minute", p.width, p.height, p.fps, depth, human_bytes(est.per_second * 60));
+    let mut detail = format!("{}×{} at {} fps, {}, {}{} a minute", p.width, p.height, p.fps, depth, if by_quality { "up to " } else { "" }, human_bytes(est.per_second * 60));
     let share = system_memory().map(|total| est.ram as f64 / total as f64).unwrap_or(0.0);
     let mut warn = false;
     if share > 0.25 {
@@ -826,6 +828,9 @@ fn encoder_pro<'a>(app: &'a Cinder, p: &EncoderProfile) -> El<'a> {
         rc_rows.push(setting(skin, "Target bitrate (kbps)", "", custom_num(skin, p.bitrate_kbps, |p, v| p.bitrate_kbps = v)));
         rc_rows.push(setting(skin, "Max bitrate (kbps)", "Peak allowed in VBR.", custom_num(skin, p.max_bitrate_kbps, |p, v| p.max_bitrate_kbps = v)));
     } else {
+        if p.rate_control == RateControl::Quality {
+            rc_rows.push(setting(skin, "Bitrate limit (kbps)", "Calm scenes take far less.", custom_num(skin, p.bitrate_kbps, |p, v: u32| (p.bitrate_kbps, p.max_bitrate_kbps) = (v, v / 2 * 3))));
+        }
         rc_rows.push(setting(skin, "Quality (QP)", "Lower is better and bigger. 18 to 28 is typical.", custom_num(skin, p.qp, |p, v| p.qp = v)));
     }
     let rate = group("Rate control", rc_rows);
@@ -907,22 +912,25 @@ fn hotkeys(app: &Cinder) -> El<'_> {
                 let valid = value.trim().is_empty() || Combo::parse(value).is_some();
                 // What the desktop actually bound, when it says.
                 let bound = bound_for(*action);
-                let hint: &str = if !h.is_on(*action) {
-                    match action {
-                        Action::ToggleRecording => "Off. Recording and Sessions are greyed out.",
-                        Action::ToggleMic => "Off. The mic can't be muted by accident.",
-                        _ => "Off, and greyed out elsewhere.",
-                    }
-                } else if !valid { "Not a valid shortcut. Try something like Alt+F10." } else { "" };
-                let mut right = Row::new().spacing(12).align_y(Alignment::Center);
-                if *action == Action::SaveClip && h.is_on(*action) {
-                    right = right.push(text(clip_note.clone()).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
+                let off = match action {
+                    Action::ToggleRecording => "Off. Recording and Sessions are greyed out.",
+                    Action::ToggleMic => "Off. The mic can't be muted by accident.",
+                    _ => "Off, and greyed out elsewhere.",
+                };
+                let t = crate::app::Drawer::key_off(*action).map_or(0.0, |d| app.drawer_progress(d));
+                let hint = if !valid && h.is_on(*action) { "Not a valid shortcut. Try something like Alt+F10." } else { "" };
+                let mut notes = Row::new().spacing(12);
+                if *action == Action::SaveClip {
+                    notes = notes.push(text(clip_note.clone()).size(skin.type_size(Type::Caption)).style(Skin::colored(Color { a: skin.muted.a * (1.0 - t), ..skin.muted })));
                 }
                 if let Some(b) = bound {
-                    right = right.push(text(format!("Desktop: {b}")).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
+                    notes = notes.push(text(format!("Desktop: {b}")).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
                 }
-                right = right.push(super::shortcut_picker(app, crate::app::KeyTarget::Action(*action)));
-                setting(skin, label, hint, right)
+                // (Apart from the switch: one that moved to another place in
+                // its row would lose its animation.)
+                let right = row![notes, super::shortcut_picker(app, crate::app::KeyTarget::Action(*action))].spacing(12).align_y(Alignment::Center);
+                let why = crate::transitions::fold(container(text(off).size(skin.type_size(Type::Caption)).style(Skin::colored(Color { a: skin.muted.a * t, ..skin.muted }))).padding(iced::Padding { top: 3.0, ..Default::default() }), t);
+                super::setting_noted(skin, label, hint, why, right)
             })
             .collect(),
     );
@@ -1078,7 +1086,7 @@ fn hotkeys(app: &Cinder) -> El<'_> {
 }
 
 /// "Alt+Shift+F12" drawn as key caps.
-pub(super) fn keycaps<'a>(skin: Skin, combo: &str, on: bool) -> El<'a> {
+pub(super) fn keycaps<'a>(skin: Skin, combo: &str, lit: f32) -> El<'a> {
     let keys: Vec<String> = combo.split('+').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
     if keys.is_empty() {
         return text("Not set").size(skin.type_size(Type::Caption)).style(skin.faint_text()).into();
@@ -1090,7 +1098,7 @@ pub(super) fn keycaps<'a>(skin: Skin, combo: &str, on: bool) -> El<'a> {
                 background: Some(mix(skin.raised, skin.text, 0.05).into()),
                 border: Border { color: skin.hairline(), width: 1.0, radius: skin.r_sm().into() },
                 shadow: iced::Shadow { color: Color { a: 0.35, ..Color::BLACK }, offset: iced::Vector::new(0.0, 2.0), blur_radius: 0.0 },
-                text_color: Some(if on { skin.text } else { skin.faint() }),
+                text_color: Some(mix(skin.faint(), skin.text, lit)),
                 ..Default::default()
             })
             .into()

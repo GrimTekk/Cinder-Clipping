@@ -287,7 +287,7 @@ fn key_capture_layer(app: &Cinder) -> Option<El<'_>> {
     let was: El<'_> = if current.trim().is_empty() {
         text("Not set now").size(skin.type_size(Type::Caption)).style(skin.faint_text()).into()
     } else {
-        row![text("Now").size(skin.type_size(Type::Caption)).style(skin.faint_text()), settings::keycaps(skin, &current, true)].spacing(8).align_y(Alignment::Center).into()
+        row![text("Now").size(skin.type_size(Type::Caption)).style(skin.faint_text()), settings::keycaps(skin, &current, 1.0)].spacing(8).align_y(Alignment::Center).into()
     };
     body = body.push(
         row![
@@ -308,8 +308,12 @@ fn key_capture_layer(app: &Cinder) -> Option<El<'_>> {
 pub fn shortcut_picker<'a>(app: &Cinder, target: crate::app::KeyTarget) -> El<'a> {
     let skin = app.skin;
     let on = target.is_on(&app.config);
+    let lit = match target {
+        crate::app::KeyTarget::Action(a) => crate::app::Drawer::key_off(a).map_or(1.0, |d| 1.0 - app.drawer_progress(d)),
+        crate::app::KeyTarget::Extra(_) => on as u8 as f32,
+    };
     row![
-        settings::keycaps(skin, &target.get(&app.config), on),
+        settings::keycaps(skin, &target.get(&app.config), lit),
         button(skin, Kind::Secondary, Some(Icon::Keyboard), "Change", on.then_some(Message::KeyCaptureOpen(target)), Size::Sm),
         switch(skin, on, move |v| crate::app::edit(move |c| target.set_on(c, v))),
     ]
@@ -375,6 +379,10 @@ fn confirm_layer(app: &Cinder) -> Option<El<'_>> {
             (Icon::Trash2, title, format!("{what} will be moved to the trash. Undo puts it back."), "Delete", "Keep it", Message::TrashConfirmed(paths))
         }
         Confirm::Close(id) => return Some(close_question(app, id, (t, leaving))),
+        Confirm::ClearEdit => {
+            danger = true;
+            (Icon::Trash2, "Clear everything?".into(), "The timeline is emptied so you can start over. Your clips stay in your library, and Undo brings the edit back.".into(), "Clear everything", "Keep editing", Message::ClearEdit)
+        }
         Confirm::DeleteFolder(name) => {
             danger = true;
             (Icon::Trash2, format!("Delete \"{name}\"?"), "The captures inside stay in your library.".into(), "Delete folder", "Keep it", Message::DeleteFolderConfirmed(name))
@@ -856,6 +864,15 @@ pub fn setting<'a>(skin: Skin, label: &'a str, hint: &'a str, control: impl Into
     let mut left = column![text(label).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium))].spacing(3).width(Length::Fill);
     if !hint.is_empty() {
         left = left.push(text(hint).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
+    }
+    transitions::spot(skin, label, 8.0, row![left, control.into()].spacing(skin.sp(3.0)).align_y(Alignment::Center)).into()
+}
+
+/// [`setting`], with something under its label that comes and goes.
+pub fn setting_noted<'a>(skin: Skin, label: &'a str, hint: &'a str, note: impl Into<El<'a>>, control: impl Into<El<'a>>) -> El<'a> {
+    let mut left = column![text(label).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)), note.into()].width(Length::Fill);
+    if !hint.is_empty() {
+        left = left.push(container(text(hint).size(skin.type_size(Type::Caption)).style(skin.muted_text())).padding(iced::Padding { top: 3.0, ..Default::default() }));
     }
     transitions::spot(skin, label, 8.0, row![left, control.into()].spacing(skin.sp(3.0)).align_y(Alignment::Center)).into()
 }

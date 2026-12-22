@@ -353,7 +353,7 @@ fn shortcuts(app: &Cinder) -> El<'_> {
     ];
     let row_of = |(glyph, tint, name, keys, action): (Icon, Color, &'static str, &String, Action)| -> El<'_> {
         let on = h.is_on(action);
-        row![icon_tile(skin, glyph, if on { tint } else { skin.faint() }, 30.0), text(name).style(Skin::colored(if on { skin.text } else { skin.faint() })).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).width(Length::Fill), super::settings::keycaps(skin, keys, on)]
+        row![icon_tile(skin, glyph, if on { tint } else { skin.faint() }, 30.0), text(name).style(Skin::colored(if on { skin.text } else { skin.faint() })).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).width(Length::Fill), super::settings::keycaps(skin, keys, on as u8 as f32)]
             .spacing(12)
             .align_y(Alignment::Center)
             .into()

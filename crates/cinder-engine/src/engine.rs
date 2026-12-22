@@ -1614,9 +1614,7 @@ fn spawn_video_encoder(profile: EncoderProfile, source: FrameSource, tx: Sender<
                 notes,
             });
             let frame_us = 1_000_000 / profile.fps.max(1) as i64;
-            let key_us = ((profile.keyframe_interval_s.max(0.05) as f64 * 1e6) as i64).max(frame_us);
             let mut held: Option<Arc<RawVideoFrame>> = None;
-            let mut last_key: Option<i64> = None;
             let mut next_tick_us = epoch.elapsed().as_micros() as i64;
             while !stop.load(Ordering::Relaxed) {
                 let now_us = epoch.elapsed().as_micros() as i64;
@@ -1631,7 +1629,7 @@ fn spawn_video_encoder(profile: EncoderProfile, source: FrameSource, tx: Sender<
                     // frame (it may show what the pause is for), and start
                     // again on a keyframe.
                     held = None;
-                    last_key = None;
+                    enc.restart();
                     next_tick_us = epoch.elapsed().as_micros() as i64 + frame_us;
                     continue;
                 }
@@ -1642,15 +1640,8 @@ fn spawn_video_encoder(profile: EncoderProfile, source: FrameSource, tx: Sender<
                     next_tick_us += frame_us;
                     continue;
                 };
-                let force_key = last_key.is_none_or(|k| next_tick_us - k >= key_us);
-                match enc.encode_at(frame, next_tick_us, force_key) {
+                match enc.encode_tick(frame, next_tick_us) {
                     Ok(packets) => {
-                        if let Some(k) = packets.iter().rev().find(|p| p.keyframe).map(|p| p.pts_us) {
-                            last_key = Some(last_key.map_or(k, |l| l.max(k)));
-                        }
-                        if force_key {
-                            last_key = Some(last_key.map_or(next_tick_us, |l| l.max(next_tick_us)));
-                        }
                         if !packets.is_empty() && tx.send(EngineMsg::Packets(Producer::Video(generation), packets)).is_err() {
                             break;
                         }

@@ -120,6 +120,7 @@ pub fn view(app: &Cinder) -> El<'_> {
         icon_button(skin, Icon::Redo2, e.can_redo().then_some(ed(EdMsg::Redo))),
         button(skin, if e.add_open { Kind::Secondary } else { Kind::Ghost }, Some(Icon::Plus), "Add clip", Some(ed(EdMsg::ToggleAddMenu)), BtnSize::Md),
         button(skin, Kind::Ghost, Some(Icon::Upload), "Import", Some(ed(EdMsg::Import)), BtnSize::Md),
+        tip(skin, button(skin, Kind::Ghost, Some(Icon::Trash2), "Clear", (!tl.is_empty() && !e.saving_over()).then_some(Message::AskClearEdit), BtnSize::Md), "Empty the timeline and start over", ""),
         tip(skin, button(skin, Kind::Primary, Some(Icon::Check), "Save", (!exporting && !tl.clips.is_empty()).then_some(ed(EdMsg::SaveOpen)), BtnSize::Md), "As a new clip, or over this one", "Ctrl S"),
     ];
     let header = page_header(skin, "Editor", subtitle(skin, sub), actions);
@@ -151,7 +152,7 @@ pub fn view(app: &Cinder) -> El<'_> {
             ),
         )));
         page = page.push(add_strip(app, true));
-        return skin.page(page).height(Length::Fill).into();
+        return crate::transitions::reveal(skin.page(page).height(Length::Fill), app.anim_progress(crate::app::Anim::EditorCleared), 8.0, skin.bg).into();
     }
     let adding = app.drawer_progress(crate::app::Drawer::AddClip);
     if adding > 0.0 {
@@ -1345,7 +1346,6 @@ fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
         slider(0.0..=1.0, (e.zoom.ln() / max_zoom.ln().max(0.01)).clamp(0.0, 1.0), move |v| ed(EdMsg::Zoom(max_zoom.powf(v)))).step(0.005_f32).style(skin.slider()).width(110),
         tip(skin, icon_button(skin, Icon::ZoomIn, (e.zoom < max_zoom).then_some(ed(EdMsg::Zoom(e.zoom * 1.5)))), "Zoom in", "+"),
         tip(skin, button(skin, Kind::Ghost, None, "Fit", (e.zoom > 1.0).then_some(ed(EdMsg::Zoom(1.0))), BtnSize::Sm), "Show the whole timeline", "0"),
-        tip(skin, button(skin, Kind::Ghost, None, "Clear", Some(ed(EdMsg::Clear)), BtnSize::Sm), "Remove everything from the timeline", "Ctrl Z undoes"),
     ]
     .spacing(6)
     .align_y(Alignment::Center);

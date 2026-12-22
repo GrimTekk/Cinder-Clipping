@@ -253,3 +253,38 @@ fn ten_bit_and_hdr_files() {
     assert_eq!((trc, prim), (ffmpeg::color::TransferCharacteristic::BT709, ffmpeg::color::Primaries::BT709));
     std::fs::remove_dir_all(p.parent().unwrap()).ok();
 }
+
+/// A keyframe is the largest frame there is: one an interval, never two
+/// side by side, whatever the frame rate, on every encoder there is here.
+#[test]
+fn one_keyframe_an_interval() {
+    media::init();
+    let mut tried = Vec::new();
+    for (backend, codec) in [(EncoderBackend::Software, Codec::H264), (EncoderBackend::Software, Codec::Hevc), (EncoderBackend::Vaapi, Codec::H264), (EncoderBackend::Vaapi, Codec::Hevc), (EncoderBackend::Nvenc, Codec::Hevc)] {
+        for fps in [60, 120, 144] {
+            // (As small as graphics cards take, and smaller on the CPU.)
+            let (w, h) = if backend == EncoderBackend::Software { (160, 96) } else { (640, 384) };
+            let profile = EncoderProfile { width: w, height: h, fps, codec, backend, ..Preset::Balanced1080p60.profile() };
+            assert_eq!(profile.rate_control, RateControl::Quality);
+            let mut enc = match VideoEncoder::open(&profile, backend, false) {
+                Ok(e) => e,
+                Err(e) if backend != EncoderBackend::Software => {
+                    println!("no {backend:?} {codec:?}: {e}");
+                    break;
+                }
+                Err(e) => panic!("{backend:?} {codec:?}: {e}"),
+            };
+            // As the capture loop counts: whole microseconds a frame.
+            let step = 1_000_000 / fps as i64;
+            let mut keys = Vec::new();
+            for n in 0..fps * 7 / 2 {
+                let at = n as i64 * step;
+                keys.extend(enc.encode_tick(&pattern(w, h, n, at), at).unwrap().iter().filter(|p| p.keyframe).map(|p| p.pts_us));
+            }
+            keys.extend(enc.flush().unwrap().iter().filter(|p| p.keyframe).map(|p| p.pts_us));
+            assert_eq!(keys, (0..4).map(|s| s * fps as i64 * step).collect::<Vec<_>>(), "{backend:?} {codec:?} at {fps}");
+            tried.push((backend, codec, fps));
+        }
+    }
+    println!("{tried:?}");
+}

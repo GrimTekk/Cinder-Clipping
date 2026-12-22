@@ -78,7 +78,8 @@ pub enum RateControl {
     Cbr,
     Vbr,
     Cqp,
-    /// Constant quality (CRF on x264, `-cq` on NVENC, ICQ on VAAPI).
+    /// Constant quality, held under the bitrate (CRF on x264, `-cq` on
+    /// NVENC, QVBR on VAAPI, or the nearest the card has).
     Quality,
 }
 
@@ -96,7 +97,7 @@ impl fmt::Display for RateControl {
             RateControl::Cbr => "CBR (constant bitrate)",
             RateControl::Vbr => "VBR (variable bitrate)",
             RateControl::Cqp => "CQP (constant QP)",
-            RateControl::Quality => "Constant quality",
+            RateControl::Quality => "Quality, with a bitrate limit",
         })
     }
 }
@@ -204,6 +205,13 @@ impl EncoderProfile {
             .collect()
     }
 
+    /// A copy of a preset from before presets went by quality, never
+    /// changed since.
+    pub fn is_old_preset_rate(&self) -> bool {
+        const OLD: [(u32, u32); 6] = [(8_000, 12_000), (20_000, 30_000), (28_000, 40_000), (45_000, 60_000), (80_000, 110_000), (90_000, 120_000)];
+        self.rate_control == RateControl::Vbr && self.qp == 24 && OLD.contains(&(self.bitrate_kbps, self.max_bitrate_kbps))
+    }
+
     /// Problems with this combination of settings, as user-facing sentences.
     pub fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
@@ -228,7 +236,7 @@ impl EncoderProfile {
         if !(100..=10_000).contains(&self.hdr_peak_nits) {
             problems.push("HDR peak brightness must be between 100 and 10000 nits.".into());
         }
-        if self.rate_control.uses_bitrate() && self.bitrate_kbps < 500 {
+        if self.rate_control != RateControl::Cqp && self.bitrate_kbps < 500 {
             problems.push("Bitrate below 500 kbps will look very poor.".into());
         }
         if self.rate_control == RateControl::Vbr && self.max_bitrate_kbps < self.bitrate_kbps {
@@ -254,9 +262,10 @@ impl EncoderProfile {
     /// Rough bytes per second of video plus audio, used to size the replay buffer.
     pub fn estimated_bytes_per_second(&self, audio_tracks: u32) -> u64 {
         let video_kbps = match self.rate_control {
-            RateControl::Cbr | RateControl::Vbr => self.bitrate_kbps as u64,
-            // A rough guess for quality-based modes: scale with pixels per second.
-            RateControl::Cqp | RateControl::Quality => {
+            // By quality it is usually far less; this is what busy scenes take.
+            RateControl::Cbr | RateControl::Vbr | RateControl::Quality => self.bitrate_kbps as u64,
+            // A rough guess with nothing to hold it: scale with pixels per second.
+            RateControl::Cqp => {
                 let mpix_per_s = (self.width as u64 * self.height as u64 * self.fps as u64) / 1_000_000;
                 (mpix_per_s * 120).clamp(4_000, 150_000)
             }
@@ -304,7 +313,7 @@ impl Preset {
             codec: Codec::H264,
             backend: EncoderBackend::Auto,
             encoder_preset: String::new(),
-            rate_control: RateControl::Vbr,
+            rate_control: RateControl::Quality,
             bitrate_kbps: 20_000,
             max_bitrate_kbps: 30_000,
             qp: 24,
@@ -347,7 +356,7 @@ impl Preset {
                 max_bitrate_kbps: 110_000,
                 ..base
             },
-            Preset::SmallFiles => EncoderProfile { codec: Codec::Av1, rate_control: RateControl::Cqp, qp: 30, ..base },
+            Preset::SmallFiles => EncoderProfile { codec: Codec::Av1, qp: 30, bitrate_kbps: 10_000, max_bitrate_kbps: 15_000, ..base },
             Preset::MotionBlur => EncoderProfile {
                 fps: 240,
                 codec: Codec::Hevc,
@@ -414,6 +423,15 @@ mod tests {
             p.extra_option_pairs(),
             vec![("rc-lookahead".into(), "20".into()), ("spatial_aq".into(), "1".into())]
         );
+    }
+
+    #[test]
+    fn presets_go_by_quality() {
+        for p in Preset::ALL {
+            let p = p.profile();
+            assert_eq!(p.rate_control, RateControl::Quality);
+            assert!(p.max_bitrate_kbps > p.bitrate_kbps && !p.is_old_preset_rate());
+        }
     }
 
     #[test]

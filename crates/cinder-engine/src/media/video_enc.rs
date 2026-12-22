@@ -101,6 +101,30 @@ impl Drop for Vaapi {
     }
 }
 
+/// When the next keyframe is due. Frames take a while to come out of an
+/// encoder, so one asked for counts at once.
+struct KeyClock {
+    every_us: i64,
+    last: Option<i64>,
+}
+
+impl KeyClock {
+    fn new(interval_s: f32, fps: u32) -> Self {
+        let frame_us = 1_000_000 / fps.max(1) as i64;
+        // Half a frame early rather than nearly a whole one late: a second
+        // is not a whole number of (whole) microseconds of frames.
+        Self { every_us: ((interval_s.max(0.05) as f64 * 1e6) as i64 - frame_us / 2).max(1), last: None }
+    }
+
+    fn due(&self, pts_us: i64) -> bool {
+        self.last.is_none_or(|l| pts_us - l >= self.every_us)
+    }
+
+    fn made(&mut self, pts_us: i64) {
+        self.last = Some(self.last.map_or(pts_us, |l| l.max(pts_us)));
+    }
+}
+
 pub struct VideoEncoder {
     encoder: ffmpeg::encoder::Video,
     backend: EncoderBackend,
@@ -119,6 +143,7 @@ pub struct VideoEncoder {
     /// swscale colourspace (`SWS_CS_*`) and range of the output.
     sws_space: i32,
     full_range: bool,
+    keys: KeyClock,
 }
 
 // libavutil's HDR metadata (mastering_display_metadata.h); not part of the
@@ -235,6 +260,26 @@ impl VideoEncoder {
     }
 
     pub fn open(profile: &EncoderProfile, backend: EncoderBackend, hdr: bool) -> Result<Self, EncodeError> {
+        if backend != EncoderBackend::Vaapi || profile.rate_control != RateControl::Quality {
+            return Self::open_with(profile, backend, hdr, "");
+        }
+        // Graphics cards differ in what they offer for a steady quality
+        // (AMD has no ICQ): with a limit if there is that, else without.
+        let mut first = None;
+        for mode in ["QVBR", "ICQ", "CQP"] {
+            match Self::open_with(profile, backend, hdr, mode) {
+                Ok(e) => {
+                    tracing::debug!("quality by {mode}");
+                    return Ok(e);
+                }
+                Err(e) => first = first.or(Some(e)),
+            }
+        }
+        Err(first.expect("tried at least one"))
+    }
+
+    /// `quality_mode` is how VAAPI is to keep a constant quality.
+    fn open_with(profile: &EncoderProfile, backend: EncoderBackend, hdr: bool, quality_mode: &str) -> Result<Self, EncodeError> {
         super::init();
         let hdr = hdr && profile.hdr_capable();
         let meta = HdrMeta { peak_nits: profile.hdr_peak_nits.clamp(100, 10_000) as u32 };
@@ -247,7 +292,11 @@ impl VideoEncoder {
         enc.set_height(h);
         enc.set_time_base(TIME_BASE_US);
         enc.set_frame_rate(Some(ffmpeg::Rational(profile.fps as i32, 1)));
-        enc.set_gop(((profile.keyframe_interval_s * profile.fps as f32).round() as u32).max(1));
+        // Keyframes are asked for on time (see [`KeyClock`]). The encoder's
+        // own count is only there should one not be honoured: were it the
+        // same length, it would come out a frame beside ours, and every
+        // keyframe, the largest frame there is, would be written twice.
+        enc.set_gop(((profile.keyframe_interval_s * profile.fps as f32 * 2.0).round() as u32).max(2));
         enc.set_max_b_frames(profile.b_frames as usize);
         enc.set_color_range(match profile.color_range {
             ColorRange::Limited => ffmpeg::color::Range::MPEG,
@@ -291,6 +340,8 @@ impl VideoEncoder {
         // Rate control.
         let kbps = profile.bitrate_kbps as usize * 1000;
         let max_kbps = profile.max_bitrate_kbps.max(profile.bitrate_kbps) as usize * 1000;
+        // AV1's own scale on graphics cards goes to 255, not 51 or 63.
+        let fixed_qp = if profile.codec == Codec::Av1 { (profile.qp as i32 * 4).min(255) } else { profile.qp as i32 };
         match (backend, profile.rate_control) {
             (_, RateControl::Cbr) => {
                 enc.set_bit_rate(kbps);
@@ -314,22 +365,36 @@ impl VideoEncoder {
             }
             (EncoderBackend::Nvenc, RateControl::Cqp) => {
                 opts.set("rc", "constqp");
-                opts.set("qp", &profile.qp.to_string());
+                opts.set("qp", &fixed_qp.to_string());
             }
             (EncoderBackend::Vaapi, RateControl::Cqp) => {
                 opts.set("rc_mode", "CQP");
-                unsafe { (*enc.as_mut_ptr()).global_quality = profile.qp as i32 };
+                unsafe { (*enc.as_mut_ptr()).global_quality = fixed_qp };
             }
             (_, RateControl::Cqp) => opts.set("qp", &profile.qp.to_string()),
+            // As good as asked for with as few bits as that takes, and in
+            // the busiest scenes no more than the limit.
             (EncoderBackend::Nvenc, RateControl::Quality) => {
+                enc.set_max_bit_rate(max_kbps);
+                unsafe { (*enc.as_mut_ptr()).rc_buffer_size = (max_kbps * 2) as i32 };
                 opts.set("rc", "vbr");
                 opts.set("cq", &profile.qp.to_string());
             }
             (EncoderBackend::Vaapi, RateControl::Quality) => {
-                opts.set("rc_mode", "ICQ");
-                unsafe { (*enc.as_mut_ptr()).global_quality = profile.qp as i32 };
+                opts.set("rc_mode", quality_mode);
+                let quality = if quality_mode == "CQP" { fixed_qp } else { profile.qp as i32 };
+                unsafe { (*enc.as_mut_ptr()).global_quality = quality };
+                if quality_mode == "QVBR" {
+                    enc.set_bit_rate(kbps);
+                    enc.set_max_bit_rate(max_kbps);
+                    unsafe { (*enc.as_mut_ptr()).rc_buffer_size = (max_kbps * 2) as i32 };
+                }
             }
-            (_, RateControl::Quality) => opts.set("crf", &profile.qp.to_string()),
+            (_, RateControl::Quality) => {
+                enc.set_max_bit_rate(max_kbps);
+                unsafe { (*enc.as_mut_ptr()).rc_buffer_size = (max_kbps * 2) as i32 };
+                opts.set("crf", &profile.qp.to_string());
+            }
         }
 
         // Low-latency, capture-friendly defaults per backend.
@@ -393,6 +458,7 @@ impl VideoEncoder {
             peak_nits: meta.peak_nits as f32,
             sws_space,
             full_range: profile.color_range == ColorRange::Full,
+            keys: KeyClock::new(profile.keyframe_interval_s, profile.fps),
         })
     }
 
@@ -415,7 +481,25 @@ impl VideoEncoder {
 
     /// Encode one frame at its own timestamp; returns any packets that came out.
     pub fn encode(&mut self, frame: &RawVideoFrame) -> Result<Vec<Packet>, EncodeError> {
-        self.encode_at(frame, frame.pts_us, false)
+        self.encode_tick(frame, frame.pts_us)
+    }
+
+    /// Encode `frame` with timestamp `pts_us`, as a keyframe when one is due.
+    pub fn encode_tick(&mut self, frame: &RawVideoFrame, pts_us: i64) -> Result<Vec<Packet>, EncodeError> {
+        let due = self.keys.due(pts_us);
+        let packets = self.encode_at(frame, pts_us, due)?;
+        if due {
+            self.keys.made(pts_us);
+        }
+        for p in packets.iter().filter(|p| p.keyframe) {
+            self.keys.made(p.pts_us);
+        }
+        Ok(packets)
+    }
+
+    /// The next frame starts the picture afresh.
+    pub fn restart(&mut self) {
+        self.keys.last = None;
     }
 
     /// Encode `frame` with timestamp `pts_us`. With `force_key` the encoder

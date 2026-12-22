@@ -1194,6 +1194,60 @@ fn qa_screens_setup() {
     assert_eq!(s.app.config.capture.profile().height, 1440, "one's own values are kept");
 }
 
+/// The switches beside the shortcuts slide, like all others.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_shortcuts() {
+    use crate::app::{Drawer, KeyTarget, SettingsPage, Tab};
+    use cinder_core::ipc::Action;
+    let mut s = Stage::new(Size::new(1280.0, 820.0));
+    s.send(Message::WizardClose);
+    s.app.toasts.clear();
+    s.send(Message::SelectTab(Tab::Settings));
+    s.send(Message::SelectSettings(SettingsPage::Hotkeys));
+    for (name, action) in [("clip", Action::SaveClip), ("mic", Action::ToggleMic)] {
+        s.shoot(&format!("key-{name}-on"));
+        for on in [false, true] {
+            // (Not through `send`, which waits for all that follows.)
+            let flip = KeyTarget::Action(action);
+            let _ = s.app.update(crate::app::edit(move |c| flip.set_on(c, on)));
+            s.shoot_after(&format!("key-{name}-to-{on}-half"), Duration::from_millis(60));
+            s.shoot(&format!("key-{name}-to-{on}"));
+            assert_eq!(s.app.drawer_open(Drawer::key_off(action).unwrap()), !on);
+        }
+    }
+}
+
+/// Clear asks, empties the timeline and leaves the clips to add.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_clear() {
+    use crate::app::Tab;
+    use crate::editor::EdMsg;
+    let clip = library_with_clip();
+    let mut s = Stage::new(Size::new(1280.0, 860.0));
+    s.send(Message::WizardClose);
+    s.send(Message::RefreshLibrary);
+    s.send(Message::SelectTab(Tab::Editor));
+    s.send(Message::AskClearEdit);
+    assert!(s.app.confirm.is_none(), "nothing to clear");
+    s.send(Message::Ed(EdMsg::Add(clip.clone())));
+    s.send(Message::Ed(EdMsg::Add(clip.clone())));
+    s.app.toasts.clear();
+    s.shoot("clear-before");
+    s.send(Message::AskClearEdit);
+    s.shoot("clear-asks");
+    s.send(Message::CancelConfirm);
+    assert_eq!(s.app.editor.timeline.clips.len(), 2);
+    s.send(Message::AskClearEdit);
+    s.send(Message::ClearEdit);
+    s.shoot_after("clear-half", Duration::from_millis(70));
+    s.shoot("clear-after");
+    assert!(s.app.confirm.is_none() && s.app.editor.timeline.is_empty() && clip.exists());
+    s.send(Message::Ed(EdMsg::Undo));
+    assert_eq!(s.app.editor.timeline.clips.len(), 2);
+}
+
 /// Leaving out something that was taken for a game.
 #[test]
 #[ignore = "draws pictures to look at"]

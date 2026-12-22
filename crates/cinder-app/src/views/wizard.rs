@@ -445,7 +445,7 @@ fn quality(app: &Cinder) -> El<'_> {
     column![column![tiles, own_quality(app)], advanced(app, Drawer::Setup, "10-bit colour, HDR, codec", count, rows(skin, items))]
         .push(crate::transitions::fold(
             // (The sliders say so themselves.)
-            note(skin, Icon::Info, format!("{}×{} at {} fps, about {} Mb/s.", p.width, p.height, p.fps, p.bitrate_kbps / 1000)),
+            note(skin, Icon::Info, format!("{}×{} at {} fps, {} {} Mb/s.", p.width, p.height, p.fps, if p.rate_control == cinder_core::preset::RateControl::Quality { "up to" } else { "about" }, p.bitrate_kbps / 1000)),
             1.0 - app.drawer_progress(Drawer::Quality),
         ))
         .spacing(skin.sp(1.75))

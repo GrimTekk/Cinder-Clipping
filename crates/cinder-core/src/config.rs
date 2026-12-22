@@ -247,6 +247,10 @@ pub struct Capture {
     pub preset: Preset,
     /// Used when `preset` is `Custom`.
     pub custom: EncoderProfile,
+    /// Whether `custom` has been looked at since presets go by quality.
+    /// (Not there, so false, in files from before.)
+    #[serde(default)]
+    pub by_quality: bool,
     pub replay_enabled: bool,
     /// How much the buffer holds (its maximum length).
     pub replay_seconds: u32,
@@ -296,6 +300,7 @@ impl Default for Capture {
         Self {
             preset: Preset::Balanced1080p60,
             custom: Preset::Balanced1080p60.profile(),
+            by_quality: true,
             replay_enabled: true,
             replay_seconds: 120,
             // A minute per clip from a two-minute buffer, and a fresh start
@@ -340,9 +345,9 @@ impl Capture {
         const PACKET_COST: u64 = 64;
         let p = self.profile();
         let mut media = p.estimated_bytes_per_second(AUDIO_TRACKS as u32) as f64;
-        // Quality-based rate control spends more bits on 10-bit and HDR
-        // footage; bitrate modes are held to their bitrate either way.
-        if !p.rate_control.uses_bitrate() {
+        // A fixed quantiser spends more bits on 10-bit and HDR footage; the
+        // other modes are held to their bitrate either way.
+        if p.rate_control == crate::preset::RateControl::Cqp {
             if p.bit_depth >= 10 {
                 media *= 1.15;
             }
@@ -768,6 +773,15 @@ impl Config {
                 if c.storage.share_limit_mb == 10 {
                     c.storage.share_limit_mb = 20;
                 }
+                // Presets now record to a quality, within their bitrate. Own
+                // values whose bitrate came with a preset follow, once; a
+                // bitrate the user chose is kept, and so is going back.
+                if !c.capture.by_quality {
+                    if c.capture.custom.is_old_preset_rate() {
+                        c.capture.custom.rate_control = crate::preset::RateControl::Quality;
+                    }
+                    c.capture.by_quality = true;
+                }
                 Ok(c)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -994,6 +1008,26 @@ mod tests {
         let back = Config::load(&path).unwrap();
         assert_eq!(back, c);
         assert_eq!(back.capture.profile().fps, 144);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn own_values_from_a_preset_go_by_quality_once() {
+        use crate::preset::RateControl;
+        let dir = std::env::temp_dir().join(format!("cinder-quality-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let old = |kbps: u32, max: u32| format!("[capture]\npreset = \"custom\"\n[capture.custom]\nwidth = 2560\nheight = 1440\nfps = 120\nrate_control = \"vbr\"\nbitrate_kbps = {kbps}\nmax_bitrate_kbps = {max}\nqp = 24\n");
+        std::fs::write(&path, old(45_000, 60_000)).unwrap();
+        let mut c = Config::load(&path).unwrap();
+        assert_eq!((c.capture.custom.rate_control, c.capture.custom.fps), (RateControl::Quality, 120));
+        // Going back to a bitrate is the user's to do, and stays.
+        c.capture.custom.rate_control = RateControl::Vbr;
+        std::fs::write(&path, toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(Config::load(&path).unwrap().capture.custom.rate_control, RateControl::Vbr);
+        // So does a bitrate of one's own.
+        std::fs::write(&path, old(33_000, 50_000)).unwrap();
+        assert_eq!(Config::load(&path).unwrap().capture.custom.rate_control, RateControl::Vbr);
         std::fs::remove_dir_all(dir).ok();
     }
 }
