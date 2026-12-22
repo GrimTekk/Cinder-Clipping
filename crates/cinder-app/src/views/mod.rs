@@ -10,7 +10,7 @@ mod home;
 mod library;
 pub mod menu;
 pub mod meter;
-mod overlay;
+pub(crate) mod overlay;
 mod viewer;
 mod settings;
 pub mod wizard;

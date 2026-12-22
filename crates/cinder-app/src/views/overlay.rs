@@ -2,10 +2,12 @@
 //! its settings page, where widgets are added, dragged and resized.
 
 use super::{button, hue, panel, setting, switch, El, Kind, Size};
-use crate::app::{edit, Cinder, Message};
+use crate::app::{edit, Cinder, Message, SettingsPage, Tab};
 use crate::icons::Icon;
 use crate::style::{Skin, Type};
-use cinder_core::overlay::{Widget, WidgetKind};
+use cinder_core::overlay::{age_fade, move_widget, resize_widget, settle, slot_fade, Part, Widget, WidgetKind, HISTORY_LIFE, HISTORY_SLOTS, IDLE};
+use iced::border::Radius;
+use iced::keyboard::{key::Named, Key, Modifiers};
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Path};
 use iced::widget::{column, container, responsive, row, text, Canvas, Row};
@@ -27,52 +29,45 @@ fn fitted(b: Sz, aspect: f32) -> Rectangle {
 
 /// Draw every widget over the picture at `pic`.
 pub fn draw(frame: &mut Frame, skin: Skin, pic: Rectangle, widgets: &[Widget], keys: &KeyState) {
-    for wd in widgets {
-        let (x, y, w, h) = wd.rect(pic.width, pic.height);
-        let (x, y) = (pic.x + x, pic.y + y);
+    let mut widgets = widgets.to_vec();
+    settle(&mut widgets, pic.width / pic.height.max(1.0));
+    let centred = |frame: &mut Frame, p: &Part, size: f32, color: Color, font: iced::Font| {
+        frame.fill_text(canvas::Text {
+            content: p.label.clone(),
+            position: Point::new(pic.x + p.x + p.w / 2.0, pic.y + p.y + p.h / 2.0),
+            color,
+            size: size.into(),
+            font,
+            align_x: iced::widget::text::Alignment::Center,
+            align_y: iced::alignment::Vertical::Center,
+            ..canvas::Text::default()
+        });
+    };
+    let fill = |frame: &mut Frame, p: &Part, color: Color| {
+        let [top_left, top_right, bottom_right, bottom_left] = p.radius;
+        frame.fill(&Path::rounded_rectangle(Point::new(pic.x + p.x, pic.y + p.y), Sz::new(p.w, p.h), Radius { top_left, top_right, bottom_right, bottom_left }), color);
+    };
+    let idle = Color::from_rgb8((IDLE >> 16) as u8, (IDLE >> 8) as u8, IDLE as u8);
+    for wd in &widgets {
         let op = wd.opacity;
         match wd.kind {
             WidgetKind::History => {
-                const SLOTS: usize = 5;
-                let slot = w / SLOTS as f32;
-                for (j, (age, combo)) in keys.recent.iter().take(SLOTS).enumerate() {
-                    let fade = (1.0 - age / 2.5).clamp(0.0, 1.0) * op * (1.0 - j as f32 / SLOTS as f32 * 0.6);
+                for (j, (age, combo)) in keys.recent.iter().take(HISTORY_SLOTS).enumerate() {
+                    let fade = op * slot_fade(j) * age_fade(*age);
                     if fade <= 0.01 {
                         continue;
                     }
-                    let cx = x + w - slot * (j as f32 + 0.5);
-                    let size = (h * 0.5).max(8.0);
-                    let tw = combo.chars().count() as f32 * size * 0.58 + size * 0.8;
-                    frame.fill(&Path::rounded_rectangle(Point::new(cx - tw / 2.0, y + h * 0.15), Sz::new(tw, h * 0.7), (h * 0.18).into()), Color { a: 0.55 * fade, ..Color::BLACK });
-                    frame.fill_text(canvas::Text {
-                        content: combo.clone(),
-                        position: Point::new(cx, y + h / 2.0),
-                        color: Color { a: fade, ..Color::WHITE },
-                        size: size.into(),
-                        font: skin.weight(iced::font::Weight::Semibold),
-                        align_x: iced::widget::text::Alignment::Center,
-                        align_y: iced::alignment::Vertical::Center,
-                        ..canvas::Text::default()
-                    });
+                    let pill = wd.pill(pic.width, pic.height, j, combo);
+                    fill(frame, &pill, Color { a: 0.6 * fade, ..idle });
+                    centred(frame, &pill, pill.text.max(6.0), Color { a: fade, ..Color::WHITE }, skin.weight(iced::font::Weight::Semibold));
                 }
             }
-            kind => {
-                for cap in kind.caps() {
-                    let (cx, cy, cw, ch) = (x + cap.x * w, y + cap.y * h, cap.w * w, cap.h * h);
-                    let down = keys.down.contains(&cap.code);
-                    let fill = if down { Color { a: op, ..skin.accent } } else { Color { a: 0.6 * op, ..Color::from_rgb8(0x15, 0x15, 0x1A) } };
-                    frame.fill(&Path::rounded_rectangle(Point::new(cx, cy), Sz::new(cw, ch), (ch.min(cw) * 0.22).into()), fill);
-                    if kind == WidgetKind::Keyboard || cap.label.len() <= 3 && ch > 14.0 {
-                        let size = (ch * if cap.label.chars().count() > 2 { 0.34 } else { 0.5 }).max(6.0);
-                        frame.fill_text(canvas::Text {
-                            content: cap.label.clone(),
-                            position: Point::new(cx + cw / 2.0, cy + ch / 2.0),
-                            color: Color { a: op, ..if down { skin.on_accent } else { Color::WHITE } },
-                            size: size.into(),
-                            align_x: iced::widget::text::Alignment::Center,
-                            align_y: iced::alignment::Vertical::Center,
-                            ..canvas::Text::default()
-                        });
+            _ => {
+                for part in wd.parts(pic.width, pic.height) {
+                    let down = keys.down.contains(&part.code);
+                    fill(frame, &part, if down { Color { a: op, ..skin.accent } } else { Color { a: 0.6 * op, ..idle } });
+                    if !part.label.is_empty() {
+                        centred(frame, &part, part.text.max(6.0), Color { a: op, ..if down { skin.on_accent } else { Color::WHITE } }, iced::Font::DEFAULT);
                     }
                 }
             }
@@ -106,7 +101,7 @@ pub fn editor_layer(app: &Cinder) -> Option<El<'_>> {
         return None;
     }
     let (track, src) = e.keys_at(e.playhead)?;
-    let keys = KeyState { down: track.down_at(src), recent: track.recent(src, 2.5, 5) };
+    let keys = KeyState { down: track.down_at(src), recent: track.recent(src, HISTORY_LIFE, HISTORY_SLOTS) };
     let (w, h) = e.timeline.output_size();
     Some(Canvas::new(Preview { skin: app.skin, widgets: app.config.overlay.widgets.clone(), keys, aspect: w as f32 / h.max(1) as f32 }).width(Length::Fill).height(Length::Fill).into())
 }
@@ -139,7 +134,7 @@ const HANDLE: f32 = 12.0;
 impl Layout<'_> {
     /// Example keys so every widget shows what it looks like in use.
     fn sample() -> KeyState {
-        KeyState { down: vec![17, cinder_core::overlay::KEY_LEFTSHIFT, cinder_core::overlay::BTN_LEFT], recent: vec![(0.2, "R".into()), (0.8, "Ctrl+C".into()), (1.4, "E".into())] }
+        KeyState { down: vec![17, cinder_core::overlay::KEY_LEFTSHIFT, cinder_core::overlay::BTN_LEFT], recent: vec![(0.2, "R".into()), (0.8, "Ctrl+C".into()), (1.4, "E".into()), (1.9, "Shift+W".into())] }
     }
 
     fn hit(&self, pic: Rectangle, p: Point) -> Option<Grab> {
@@ -181,15 +176,13 @@ impl canvas::Program<Message> for Layout<'_> {
                 let i = match grab {
                     Grab::Move(i, ..) | Grab::Resize(i) => i,
                 };
-                let mut wd = self.widgets.get(i)?.clone();
+                let mut all = self.widgets.to_vec();
+                let x = all.get(i)?.x;
                 match grab {
-                    Grab::Move(_, gx, gy) => {
-                        wd.x = fx - gx;
-                        wd.y = fy - gy;
-                    }
-                    Grab::Resize(_) => wd.w = fx - wd.x,
+                    Grab::Move(_, gx, gy) => move_widget(&mut all, i, fx - gx, fy - gy, ASPECT),
+                    Grab::Resize(_) => resize_widget(&mut all, i, fx - x, ASPECT),
                 }
-                wd.clamp(ASPECT);
+                let wd = all.swap_remove(i);
                 Some(canvas::Action::publish(Message::OverlayWidget(i, wd)).and_capture())
             }
             mouse::Event::ButtonReleased(mouse::Button::Left) => {
@@ -204,8 +197,9 @@ impl canvas::Program<Message> for Layout<'_> {
         let skin = self.skin;
         let mut frame = Frame::new(renderer, bounds.size());
         let pic = fitted(bounds.size(), ASPECT);
-        // A stand-in for a game: a dark picture with a faint grid.
-        frame.fill(&Path::rounded_rectangle(pic.position(), pic.size(), 8.0.into()), Color::from_rgb8(0x1B, 0x1D, 0x26));
+        // A stand-in for a game: a picture with a faint grid, light enough for
+        // the dark keys to show on it.
+        frame.fill(&Path::rounded_rectangle(pic.position(), pic.size(), 8.0.into()), Color::from_rgb8(0x3A, 0x40, 0x52));
         let grid = canvas::Stroke::default().with_color(Color { a: 0.05, ..Color::WHITE }).with_width(1.0);
         for k in 1..8 {
             let x = pic.x + pic.width * k as f32 / 8.0;
@@ -242,6 +236,48 @@ impl canvas::Program<Message> for Layout<'_> {
             None => mouse::Interaction::default(),
         }
     }
+}
+
+// ---- keys and adding --------------------------------------------------------------------
+
+/// A nudge with the arrows, and with Shift held, in pixels of a 1080p picture.
+const NUDGE: (f32, f32) = (4.0, 40.0);
+
+/// What a key does to the selected part while the layout is on screen.
+pub fn key(app: &Cinder, key: &Key, mods: Modifiers) -> Option<Message> {
+    if app.tab != Tab::Settings || app.settings_page != SettingsPage::Overlay || mods.control() || mods.alt() || mods.logo() {
+        return None;
+    }
+    let i = app.overlay_selected.filter(|&i| i < app.config.overlay.widgets.len())?;
+    let step = if mods.shift() { NUDGE.1 } else { NUDGE.0 };
+    let (dx, dy) = match key {
+        Key::Named(Named::Delete | Named::Backspace) => return Some(remove(i)),
+        Key::Named(Named::Escape) => return Some(Message::OverlaySelect(None)),
+        Key::Named(Named::ArrowLeft) => (-step, 0.0),
+        Key::Named(Named::ArrowRight) => (step, 0.0),
+        Key::Named(Named::ArrowUp) => (0.0, -step),
+        Key::Named(Named::ArrowDown) => (0.0, step),
+        _ => return None,
+    };
+    Some(edit(move |c| {
+        if let Some(w) = c.overlay.widgets.get(i) {
+            let (x, y) = (w.x + dx / 1920.0, w.y + dy / 1080.0);
+            move_widget(&mut c.overlay.widgets, i, x, y, ASPECT);
+        }
+    }))
+}
+
+/// Take the selected part off the picture; its Add button brings it back.
+pub fn remove(i: usize) -> Message {
+    Message::OverlayRemove(i)
+}
+
+/// A new part of `kind`, placed where it covers none of `widgets`.
+pub fn new_widget(widgets: &[Widget], kind: WidgetKind) -> Widget {
+    let mut all = widgets.to_vec();
+    all.push(Widget { kind, x: 0.4, y: 0.4, w: kind.start_width(), opacity: 0.9 });
+    settle(&mut all, ASPECT);
+    all.remove(all.len() - 1)
 }
 
 // ---- the settings page ------------------------------------------------------------------
@@ -281,29 +317,25 @@ pub fn page(app: &Cinder) -> El<'_> {
     }))
     .spacing(8);
     let mut tools = column![row![text("Add").size(skin.type_size(Type::Label)).style(skin.muted_text()), add].spacing(12).align_y(iced::Alignment::Center)].spacing(skin.sp(1.0));
-    match selected {
-        Some(i) => {
-            let wd = &widgets[i];
-            tools = tools.push(
-                row![
-                    text(wd.kind.label()).size(skin.type_size(Type::Label)).font(skin.weight(iced::font::Weight::Medium)).width(120),
-                    text("Opacity").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
-                    super::settings::slide(skin, 0.2..=1.0, wd.opacity, 0.05, format!("{:.0}%", wd.opacity * 100.0), move |v| edit(move |c| {
-                        if let Some(w) = c.overlay.widgets.get_mut(i) {
-                            w.opacity = v;
-                        }
-                    })),
-                    iced::widget::space::horizontal(),
-                    button(skin, Kind::Ghost, Some(Icon::Trash2), "Remove", Some(Message::OverlayRemove(i)), Size::Sm),
-                ]
-                .spacing(12)
-                .align_y(iced::Alignment::Center),
-            );
-        }
-        None => {
-            tools = tools.push(text("Drag a widget to move it; select it and drag its corner to resize.").size(skin.type_size(Type::Caption)).style(skin.muted_text()));
-        }
+    if let Some(i) = selected {
+        let wd = &widgets[i];
+        tools = tools.push(
+            row![
+                text(wd.kind.label()).size(skin.type_size(Type::Label)).font(skin.weight(iced::font::Weight::Medium)).width(120),
+                text("Opacity").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+                super::settings::slide(skin, 0.2..=1.0, wd.opacity, 0.05, format!("{:.0}%", wd.opacity * 100.0), move |v| edit(move |c| {
+                    if let Some(w) = c.overlay.widgets.get_mut(i) {
+                        w.opacity = v;
+                    }
+                })),
+                iced::widget::space::horizontal(),
+                button(skin, Kind::Ghost, Some(Icon::Trash2), "Remove", Some(remove(i)), Size::Sm),
+            ]
+            .spacing(12)
+            .align_y(iced::Alignment::Center),
+        );
     }
+    tools = tools.push(text("Drag a part to move it; select it and drag its corner to resize. Arrow keys nudge it (Shift for more), Backspace removes it, Esc deselects.").size(skin.type_size(Type::Caption)).style(skin.muted_text()));
     column![
         panel(skin, Icon::Keyboard, hue::ORANGE, "Keystroke overlay", "Show your keys and clicks in clips, like a streamer's input display.", None, about),
         panel(skin, Icon::LayoutGrid, hue::PURPLE, "Layout", "Where each part sits on the picture, at any resolution.", None, column![canvas, tools].spacing(skin.sp(1.5))),
