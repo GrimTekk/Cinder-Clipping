@@ -125,7 +125,7 @@ pub fn view(app: &Cinder) -> El<'_> {
         page = page.push(card);
     }
     page = page.push(row![column![build, links].spacing(skin.sp(2.0)).width(Length::FillPortion(1)), container(credits).width(Length::FillPortion(1))].spacing(skin.sp(2.0)));
-    skin.page(page.max_width(1100))
+    skin.page(page)
         .height(Length::Fill)
         .into()
 }

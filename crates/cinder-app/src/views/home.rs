@@ -31,8 +31,8 @@ fn header(app: &Cinder) -> El<'_> {
     let (color, headline, detail) = status_line(app);
     let title = column![
         row![
-            text("Recent clips").size(skin.type_size(Type::Display) + 8.0).font(skin.type_font(Type::Title)).line_height(1.0),
-            pressable(row![text("See all").size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)), icon(Icon::ChevronRight, 14.0, skin.text)].spacing(4).align_y(Alignment::Center))
+            text("Recent clips").size(skin.type_size(Type::Display) + if app.window_width < 1000.0 { 2.0 } else { 8.0 }).font(skin.type_font(Type::Title)).line_height(1.0),
+            pressable(row![text("See all").size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).wrapping(iced::widget::text::Wrapping::None), icon(Icon::ChevronRight, 14.0, skin.text)].spacing(4).align_y(Alignment::Center))
                 .on_press(Message::SelectTab(Tab::Clips))
                 .padding([7.0, 14.0])
                 .speed(skin.motion)
@@ -85,7 +85,7 @@ fn round(skin: Skin, glyph: Icon, msg: Option<Message>) -> El<'static> {
 /// The newest video large, the next three beside it.
 fn clips(app: &Cinder) -> El<'_> {
     let skin = app.skin;
-    let videos: Vec<&LibraryItem> = app.library.iter().filter(|i| i.is_video()).take(4).collect();
+    let videos: Vec<&LibraryItem> = app.library.iter().filter(|i| i.is_video()).take(7).collect();
     let Some((first, rest)) = videos.split_first() else {
         return container(
             row![
@@ -112,13 +112,21 @@ fn clips(app: &Cinder) -> El<'_> {
     let first: &LibraryItem = first;
     let rest: Vec<&LibraryItem> = rest.to_vec();
     let stacked = app.window_width < STACK_BELOW;
+    let tall = app.window_height;
     responsive(move |size| {
         let gap = skin.sp(2.0);
-        let big_w = if stacked { size.width } else { size.width * 0.58 };
+        // Wide enough for two columns of clips beside the newest.
+        let wide = !stacked && size.width >= 1400.0 && rest.len() > 3;
+        let share = if wide { 48 } else { 58 };
+        let big_w = if stacked { size.width } else { size.width * share as f32 / 100.0 };
         // The card's height at 16:9 inside its edge.
-        let big_h = ((big_w - 2.0 * INSET) * 9.0 / 16.0 + 2.0 * INSET).min(440.0);
+        let big_h = ((big_w - 2.0 * INSET) * 9.0 / 16.0 + 2.0 * INSET).min((tall * 0.42).max(440.0));
         let big = featured(app, first, big_h);
-        let mut list = Column::with_children(rest.iter().map(|i| side_clip(app, i))).spacing(gap * 0.6);
+        // Their pictures fill the height beside it, with room for the words.
+        let side_w = (size.width * (100 - share) as f32 / 100.0 - gap) / if wide { 2.0 } else { 1.0 };
+        let side_h = ((big_h + 84.0 - gap * 1.2) / 3.0 - 12.0).min((side_w - 200.0) * 9.0 / 16.0).max(112.0);
+        let column = |from: usize, to: usize| Column::with_children(rest[from..to].iter().map(|i| side_clip(app, i, side_h))).spacing(gap * 0.6).width(Length::FillPortion(1));
+        let mut list = column(0, rest.len().min(3));
         // Room left beside the newest clip: say what will fill it.
         if rest.len() < 3 && !stacked {
             let tip = container(
@@ -139,7 +147,8 @@ fn clips(app: &Cinder) -> El<'_> {
         let r: El<'_> = if stacked {
             column![big, list].spacing(gap).into()
         } else {
-            row![container(big).width(Length::FillPortion(58)), container(list).width(Length::FillPortion(42))].spacing(gap).into()
+            let beside: El<'_> = if wide { row![list, column(3, rest.len())].spacing(gap).into() } else { list.into() };
+            row![container(big).width(Length::FillPortion(share)), container(beside).width(Length::FillPortion(100 - share))].spacing(gap).into()
         };
         r
     })
@@ -179,11 +188,11 @@ fn featured<'a>(app: &'a Cinder, item: &'a LibraryItem, h: f32) -> El<'a> {
     crate::transitions::reveal(tile, app.arrived(&item.path), 0.0, skin.bg).into()
 }
 
-fn side_clip<'a>(app: &'a Cinder, item: &'a LibraryItem) -> El<'a> {
+fn side_clip<'a>(app: &'a Cinder, item: &'a LibraryItem, h: f32) -> El<'a> {
     let skin = app.skin;
     let mut meta = vec![item.when()];
     meta.push(human_bytes(item.bytes));
-    let pic = container(super::library::thumb(app, item, 112.0, skin.radius)).width(200);
+    let pic = container(super::library::thumb(app, item, h, skin.radius)).width((h * 16.0 / 9.0).round());
     let mut words = column![
         text(item.display_title()).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Semibold)).wrapping(iced::widget::text::Wrapping::None),
         text(meta.join(" · ")).size(skin.type_size(Type::Caption)).style(skin.muted_text()).wrapping(iced::widget::text::Wrapping::None),
@@ -278,6 +287,10 @@ fn tiles(app: &Cinder) -> El<'_> {
         s.game.is_some(),
         Some(Message::OpenGamesSettings),
     );
+    let game = match &s.game {
+        Some(name) => container(super::menu::with_menu(game, super::menu::MenuTarget::Game(name.clone()))).width(Length::FillPortion(1)).into(),
+        None => game,
+    };
     let recording = s.recording != RecordingState::Idle;
     let can_record = recording || app.config.hotkeys.is_on(Action::ToggleRecording);
     let rec = tile(

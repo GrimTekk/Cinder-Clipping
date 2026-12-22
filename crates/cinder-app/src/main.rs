@@ -8,6 +8,7 @@ mod chat_copy;
 mod doctor;
 mod drag_out;
 mod editor;
+mod find;
 mod hotkeys;
 mod icons;
 mod ipc;

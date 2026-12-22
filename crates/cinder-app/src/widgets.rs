@@ -386,7 +386,8 @@ impl<'a, Message: 'a, Renderer: iced::advanced::Renderer + 'a> Widget<Message, T
         let st = tree.state.downcast_mut::<TrackState>();
         let ms = Duration::from_millis((280.0 * self.speed) as u64);
         let mut changed = false;
-        if st.index != self.index {
+        // (With nothing selected it fades out where it is.)
+        if self.index.is_some() && st.index != self.index {
             // Start from wherever the pill is drawn right now.
             let current = st.index.and_then(|i| option_rect(layout, i)).map(|to| match st.from {
                 Some(from) => lerp_rect(from, to, st.progress.interpolate_with(|v| v, now)),

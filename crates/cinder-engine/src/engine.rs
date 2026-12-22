@@ -950,7 +950,8 @@ impl Engine {
                     self.request_snapshot(kind, Some(area));
                 }
             }
-            EngineMsg::Game(g) => self.on_game(g),
+            // (An old watcher may still say so just after it was excluded.)
+            EngineMsg::Game(g) => self.on_game(g.filter(|g| !self.config.games.excludes(&g.name))),
             EngineMsg::Games(g) => self.controls.set_games(g),
             EngineMsg::Preview(p) => {
                 if self.preview_size.is_some() {
@@ -1082,6 +1083,9 @@ impl Engine {
             }
         }
         self.restart_detector();
+        if self.game.as_ref().is_some_and(|g| self.config.games.excludes(g) || !self.config.games.detection_enabled) {
+            self.on_game(None);
+        }
         if !self.privacy_delay() {
             self.drain_delayed(true);
         }

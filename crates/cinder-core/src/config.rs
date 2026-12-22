@@ -696,11 +696,22 @@ pub struct Games {
     pub detect_launchers: bool,
     pub default_action: GameAction,
     pub rules: Vec<GameRule>,
+    /// Never taken for a game, whatever else says so: the exact name of a
+    /// game, or of its program, Flatpak or window class.
+    pub excluded: Vec<String>,
+}
+
+impl Games {
+    /// Whether an app known by `name` is on the exclusion list.
+    pub fn excludes(&self, name: &str) -> bool {
+        let name = name.trim();
+        !name.is_empty() && self.excluded.iter().any(|e| e.trim().to_lowercase() == name.to_lowercase())
+    }
 }
 
 impl Default for Games {
     fn default() -> Self {
-        Self { detection_enabled: true, detect_launchers: true, default_action: GameAction::BufferOnly, rules: Vec::new() }
+        Self { detection_enabled: true, detect_launchers: true, default_action: GameAction::BufferOnly, rules: Vec::new(), excluded: Vec::new() }
     }
 }
 

@@ -12,7 +12,7 @@ pub mod menu;
 pub mod meter;
 pub(crate) mod overlay;
 mod viewer;
-mod settings;
+pub mod settings;
 pub mod wizard;
 
 use crate::app::{Cinder, Message, Tab, Toast, ToastKind};
@@ -470,7 +470,7 @@ fn sidebar(app: &Cinder) -> El<'_> {
 
     container(column)
         .padding(Padding { top: skin.sp(2.5), bottom: skin.sp(2.0), left: skin.sp(1.5), right: skin.sp(1.5) })
-        .width(if compact { 76.0 } else { 232.0 })
+        .width(if compact { SIDEBAR_COMPACT } else { SIDEBAR })
         .height(Length::Fill)
         .style(skin.sidebar())
         .into()
@@ -840,6 +840,7 @@ fn section_look(title: &str) -> Option<(Icon, Color, &'static str)> {
         "Quality preset" => (Icon::Sparkles, hue::PINK, "Higher quality uses more space and power."),
         "Space used" => (Icon::HardDrive, hue::BLUE, ""),
         "Theme" => (Icon::Palette, hue::PINK, ""),
+        "Excluded apps" => (Icon::Ban, hue::RED, "Never taken for a game. Right-click a game's name to add it here."),
         "Your games and rules" => (Icon::Gamepad2, hue::GREEN, "What happens when each game starts."),
         "Global shortcuts" => (Icon::Keyboard, hue::ORANGE, "These work while you play."),
         "Extra clip keys" => (Icon::Scissors, hue::YELLOW, "Keys that save a different length than Save clip."),
@@ -856,7 +857,7 @@ pub fn setting<'a>(skin: Skin, label: &'a str, hint: &'a str, control: impl Into
     if !hint.is_empty() {
         left = left.push(text(hint).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
     }
-    row![left, control.into()].spacing(skin.sp(3.0)).align_y(Alignment::Center).into()
+    transitions::spot(skin, label, 8.0, row![left, control.into()].spacing(skin.sp(3.0)).align_y(Alignment::Center)).into()
 }
 
 /// A setting whose control needs the full width (lists, sliders with end
@@ -866,7 +867,7 @@ pub fn setting_block<'a>(skin: Skin, label: &'a str, hint: &'a str, control: imp
     if !hint.is_empty() {
         head = head.push(text(hint).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
     }
-    column![head, container(control).width(Length::Fill)].spacing(skin.sp(1.25)).into()
+    transitions::spot(skin, label, 8.0, column![head, container(control).width(Length::Fill)].spacing(skin.sp(1.25))).into()
 }
 
 /// Width of every inline slider in a setting row, so they line up.
@@ -1155,5 +1156,37 @@ pub fn panel<'a>(skin: Skin, which: Icon, color: Color, title: &'a str, about: &
     if let Some(t) = trailing {
         head = head.push(t);
     }
-    container(column![head, divider(skin), content.into()].spacing(skin.sp(1.75))).padding(skin.sp(2.25)).width(Length::Fill).style(skin.card()).into()
+    let card = container(column![head, divider(skin), content.into()].spacing(skin.sp(1.75))).padding(skin.sp(2.25)).width(Length::Fill).style(skin.card());
+    transitions::spot(skin, title, 2.0, card).into()
+}
+
+/// Which side of a wide page a card goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// Cards that fill the page: under each other, or side by side where there
+/// is room for two that are both comfortable to use.
+pub fn cards<'a>(skin: Skin, width: f32, items: Vec<(Side, El<'a>)>) -> El<'a> {
+    let gap = skin.sp(2.0);
+    if width < TWO_COLUMNS {
+        return Column::with_children(items.into_iter().map(|(_, e)| e)).spacing(gap).into();
+    }
+    let (left, right): (Vec<_>, Vec<_>) = items.into_iter().partition(|(s, _)| *s == Side::Left);
+    let side = |v: Vec<(Side, El<'a>)>| Column::with_children(v.into_iter().map(|(_, e)| e)).spacing(gap).width(Length::FillPortion(1));
+    row![side(left), side(right)].spacing(gap).into()
+}
+
+/// From this width on, [`cards`] go in two columns.
+const TWO_COLUMNS: f32 = 1180.0;
+
+const SIDEBAR: f32 = 232.0;
+const SIDEBAR_COMPACT: f32 = 76.0;
+
+/// How wide what is on a page can be.
+pub fn page_width(app: &Cinder) -> f32 {
+    let skin = app.skin;
+    app.window_width - if app.window_width < COMPACT_BELOW { SIDEBAR_COMPACT } else { SIDEBAR } - skin.sp(3.5) - skin.gutter()
 }

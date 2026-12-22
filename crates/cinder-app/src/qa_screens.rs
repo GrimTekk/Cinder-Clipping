@@ -57,10 +57,25 @@ impl Stage {
             let next = self.rt.block_on(async { tokio::time::timeout(left, stream.next()).await });
             match next {
                 Ok(Some(iced_runtime::Action::Output(m))) => self.send(m),
+                Ok(Some(iced_runtime::Action::Widget(op))) => self.operate(op),
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => return,
             }
         }
+    }
+
+    /// Focus, scroll and the like, as the window does them.
+    fn operate(&mut self, op: Box<dyn iced::advanced::widget::Operation>) {
+        use iced::advanced::widget::operation::Outcome;
+        let mut ui = UserInterface::build(self.app.view(iced::window::Id::unique()), self.size, self.cache.take().unwrap(), &mut self.renderer);
+        let mut next = Some(op);
+        while let Some(mut op) = next.take() {
+            ui.operate(&self.renderer, op.as_mut());
+            if let Outcome::Chain(more) = op.finish() {
+                next = Some(more);
+            }
+        }
+        self.cache = Some(ui.into_cache());
     }
 
     /// Give the interface these events, with the cursor at `at`.
@@ -891,9 +906,7 @@ fn qa_screens_overlay() {
 
 /// The Audio page and every Settings tab, "Advanced" closed and open, at the
 /// usual window sizes and once in a very tall window to see all of each.
-#[test]
-#[ignore = "draws pictures to look at"]
-fn qa_screens_settings() {
+fn settings_at(sizes: &[(f32, f32)]) {
     use crate::app::{Drawer, SettingsPage, Tab};
     use cinder_engine::PlayingApp;
     let playing = |name: &str, game: Option<&str>| PlayingApp {
@@ -907,7 +920,7 @@ fn qa_screens_settings() {
         binary: name.to_lowercase(),
         app_id: String::new(),
     };
-    for (w, h) in [(1440.0, 960.0), (1280.0, 820.0), (900.0, 640.0), (1280.0, 2900.0), (900.0, 3200.0)] {
+    for &(w, h) in sizes {
         let mut s = Stage::new(Size::new(w, h));
         s.send(Message::WizardClose);
         s.app.toasts.clear();
@@ -953,6 +966,18 @@ fn qa_screens_settings() {
         s.send(Message::ToggleDrawer(Drawer::Audio));
         s.app.config.audio = audio;
     }
+}
+
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_settings() {
+    settings_at(&[(1440.0, 960.0), (1280.0, 820.0), (900.0, 640.0)]);
+}
+
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_settings_large() {
+    settings_at(&[(1920.0, 1080.0), (1280.0, 2900.0), (900.0, 3200.0)]);
 }
 
 /// Popups and menus coming and going, and lists opened on a scrolled page.
@@ -1047,6 +1072,167 @@ fn qa_screens_popups() {
     s.shoot_after("advanced-closing", ms(20));
 }
 
+/// Every setting can be found: going to it opens its page, its Advanced if
+/// it is in there, and scrolls to where it is lit up.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_find() {
+    use crate::app::{SettingsPage, Tab};
+    use crate::find::{Place, INDEX, PAGE, SPOT};
+    use iced::advanced::widget::{operation, Id, Operation};
+    use iced::{Rectangle, Vector};
+    use std::sync::{Arc, Mutex};
+    type Seen = Arc<Mutex<(Option<(Rectangle, Vector)>, Vec<Rectangle>)>>;
+    struct Look(Seen);
+    impl Operation for Look {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn scrollable(&mut self, id: Option<&Id>, bounds: Rectangle, _: Rectangle, by: Vector, _: &mut dyn operation::Scrollable) {
+            if id == Some(&Id::new(PAGE)) {
+                self.0.lock().unwrap().0 = Some((bounds, by));
+            }
+        }
+        fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+            if id == Some(&Id::new(SPOT)) {
+                self.0.lock().unwrap().1.push(bounds);
+            }
+        }
+    }
+    for (w, h) in [(1280.0, 820.0), (1920.0, 1080.0)] {
+        let mut s = Stage::new(Size::new(w, h));
+        s.send(Message::WizardClose);
+        let mut wrong = Vec::new();
+        for (i, e) in INDEX.iter().enumerate() {
+            s.app.drawers.clear();
+            s.send(Message::SelectTab(Tab::Settings));
+            s.send(Message::SettingsGo(i));
+            let seen = Seen::default();
+            s.operate(Box::new(Look(seen.clone())));
+            let seen = seen.lock().unwrap();
+            let there = match (seen.0, seen.1.as_slice()) {
+                (Some((page, by)), [spot]) => spot.y - by.y >= page.y - 1.0 && spot.y - by.y + spot.height.min(60.0) <= page.y + page.height + 1.0,
+                _ => false,
+            };
+            if !there {
+                wrong.push(format!("{} in {}: {:?}", e.label, e.place.label(), *seen));
+            }
+        }
+        assert!(wrong.is_empty(), "{w}: {wrong:#?}");
+        let size = format!("{w}x{h}");
+        s.send(Message::SelectTab(Tab::Settings));
+        s.send(Message::SelectSettings(SettingsPage::General));
+        s.app.drawers.clear();
+        s.shoot(&format!("found-none-{size}"));
+        for c in ["m", "mi", "mic"] {
+            s.send(Message::SettingsSearch(c.into()));
+        }
+        s.shoot(&format!("found-{size}"));
+        s.send(Message::SettingsSearch("zebra".into()));
+        s.shoot(&format!("found-nothing-{size}"));
+        s.send(Message::SelectSettings(SettingsPage::Overlay));
+        s.shoot(&format!("found-overlay-page-{size}"));
+        s.send(Message::SettingsSearch("spill".into()));
+        s.send(Message::SettingsFirst);
+        assert!(s.app.settings_search.is_empty() && s.app.settings_page == SettingsPage::Capture);
+        s.app.now = Instant::now();
+        s.send(Message::Frame(Instant::now() + Duration::from_millis(600)));
+        // (The menu's highlight comes back in its own time.)
+        s.shoot(&format!("found-lit-{size}"));
+        std::thread::sleep(Duration::from_millis(400));
+        s.shoot(&format!("found-lit-{size}"));
+        s.send(Message::Frame(Instant::now() + Duration::from_secs(5)));
+        assert_eq!(s.app.skin.spot.1, 0.0, "and goes out");
+        s.send(Message::SettingsGo(INDEX.iter().position(|e| e.place == Place::Audio && e.advanced).unwrap()));
+        assert_eq!(s.app.tab, Tab::Audio);
+        s.send(Message::Frame(Instant::now() + Duration::from_millis(600)));
+        s.shoot(&format!("found-audio-{size}"));
+    }
+}
+
+/// Setup: every step with its Advanced, and a quality of one's own.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_setup() {
+    use crate::app::{Drawer, QualityDraft};
+    use cinder_core::preset::Preset;
+    let mut s = Stage::new(Size::new(1280.0, 860.0));
+    for step in 0..crate::views::wizard::STEPS {
+        s.send(Message::WizardStep(step));
+        s.app.toasts.clear();
+        assert!(!s.app.drawer_open(Drawer::Setup));
+        s.shoot(&format!("step-{step}"));
+        if (2..=8).contains(&step) && step != 7 {
+            s.send(Message::ToggleDrawer(Drawer::Setup));
+            s.shoot(&format!("step-{step}-advanced"));
+        }
+    }
+    s.send(Message::WizardStep(3));
+    let was = s.app.config.capture.profile();
+    s.app.now = Instant::now();
+    s.send(Message::OwnQuality);
+    s.shoot_after("own-half", Duration::from_millis(40));
+    s.shoot("own");
+    assert_eq!((s.app.config.capture.preset, s.app.config.capture.profile()), (Preset::Custom, was.clone()), "from the preset it was on");
+    // Dragging changes only what is shown; letting go changes the quality.
+    let d = QualityDraft { width: 2560, height: 1440, fps: 144, kbps: 50_000 };
+    s.app.quality_draft = Some(d);
+    s.shoot("own-dragging");
+    assert_eq!(s.app.config.capture.profile(), was);
+    s.send(Message::QualityDone(None));
+    let now = s.app.config.capture.profile();
+    assert_eq!((QualityDraft::of(&now), now.max_bitrate_kbps, now.codec), (d, 75_000, was.codec));
+    // One that isn't let go of (the wheel, keys) is taken a moment later.
+    s.send(Message::QualityDraft(QualityDraft { fps: 120, ..d }));
+    assert_eq!(s.app.config.capture.profile().fps, 120);
+    // By hand, on the slider itself.
+    s.shoot("own-set");
+    // Another preset folds them away.
+    s.send(crate::app::edit(|c| c.capture.preset = Preset::Light720p60));
+    assert!(!s.app.drawer_open(Drawer::Quality));
+    s.send(Message::OwnQuality);
+    assert_eq!(s.app.config.capture.profile().height, 1440, "one's own values are kept");
+}
+
+/// Leaving out something that was taken for a game.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_exclude() {
+    use crate::app::{PickerTarget, SettingsPage, Tab};
+    use crate::views::menu::MenuTarget;
+    let mut s = Stage::new(Size::new(1440.0, 900.0));
+    s.send(Message::WizardClose);
+    s.app.toasts.clear();
+    s.app.status.game = Some("Wallpaper Engine".into());
+    s.shoot("game-home");
+    // Right-click its name on Home.
+    let at = Point::new(850.0, 380.0);
+    let find = (240..860).step_by(6).flat_map(|y| (260..1400).step_by(20).map(move |x| Point::new(x as f32, y as f32))).find(|p| {
+        s.to(*p);
+        s.event(*p, mouse::Event::ButtonPressed(mouse::Button::Right));
+        s.app.menu.is_some()
+    });
+    println!("right-clicked at {find:?} (guess {at:?})");
+    assert_eq!(s.app.menu.as_ref().unwrap().target, MenuTarget::Game("Wallpaper Engine".into()));
+    s.shoot("game-menu");
+    s.send(Message::CloseMenu);
+    s.send(Message::ExcludeGame("Wallpaper Engine".into(), "Wallpaper Engine".into()));
+    assert!(s.app.config.games.excludes("wallpaper engine"));
+    s.shoot("game-excluded");
+    s.app.toasts.clear();
+    s.send(Message::SelectTab(Tab::Settings));
+    s.send(Message::SelectSettings(SettingsPage::Games));
+    s.shoot("game-settings");
+    // Adding it as a game takes it back.
+    s.send(Message::AddGameRule("Wallpaper Engine".into(), "wallpaper64.exe".into()));
+    assert!(s.app.config.games.excluded.is_empty() && s.app.config.games.rules.len() == 1);
+    s.send(Message::PickedApp(PickerTarget::Excluded, "Wallpaper Engine".into(), "wallpaper64.exe".into()));
+    assert!(PickerTarget::Excluded.contains(&s.app.config, "wallpaper64.exe"));
+    s.shoot("game-rule-off");
+    s.send(Message::Unlist(PickerTarget::Excluded, "wallpaper64.exe".into()));
+    assert!(s.app.config.games.excluded.is_empty());
+}
+
 /// Pages that scroll, at three window sizes: nothing under the scrollbar.
 /// A test for each, so they can be drawn side by side.
 fn pages_at(w: f32, h: f32) {
@@ -1084,6 +1270,12 @@ fn pages_at(w: f32, h: f32) {
 #[ignore = "draws pictures to look at"]
 fn qa_screens_pages_wide() {
     pages_at(1920.0, 1080.0);
+}
+
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_pages_widest() {
+    pages_at(2560.0, 1440.0);
 }
 
 #[test]

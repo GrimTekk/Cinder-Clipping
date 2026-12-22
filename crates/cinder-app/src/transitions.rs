@@ -390,6 +390,88 @@ impl<'a, Message: 'a> From<Fold<'a, Message>> for Element<'a, Message, Theme, Re
     }
 }
 
+// ---- found ------------------------------------------------------------------------
+
+/// Lights up around what a search led to. It takes no room of its own, and
+/// is there unlit all along, so lighting up disturbs nothing.
+pub struct Spot<'a, Message> {
+    content: Element<'a, Message, Theme, Renderer>,
+    glow: Option<f32>,
+    /// How far the light reaches past the content.
+    reach: f32,
+    skin: Skin,
+}
+
+/// `content`, known by `label` in [`Skin::spot`].
+pub fn spot<'a, Message>(skin: Skin, label: &str, reach: f32, content: impl Into<Element<'a, Message, Theme, Renderer>>) -> Spot<'a, Message> {
+    let (key, glow) = skin.spot;
+    let glow = (glow > 0.0 && key == crate::style::spot_key(label)).then_some(glow);
+    Spot { content: content.into(), glow, reach, skin }
+}
+
+impl<'a, Message> Widget<Message, Theme, Renderer> for Spot<'a, Message> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        if self.glow.is_some() {
+            operation.container(Some(&iced::advanced::widget::Id::new(crate::find::SPOT)), layout.bounds());
+        }
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) {
+        self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        if let Some(glow) = self.glow {
+            let accent = self.skin.accent;
+            renderer.fill_quad(
+                Quad {
+                    bounds: layout.bounds().expand(self.reach),
+                    border: Border { color: Color { a: 0.75 * glow, ..accent }, width: 1.5, radius: self.skin.radius.into() },
+                    shadow: self.skin.fx(Shadow { color: Color { a: 0.35 * glow, ..accent }, offset: Vector::ZERO, blur_radius: 14.0 }),
+                    snap: true,
+                },
+                Color { a: 0.1 * glow, ..accent },
+            );
+        }
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &Renderer, viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+impl<'a, Message: 'a> From<Spot<'a, Message>> for Element<'a, Message, Theme, Renderer> {
+    fn from(w: Spot<'a, Message>) -> Self {
+        Element::new(w)
+    }
+}
+
 // ---- one panel turning into another -------------------------------------------------
 
 /// A centred panel that glides from one content's size to another's, the

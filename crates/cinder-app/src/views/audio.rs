@@ -80,9 +80,10 @@ pub fn view(app: &Cinder) -> El<'_> {
             .style(skin.well()),
         );
     }
-    page = page.push(tracks(app)).push(microphone(app)).push(fine_tuning(app));
-    // As wide as the settings pages at most, so controls stay near their labels.
-    skin.page(container(page.padding(iced::Padding { bottom: 12.0, ..Default::default() })).max_width(980)).into()
+    use super::Side::{Left, Right};
+    page = page.push(super::cards(skin, super::page_width(app), vec![(Left, tracks(app)), (Right, microphone(app)), (Right, fine_tuning(app))]));
+    // (Room at the edges for what a search lights up.)
+    skin.page(container(page.padding(iced::Padding { bottom: 12.0, left: 3.0, ..Default::default() }))).id(crate::find::PAGE).height(Length::Fill).into()
 }
 
 /// The everyday microphone settings.
@@ -299,16 +300,15 @@ fn tracks(app: &Cinder) -> El<'_> {
     col = col.push(super::divider(skin)).push(track_row(app, (Icon::Gamepad2, hue::GREEN), "Game".into(), about, None, true, space::horizontal().width(0).into()));
     for (g, muted) in games {
         let name = g.clone();
-        col = col.push(
-            row![
+        let line = row![
                 space::horizontal().width(30),
                 icon(if muted { Icon::VolumeX } else { Icon::Volume2 }, 15.0, if muted { skin.muted } else { hue::GREEN }),
                 text(g).size(skin.type_size(Type::Label)).width(Length::Fill).style(Skin::colored(if muted { skin.muted } else { skin.text })),
-                small_button(skin, if muted { "Unmute" } else { "Mute" }, Message::MuteGame(name, !muted)),
+                small_button(skin, if muted { "Unmute" } else { "Mute" }, Message::MuteGame(name.clone(), !muted)),
             ]
             .spacing(14)
-            .align_y(Alignment::Center),
-        );
+            .align_y(Alignment::Center);
+        col = col.push(super::menu::with_menu(line, super::menu::MenuTarget::Game(name)));
     }
 
     let mic_live = a.mic_enabled && !app.status.mic_muted;

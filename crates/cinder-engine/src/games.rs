@@ -554,6 +554,25 @@ pub fn detect_in_front(snap: &Snapshot<'_>, cfg: &Games, ctx: &mut Context) -> (
 
 /// Every game that is running, by the same rules as [`detect`].
 fn candidates(snap: &Snapshot<'_>, cfg: &Games, ctx: &mut Context) -> Vec<Candidate> {
+    let mut found = recognised(snap, cfg, ctx);
+    if cfg.excluded.is_empty() {
+        return found;
+    }
+    let excluded = |c: &Candidate| {
+        cfg.excludes(&c.name)
+            || cfg.excludes(&c.process)
+            || c.pid.is_some_and(|pid| {
+                snap.procs.iter().filter(|p| p.pid == pid).any(|p| p.names().chain(p.sandbox_id()).any(|n| cfg.excludes(&n)))
+                    || snap.windows.iter().filter(|w| w.pid == Some(pid)).any(|w| cfg.excludes(&w.class))
+            })
+    };
+    // A game is often several processes; they all go by its name.
+    let names: Vec<String> = found.iter().filter(|c| excluded(c)).map(|c| c.name.clone()).collect();
+    found.retain(|c| !names.contains(&c.name));
+    found
+}
+
+fn recognised(snap: &Snapshot<'_>, cfg: &Games, ctx: &mut Context) -> Vec<Candidate> {
     let ignored = |name: &str| {
         let n = name.to_ascii_lowercase();
         cfg.rules.iter().any(|r| r.action == GameAction::Ignore && !r.matcher.trim().is_empty() && n.contains(&r.matcher.trim().to_ascii_lowercase()))
@@ -764,7 +783,8 @@ pub fn running_apps() -> Vec<RunningApp> {
                 Some(Sandbox::Flatpak(id)) => (id.clone(), format!("Flatpak · {id}")),
                 Some(Sandbox::Snap(id)) => (id.clone(), format!("Snap · {id}")),
                 None => {
-                    let exe = p.exe.clone().unwrap_or_else(|| p.comm.clone());
+                    // A Windows game by its own program, not Wine's.
+                    let exe = wine_exe(p).or_else(|| p.exe.clone()).unwrap_or_else(|| p.comm.clone());
                     (exe.clone(), format!("Window · {exe}"))
                 }
             },
@@ -848,8 +868,13 @@ pub fn app_display_name(entry: &str) -> String {
     if let Some((_, n)) = names.iter().find(|(m, _)| *m == e) {
         return n.clone();
     }
+    // Written the way it is meant to look, as a game's name is.
+    let aliases = audio_aliases(&e);
+    if aliases.is_empty() && entry.trim().chars().any(char::is_uppercase) {
+        return entry.trim().to_owned();
+    }
     // A reverse-DNS id: its most distinctive part ("com.spotify.Client").
-    let base = audio_aliases(&e).into_iter().last().unwrap_or_else(|| e.clone());
+    let base = aliases.into_iter().last().unwrap_or_else(|| e.clone());
     let mut c = base.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
@@ -871,7 +896,10 @@ pub fn run(watch: Watch, tx: Sender<crate::engine::EngineMsg>, stop: Arc<AtomicB
             let mut loaded = Instant::now();
             let mut scanner = ProcScanner::default();
             let mut windows = WindowWatcher::default();
-            let mut current: Option<DetectedGame> = None;
+            // Unknown to begin with: "none" is news too, to an engine that
+            // knew of a game before this watcher took over.
+            let mut current: Option<Option<DetectedGame>> = None;
+            let started = Instant::now();
             let mut games: Option<Vec<RunningGame>> = None;
             let mut focus = FocusState::default();
             let mut procs: Vec<Proc> = Vec::new();
@@ -900,8 +928,10 @@ pub fn run(watch: Watch, tx: Sender<crate::engine::EngineMsg>, stop: Arc<AtomicB
                         break;
                     }
                 }
-                if found != current {
-                    current = found.clone();
+                // (Windows may take a moment to be listed.)
+                let sure = found.is_some() || current.is_some() || started.elapsed() > Duration::from_millis(2500);
+                if sure && current.as_ref() != Some(&found) {
+                    current = Some(found.clone());
                     if tx.send(crate::engine::EngineMsg::Game(found)).is_err() {
                         break;
                     }
@@ -1000,6 +1030,59 @@ mod tests {
 
         cfg.rules = vec![GameRule { name: "".into(), matcher: "hades".into(), action: GameAction::Ignore }];
         assert_eq!(detect_in(&procs[1..], &[], &cfg, vec![]), None);
+    }
+
+    #[test]
+    fn excluded_apps_are_never_games() {
+        let mut hades = p("wine64-preloader", &["Z:\\a\\Hades.exe"]);
+        hades.pid = 7;
+        let mut two = p("wine64-preloader", &["Z:\\b\\Hades II.exe"]);
+        two.pid = 8;
+        let procs = [hades, two];
+        let seen = |cfg: &Games, procs: &[Proc]| {
+            let mut ctx = Context::default();
+            running_games(&Snapshot { procs, windows: &[] }, cfg, &mut ctx).into_iter().map(|g| g.name).collect::<Vec<_>>()
+        };
+        let mut cfg = Games::default();
+        assert_eq!(seen(&cfg, &procs), ["Hades", "Hades II"]);
+        // By name or by program, and only that very one.
+        for e in ["hades", " Hades.exe "] {
+            cfg.excluded = vec![e.into()];
+            assert_eq!(seen(&cfg, &procs), ["Hades II"], "{e}");
+            assert_eq!(detect_in(&procs[..1], &[], &cfg, vec![]), None);
+        }
+        // Even one with a rule of its own.
+        cfg.rules = vec![GameRule { name: "My game".into(), matcher: "hades.exe".into(), action: GameAction::AutoRecord }];
+        cfg.excluded = vec!["My game".into()];
+        assert!(!seen(&cfg, &procs).contains(&"My game".to_string()));
+        assert!(!cfg.excludes("") && !Games { excluded: vec!["".into()], ..Games::default() }.excludes(""));
+    }
+
+    /// Excluding the game that is running ends it: the watcher that takes
+    /// over says there is none, though it never saw one itself.
+    #[test]
+    fn the_next_watcher_lets_go_of_an_excluded_game() {
+        use crate::engine::EngineMsg;
+        // This very test is the game.
+        let me = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        let rule = GameRule { name: "Not a game".into(), matcher: me, action: GameAction::BufferOnly };
+        let mut watch = Watch { games: Games { rules: vec![rule], detect_launchers: false, ..Games::default() }, detect_games: true, fast: true, blocked: Vec::new(), audio_games: false };
+        for (excluded, want) in [(None, Some("Not a game")), (Some("not a game"), None)] {
+            watch.games.excluded = excluded.map(str::to_string).into_iter().collect();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            run(watch.clone(), tx, stop.clone());
+            let until = Instant::now() + Duration::from_secs(10);
+            let said = loop {
+                match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(EngineMsg::Game(g)) => break g.map(|g| g.name),
+                    Ok(_) => {}
+                    Err(e) => panic!("nothing said with {excluded:?}: {e}"),
+                }
+            };
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(said.as_deref(), want);
+        }
     }
 
     #[test]

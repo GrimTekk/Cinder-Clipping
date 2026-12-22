@@ -35,6 +35,8 @@ pub enum MenuTarget {
     EditorSource(PathBuf),
     /// A Library folder.
     Folder(String),
+    /// A game that was detected, wherever its name is shown.
+    Game(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +65,11 @@ fn keyed(glyph: Icon, label: impl Into<String>, hint: &'static str, msg: Option<
 
 fn danger(glyph: Icon, label: impl Into<String>, hint: &'static str, msg: Message) -> Entry {
     Entry::Item { glyph, label: label.into(), hint, msg: Some(msg), danger: true }
+}
+
+/// "It isn't a game": for whatever was taken for one.
+fn exclude(game: &str) -> Entry {
+    item(Icon::Ban, "Exclude from games", Message::ExcludeGame(game.to_owned(), game.to_owned()))
 }
 
 fn ed(m: EdMsg) -> Message {
@@ -117,6 +124,9 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
                 } else {
                     v.push(item(Icon::Link, "Create public link", Message::View(crate::viewer::ViewMsg::OpenWith(path.clone(), crate::viewer::Pane::Link))));
                 }
+            }
+            if !it.game.is_empty() && !app.config.games.excludes(&it.game) {
+                v.push(exclude(&it.game));
             }
             v.push(Entry::Separator);
             v.push(danger(Icon::Trash2, "Move to trash", "", Message::TrashItem(path.clone())));
@@ -177,14 +187,28 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
         }
         MenuTarget::Folder(name) => {
             let n = app.library.iter().filter(|i| i.folder.as_deref() == Some(name.as_str())).count();
-            vec![
+            let mut v = vec![
                 Entry::Header(format!("{name} · {n}")),
                 item(Icon::FolderOpen, "Open", Message::SetLibraryFolder(Some(name.clone()))),
                 item(Icon::Pencil, "Rename…", Message::FolderRenameStart(name.clone())),
                 item(Icon::Palette, "Colour and emoji…", Message::EditFolder(name.clone())),
-                Entry::Separator,
-                danger(Icon::Trash2, "Delete folder", "Captures stay", Message::DeleteFolder(name.clone())),
-            ]
+            ];
+            if super::library::is_game_folder(app, name) && !app.config.games.excludes(name) {
+                v.push(exclude(name));
+            }
+            v.push(Entry::Separator);
+            v.push(danger(Icon::Trash2, "Delete folder", "Captures stay", Message::DeleteFolder(name.clone())));
+            v
+        }
+        MenuTarget::Game(name) => {
+            let mut v = vec![Entry::Header(name.clone())];
+            if app.config.games.excludes(name) {
+                v.push(item(Icon::Undo2, "Stop excluding", Message::Unlist(crate::app::PickerTarget::Excluded, name.clone())));
+            } else {
+                v.push(exclude(name));
+            }
+            v.push(item(Icon::Gamepad2, "Game settings", Message::OpenGamesSettings));
+            v
         }
         MenuTarget::EditorTrack(track) => {
             use crate::editor::Track;

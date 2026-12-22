@@ -70,6 +70,16 @@ pub struct Skin {
     /// Shadows, glows and see-through layers; off with Reduced effects.
     pub effects: bool,
     border_strength: f32,
+    /// The setting a search led to, by [`spot_key`], and how lit it is.
+    pub spot: (u64, f32),
+}
+
+/// What a setting's name comes to in [`Skin::spot`].
+pub fn spot_key(label: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    label.hash(&mut h);
+    h.finish()
 }
 
 impl Skin {
@@ -96,6 +106,7 @@ impl Skin {
             motion: if a.reduce_motion || a.reduced_effects { 0.0 } else { a.animation_speed.clamp(0.25, 3.0) },
             effects: !a.reduced_effects,
             border_strength: a.border_strength.clamp(0.0, 2.0),
+            spot: (0, 0.0),
         }
     }
 

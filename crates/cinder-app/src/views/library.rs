@@ -224,7 +224,7 @@ pub fn sidebar_folders(app: &Cinder, compact: bool) -> El<'_> {
 }
 
 /// Whether a folder is a game's: something in it was captured in it.
-fn is_game_folder(app: &Cinder, name: &str) -> bool {
+pub(super) fn is_game_folder(app: &Cinder, name: &str) -> bool {
     app.library.iter().any(|i| i.folder.as_deref() == Some(name) && i.game.eq_ignore_ascii_case(name))
 }
 

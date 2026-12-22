@@ -2,11 +2,13 @@
 //! Every page is built from the same rows, switches and pickers, and shows a
 //! live preview of what its options do where that helps.
 
-use super::{advanced, badge, button, card, card_titled, divider, icon, overline, rows, section, segmented, setting, small_button, status_dot, subtitle, switch, El, Kind, Size};
+use super::Side::{Left, Right};
+use super::{advanced, badge, cards, button, card, card_titled, divider, icon, overline, rows, section, segmented, setting, small_button, status_dot, subtitle, switch, El, Kind, Size};
 use crate::app::{edit, fmt_duration, Cinder, Drawer, Message, SettingsPage};
 use crate::icons::Icon;
 use crate::library::{human_bytes, Totals};
 use crate::style::{c, mix, Skin, Type};
+use crate::transitions::spot;
 use crate::widgets::{pill_track, pressable};
 use cinder_core::config::{Capture, Config, Container, GameAction, GameRule, General, HotkeyBackend, ImageFormat, NotifyWhen};
 use crate::update::UpdateState;
@@ -34,28 +36,108 @@ pub fn view(app: &Cinder) -> El<'_> {
         SettingsPage::Overlay => super::overlay::page(app),
         SettingsPage::Appearance => appearance(app),
     };
-    // A calm header: the page's own icon, its name and what it covers.
-    let header = row![
-        super::icon_tile(skin, page.icon(), page.hue(), 44.0),
+    // A calm header: the page's own icon, its name and what it covers; and
+    // the search, which stays put while the page changes under it.
+    let query = app.settings_search.trim();
+    let (glyph, tint, title, blurb) = if query.is_empty() {
+        (page.icon(), page.hue(), page.label(), page.blurb())
+    } else {
+        (Icon::Search, skin.accent, "Search", "Pick one to go to it")
+    };
+    let t = app.anim_progress(crate::app::Anim::SettingsPage);
+    let name = row![
+        super::icon_tile(skin, glyph, tint, 44.0),
         column![
-            text(page.label()).size(skin.type_size(Type::Title)).font(skin.type_font(Type::Title)).line_height(1.1),
-            subtitle(skin, page.blurb()),
+            text(title).size(skin.type_size(Type::Title)).font(skin.type_font(Type::Title)).line_height(1.1),
+            subtitle(skin, blurb),
         ]
         .spacing(4),
     ]
     .spacing(14)
     .align_y(Alignment::Center);
-    let content = skin.page(container(column![header, body].spacing(skin.sp(2.5)).padding(iced::Padding { bottom: 12.0, ..Default::default() })).max_width(980))
+    let header = row![container(crate::transitions::reveal(name, t, 0.0, skin.bg)).width(Length::Fill), search_box(app)].spacing(skin.sp(2.0)).align_y(Alignment::Center);
+    let body = if query.is_empty() { body } else { results(app, query) };
+    let content = skin
+        .page(container(body).padding(iced::Padding { top: 3.0, bottom: 12.0, left: 3.0, right: 0.0 }))
+        .id(crate::find::PAGE)
         .height(Length::Fill);
-    let content = crate::transitions::reveal(content, app.anim_progress(crate::app::Anim::SettingsPage), 8.0, skin.bg);
-    row![nav(app), container(content).width(Length::Fill)].spacing(skin.sp(3.0)).into()
+    let content = crate::transitions::reveal(content, t, 8.0, skin.bg);
+    let main = column![container(header).padding(iced::Padding { left: 3.0, right: skin.gutter(), ..Default::default() }), content].spacing(skin.sp(2.0));
+    row![nav(app), container(main).width(Length::Fill)].spacing(skin.sp(3.0)).into()
+}
+
+/// How wide the cards on a settings page can be.
+fn width(app: &Cinder) -> f32 {
+    super::page_width(app) - nav_width(app) - app.skin.sp(3.0)
+}
+
+fn nav_width(app: &Cinder) -> f32 {
+    if app.window_width < 1180.0 { 60.0 } else { 196.0 }
+}
+
+fn search_box(app: &Cinder) -> El<'_> {
+    let skin = app.skin;
+    let on = !app.settings_search.is_empty();
+    let field = text_input("Search settings", &app.settings_search)
+        .id(crate::find::INPUT)
+        .on_input(Message::SettingsSearch)
+        .on_submit(Message::SettingsFirst)
+        .padding(iced::Padding { top: 9.0, bottom: 9.0, left: 34.0, right: 32.0 })
+        .size(skin.type_size(Type::Label))
+        .width(Length::Fill)
+        .style(skin.input());
+    let clear: El<'_> = if on {
+        pressable(icon(Icon::X, 13.0, skin.muted)).on_press(Message::SettingsSearch(String::new())).padding(5).speed(skin.motion).style(skin.ghost_i()).into()
+    } else {
+        space::horizontal().width(0).into()
+    };
+    let over = row![icon(Icon::Search, 14.0, if on { skin.accent } else { skin.muted }), space::horizontal(), clear]
+        .padding(iced::Padding { left: 12.0, right: 6.0, ..Default::default() })
+        .align_y(Alignment::Center)
+        .height(Length::Fill);
+    container(iced::widget::stack![field, over]).width(if app.window_width < 1000.0 { 200.0 } else { 280.0 }).into()
+}
+
+/// What the search found, best first: where each is, and a click to go there.
+fn results<'a>(app: &'a Cinder, query: &str) -> El<'a> {
+    use crate::find::{Place, INDEX};
+    let skin = app.skin;
+    let found = crate::find::search(query);
+    if found.is_empty() {
+        return super::empty_state(skin, Icon::Search, "No setting like that", "Try another word, such as \"microphone\", \"quality\" or \"folder\".", None);
+    }
+    let list = Column::with_children(found.into_iter().enumerate().map(|(n, i)| {
+        let e = &INDEX[i];
+        let (glyph, tint) = match e.place {
+            Place::Settings(p) => (p.icon(), p.hue()),
+            Place::Audio => (Icon::AudioLines, super::hue::GREEN),
+        };
+        let place = if e.advanced { format!("{} › Advanced", e.place.label()) } else { e.place.label().to_string() };
+        let mut line = row![
+            super::icon_tile(skin, glyph, tint, 32.0),
+            column![
+                text(e.label).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)),
+                text(place).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center);
+        if n == 0 {
+            line = line.push(text("Enter").size(skin.type_size(Type::Caption)).style(skin.faint_text()));
+        }
+        pressable(line.push(icon(Icon::ChevronRight, 15.0, skin.muted))).on_press(Message::SettingsGo(i)).padding([9.0, 12.0]).width(Length::Fill).speed(skin.motion).style(skin.row_i()).into()
+    }))
+    .spacing(2);
+    container(list).padding(skin.sp(1.0)).width(Length::Fill).style(skin.card()).into()
 }
 
 fn nav(app: &Cinder) -> El<'_> {
     let skin = app.skin;
-    let compact = app.window_width < 1180.0;
+    let compact = nav_width(app) < 100.0;
     let items = Column::with_children(SettingsPage::ALL.iter().map(|&p| {
-        let selected = app.settings_page == p;
+        let selected = app.settings_page == p && app.settings_search.trim().is_empty();
         let mut r = Row::new().spacing(12).align_y(Alignment::Center).push(icon(p.icon(), 16.0, if selected { p.hue() } else { Color { a: 0.8, ..p.hue() } }));
         if !compact {
             r = r.push(text(p.label()).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)));
@@ -63,7 +145,7 @@ fn nav(app: &Cinder) -> El<'_> {
         pressable(r).on_press(Message::SelectSettings(p)).selected(selected).padding([9.0, 12.0]).width(Length::Fill).speed(skin.motion).style(skin.nav_i()).into()
     }))
     .spacing(2);
-    let track = pill_track(items, SettingsPage::ALL.iter().position(|p| *p == app.settings_page))
+    let track = pill_track(items, SettingsPage::ALL.iter().position(|p| *p == app.settings_page).filter(|_| app.settings_search.trim().is_empty()))
         .background(skin.wash(if skin.dark { 0.07 } else { 0.06 }))
         .border(Border { radius: skin.radius.into(), ..Border::default() })
         .speed(skin.motion);
@@ -71,7 +153,7 @@ fn nav(app: &Cinder) -> El<'_> {
     if !compact {
         col = col.push(overline(skin, "Settings"));
     }
-    container(col.push(track)).width(if compact { 60.0 } else { 196.0 }).into()
+    container(col.push(track)).width(nav_width(app)).into()
 }
 
 pub(super) fn pick<'a, T>(skin: Skin, options: impl std::borrow::Borrow<[T]> + 'a, selected: Option<T>, on: impl Fn(T) -> Message + 'a) -> El<'a>
@@ -124,7 +206,7 @@ where
 
 /// Edit a field of the custom profile. Editing switches the preset to
 /// Custom, starting from whatever preset was active.
-pub(super) fn custom(f: impl Fn(&mut EncoderProfile) + Send + Sync + 'static) -> Message {
+pub fn custom(f: impl Fn(&mut EncoderProfile) + Send + Sync + 'static) -> Message {
     edit(move |c| {
         if c.capture.preset != Preset::Custom {
             c.capture.custom = c.capture.profile();
@@ -285,7 +367,7 @@ fn general(app: &Cinder) -> El<'_> {
     }))
     .spacing(skin.sp(1.25));
     let preview = tray_preview(app);
-    let tray = column![overline(skin, "Tray menu"), row![choices.width(Length::Fill), preview].spacing(skin.sp(3.0))].spacing(skin.sp(1.25));
+    let tray = spot(skin, "Tray menu", 8.0, column![overline(skin, "Tray menu"), row![choices.width(Length::Fill), preview].spacing(skin.sp(3.0))].spacing(skin.sp(1.25)));
 
     let socket = column![
         overline(skin, "Control socket"),
@@ -293,6 +375,7 @@ fn general(app: &Cinder) -> El<'_> {
         text("For cinder-ctl and your desktop's own keybinds.").size(skin.type_size(Type::Caption)).style(skin.muted_text()),
     ]
     .spacing(skin.sp(1.0));
+    let socket = spot(skin, "Control socket", 8.0, socket);
 
     let more = column![
         subsection(
@@ -309,7 +392,8 @@ fn general(app: &Cinder) -> El<'_> {
     .spacing(skin.sp(3.0));
     let dflt = Config::default();
     let count = changed(&[fb.sound_file != dflt.feedback.sound_file, g.tray_actions != dflt.general.tray_actions]);
-    column![startup, feedback, updates, advanced(app, Drawer::General, "Sound file, tray menu, setup, control socket", count, more)].spacing(skin.sp(2.0)).into()
+    let page = cards(skin, width(app), vec![(Left, startup), (Right, feedback), (Right, updates)]);
+    column![page, advanced(app, Drawer::General, "Sound file, tray menu, setup, control socket", count, more)].spacing(skin.sp(2.0)).into()
 }
 
 fn action_label(a: Action) -> &'static str {
@@ -400,7 +484,7 @@ fn capture(app: &Cinder) -> El<'_> {
             ]
             .spacing(4),
         )
-        .on_press(edit(move |c| c.capture.preset = pr))
+        .on_press(if pr == Preset::Custom { Message::OwnQuality } else { edit(move |c| c.capture.preset = pr) })
         .selected(selected)
         .padding([12.0, 14.0])
         .width(Length::Fill)
@@ -559,9 +643,76 @@ fn capture(app: &Cinder) -> El<'_> {
         cap.preset == Preset::Custom,
     ]);
 
-    column![card_titled(skin, "Quality preset", None, presets), recording, privacy, advanced(app, Drawer::Capture, "Buffer limits, files, graphics, encoder", count, more)]
+    let quality = card_titled(skin, "Quality preset", None, column![presets, own_quality(app)]);
+    column![cards(skin, width(app), vec![(Left, quality), (Right, recording), (Left, privacy)]), advanced(app, Drawer::Capture, "Buffer limits, files, graphics, encoder", count, more)]
         .spacing(skin.sp(2.0))
         .into()
+}
+
+/// The Custom preset's sliders, unfolding under the presets. They show what
+/// they are at while dragged; the quality changes when let go.
+pub(super) fn own_quality(app: &Cinder) -> El<'_> {
+    use crate::app::QualityDraft;
+    let skin = app.skin;
+    let p = app.config.capture.profile();
+    let d = app.quality_draft.unwrap_or(QualityDraft::of(&p));
+    let slider_of = |stops: &'static [u32], value: u32, label: String, set: fn(&mut QualityDraft, u32)| -> El<'_> {
+        // The nearest stop, where a value of one's own lies between two.
+        let at = (0..stops.len()).min_by_key(|i| stops[*i].abs_diff(value)).unwrap_or(0);
+        row![
+            slider(0.0..=(stops.len() - 1) as f32, at as f32, move |v| {
+                let mut d = d;
+                set(&mut d, stops[(v.round() as usize).min(stops.len() - 1)]);
+                Message::QualityDraft(d)
+            })
+            .step(1.0_f32)
+            .on_release(Message::QualityDone(None))
+            .width(Length::Fill)
+            .style(skin.slider()),
+            text(label).size(skin.type_size(Type::Label)).font(skin.mono()).width(118).align_x(Alignment::End).wrapping(text::Wrapping::None),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center)
+        .into()
+    };
+    fn line<'a>(skin: Skin, name: &'static str, control: El<'a>) -> El<'a> {
+        row![text(name).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)).width(104), control].spacing(12).align_y(Alignment::Center).into()
+    }
+    let size = slider_of(&HEIGHTS, d.height, format!("{}×{}", d.width, d.height), |d, h| (d.width, d.height) = (width_for((d.width, d.height), h), h));
+    let fps = slider_of(&RATES, d.fps, format!("{} fps", d.fps), |d, v| d.fps = v);
+    let rate = slider_of(&MEGABITS, d.kbps / 1000, format!("{} Mb/s", d.kbps / 1000), |d, v| d.kbps = v * 1000);
+    let (words, warn) = quality_words(d);
+    let about = row![
+        icon(if warn { Icon::CircleAlert } else { Icon::Info }, 14.0, if warn { skin.warning } else { skin.muted }),
+        text(format!("{} a minute. {words}", human_bytes(d.kbps as u64 * 1000 / 8 * 60))).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let body = container(column![line(skin, "Size", size), line(skin, "Smoothness", fps), line(skin, "Bitrate", rate), about].spacing(skin.sp(1.5))).padding(skin.sp(2.0)).width(Length::Fill).style(skin.well());
+    crate::transitions::fold(container(body).padding(iced::Padding { top: skin.sp(1.5), ..Default::default() }), app.drawer_progress(Drawer::Quality)).into()
+}
+
+const HEIGHTS: [u32; 6] = [480, 720, 900, 1080, 1440, 2160];
+const RATES: [u32; 11] = [30, 48, 60, 75, 90, 100, 120, 144, 165, 200, 240];
+const MEGABITS: [u32; 19] = [2, 4, 6, 8, 10, 12, 15, 20, 25, 28, 35, 40, 50, 60, 70, 80, 100, 120, 150];
+
+/// The width that goes with `h`, in the shape it has now.
+fn width_for((w, was): (u32, u32), h: u32) -> u32 {
+    let shape = w as f64 / was.max(1) as f64;
+    // The usual shapes exactly, so going back and forth never drifts.
+    let shape = [16.0 / 9.0, 16.0 / 10.0, 4.0 / 3.0, 43.0 / 18.0, 32.0 / 9.0].into_iter().find(|s: &f64| (s - shape).abs() < 0.02).unwrap_or(shape);
+    ((h as f64 * shape / 2.0).round() as u32 * 2).clamp(2, 7680)
+}
+
+/// Whether the bitrate suits the size and frame rate, in plain words.
+fn quality_words(d: crate::app::QualityDraft) -> (&'static str, bool) {
+    let per_pixel = d.kbps as f64 * 1000.0 / (d.width as f64 * d.height as f64 * d.fps as f64).max(1.0);
+    match per_pixel {
+        x if x < 0.04 => ("Too little for this size: fast scenes will look blocky.", true),
+        x if x < 0.08 => ("A bit low for this size. Fast scenes may look soft.", false),
+        x if x < 0.35 => ("A good fit for this size.", false),
+        _ => ("More than this size needs, so files are big for no gain.", false),
+    }
 }
 
 /// Total memory, from `/proc/meminfo`.
@@ -913,12 +1064,13 @@ fn hotkeys(app: &Cinder) -> El<'_> {
         container(text(snippet).font(skin.mono()).size(skin.type_size(Type::Caption))).padding(skin.sp(1.5)).width(Length::Fill).style(skin.well()),
     ]
     .spacing(skin.sp(1.0));
+    let commands = spot(skin, "Desktop keybinds", 8.0, commands);
     let more = column![catching, commands].spacing(skin.sp(3.0));
     let count = changed(&[h.backend != Config::default().hotkeys.backend]);
 
+    let shortcuts = card_titled(skin, "Global shortcuts", None, column![status, divider(skin), list].spacing(skin.sp(1.75)));
     column![
-        card_titled(skin, "Global shortcuts", None, column![status, divider(skin), list].spacing(skin.sp(1.75))),
-        extra,
+        cards(skin, width(app), vec![(Left, shortcuts), (Right, extra)]),
         advanced(app, Drawer::Hotkeys, "How keys are caught, desktop keybinds", count, more),
     ]
     .spacing(skin.sp(2.0))
@@ -1065,6 +1217,7 @@ fn storage(app: &Cinder) -> El<'_> {
             .style(skin.highlight(skin.warning)),
         );
     }
+    let names = spot(skin, "File names", 8.0, names);
     let more = column![names, rules].spacing(skin.sp(3.0));
     let d = Config::default().storage;
     let count = changed(&[
@@ -1075,7 +1228,7 @@ fn storage(app: &Cinder) -> El<'_> {
         r.clear_temp_on_exit != d.cleanup.clear_temp_on_exit,
         r.use_trash != d.cleanup.use_trash,
     ]);
-    page.push(overview).push(folders).push(advanced(app, Drawer::Storage, "File names, automatic cleanup", count, more)).into()
+    page.push(cards(skin, width(app), vec![(Left, overview), (Right, folders)])).push(advanced(app, Drawer::Storage, "File names, automatic cleanup", count, more)).into()
 }
 
 /// Stacked bar and legend: clips, sessions, screenshots, buffer.
@@ -1212,6 +1365,10 @@ fn games(app: &Cinder) -> El<'_> {
             .spacing(4)
             .width(Length::Fill),
             match &detected {
+                Some(name) => button(skin, Kind::Ghost, Some(Icon::Ban), "Exclude", Some(Message::ExcludeGame(name.clone(), name.clone())), Size::Sm),
+                None => space::horizontal().width(0).into(),
+            },
+            match &detected {
                 Some(name) if !g.rules.iter().any(|r| r.name.eq_ignore_ascii_case(name)) => {
                     let name = name.clone();
                     button(skin, Kind::Secondary, Some(Icon::Plus), "Add rule", Some(edit(move |c| c.games.rules.push(GameRule { name: name.clone(), matcher: name.to_lowercase(), action: GameAction::AutoRecord }))), Size::Sm)
@@ -1222,6 +1379,10 @@ fn games(app: &Cinder) -> El<'_> {
         .spacing(14)
         .align_y(Alignment::Center),
     );
+    let now = match &detected {
+        Some(name) => super::menu::with_menu(now, super::menu::MenuTarget::Game(name.clone())),
+        None => now,
+    };
 
     let detection = section(
         skin,
@@ -1296,7 +1457,7 @@ fn games(app: &Cinder) -> El<'_> {
                 .spacing(10)
                 .align_y(Alignment::Start),
                 row![
-                    text("When it starts").size(skin.type_size(Type::Caption)).style(skin.muted_text()).width(Length::Fill),
+                    text(if g.excludes(&r.name) || g.excludes(&r.matcher) { "Excluded, so this rule is off" } else { "When it starts" }).size(skin.type_size(Type::Caption)).style(skin.muted_text()).width(Length::Fill),
                     segmented(skin, &actions, r.action, move |a| edit(move |c| if let Some(r) = c.games.rules.get_mut(i) {
                         r.action = a
                     })),
@@ -1327,7 +1488,8 @@ fn games(app: &Cinder) -> El<'_> {
         vec![setting(skin, "Recognise installed games", "Steam, Proton, Wine, Lutris, Heroic, Flatpak and more.", switch(skin, g.detect_launchers, |v| edit(move |c| c.games.detect_launchers = v)))],
     );
     let count = changed(&[g.detect_launchers != Config::default().games.detect_launchers]);
-    column![now, detection, rules, advanced(app, Drawer::Games, "Finding installed games", count, launchers)].spacing(skin.sp(2.0)).into()
+    let excluded = section(skin, "Excluded apps", super::app_list(app, crate::app::PickerTarget::Excluded, &g.excluded, "Nothing excluded."));
+    column![cards(skin, width(app), vec![(Left, now), (Left, detection), (Right, rules), (Left, excluded)]), advanced(app, Drawer::Games, "Finding installed games", count, launchers)].spacing(skin.sp(2.0)).into()
 }
 
 fn appearance(app: &Cinder) -> El<'_> {
@@ -1340,7 +1502,7 @@ fn appearance(app: &Cinder) -> El<'_> {
         }
         v
     });
-    let cards = Row::with_children(all_themes.into_iter().map(|t| theme_card(skin, t, a))).spacing(skin.sp(1.5)).wrap();
+    let themes = Row::with_children(all_themes.into_iter().map(|t| theme_card(skin, t, a))).spacing(skin.sp(1.5)).wrap();
 
     let swatches = Row::with_children(
         std::iter::once(super::chip(skin, "Theme".into(), None, a.accent_override.is_none(), edit(|c| c.appearance.accent_override = None))).chain(ACCENT_SWATCHES.iter().map(|&sw| {
@@ -1359,7 +1521,7 @@ fn appearance(app: &Cinder) -> El<'_> {
     for e in &app.theme_errors {
         theme_notes = theme_notes.push(text(e).size(skin.type_size(Type::Caption)).style(Skin::colored(skin.warning)));
     }
-    let mut theme = column![cards, super::setting_block(skin, "Accent colour", "", swatches)].spacing(skin.sp(2.0));
+    let mut theme = column![themes, super::setting_block(skin, "Accent colour", "", swatches)].spacing(skin.sp(2.0));
     if !app.theme_errors.is_empty() {
         theme = theme.push(theme_notes);
     }
@@ -1396,7 +1558,7 @@ fn appearance(app: &Cinder) -> El<'_> {
             setting(skin, "Notification position", "", pick(skin, &Corner::ALL[..], Some(a.toast_corner), |v| edit(move |c| c.appearance.toast_corner = v))),
         ],
     );
-    let more = column![look, column![overline(skin, "Theme files"), files].spacing(skin.sp(1.0))].spacing(skin.sp(3.0));
+    let more = column![look, spot(skin, "Theme files", 8.0, column![overline(skin, "Theme files"), files].spacing(skin.sp(1.0)))].spacing(skin.sp(3.0));
     let d = Config::default().appearance;
     let count = changed(&[
         a.radius != d.radius,
@@ -1407,7 +1569,7 @@ fn appearance(app: &Cinder) -> El<'_> {
         a.toast_corner != d.toast_corner,
     ]);
 
-    column![card_titled(skin, "Theme", None, theme), display, advanced(app, Drawer::Appearance, "Corners, borders, sidebar, notifications, theme files", count, more)].spacing(skin.sp(2.0)).into()
+    column![cards(skin, width(app), vec![(Left, card_titled(skin, "Theme", None, theme)), (Right, display)]), advanced(app, Drawer::Appearance, "Corners, borders, sidebar, notifications, theme files", count, more)].spacing(skin.sp(2.0)).into()
 }
 
 /// A miniature of the app in the theme's colours.
@@ -1583,7 +1745,28 @@ fn blocklist(app: &Cinder) -> El<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::hypr_bind;
+    use super::{hypr_bind, quality_words, width_for};
+    use crate::app::QualityDraft;
+    use cinder_core::preset::Preset;
+
+    #[test]
+    fn own_quality_keeps_its_shape_and_knows_what_fits() {
+        // Down and up again ends where it began, in every shape.
+        for (w, h) in [(1920, 1080), (2560, 1440), (3440, 1440), (1920, 1200), (5120, 1440)] {
+            let mut now = (w, h);
+            for to in [480, 900, 2160, 720, h] {
+                now = (width_for(now, to), to);
+                assert_eq!(now.0 % 2, 0);
+            }
+            assert_eq!(now, (w, h));
+        }
+        assert_eq!(width_for((1920, 1080), 720), 1280);
+        // No warning about a preset of ours.
+        for p in Preset::ALL {
+            assert!(!quality_words(QualityDraft::of(&p.profile())).1, "{p}");
+        }
+        assert!(quality_words(QualityDraft { width: 3840, height: 2160, fps: 240, kbps: 8000 }).1);
+    }
 
     #[test]
     fn converts_shortcuts_for_hyprland() {

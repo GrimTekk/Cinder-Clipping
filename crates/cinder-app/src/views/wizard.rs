@@ -4,13 +4,13 @@
 //! tracks, and the shortcuts and save feedback. Every control edits the real
 //! settings straight away, so skipping at any point keeps what was chosen.
 
-use super::settings::{buffer_estimate, custom, pick, slide};
-use super::{button, icon, rows, setting, status_dot, switch, El, Kind, Size};
-use crate::app::{edit, fmt_duration, Cinder, Message};
+use super::settings::{buffer_estimate, changed, custom, own_quality, pick, slide};
+use super::{advanced, button, icon, rows, setting, status_dot, switch, El, Kind, Size};
+use crate::app::{edit, fmt_duration, Cinder, Drawer, Message, QualityDraft};
 use crate::icons::Icon;
 use crate::style::{Skin, Type};
 use crate::widgets::pressable;
-use cinder_core::config::{Capture, ClipKey, NotifyWhen};
+use cinder_core::config::{Capture, NotifyWhen};
 use cinder_core::preset::{Codec, HdrMode, Preset};
 use iced::font::Weight;
 use iced::widget::{column, container, opaque, row, scrollable, space, text, Column, Row};
@@ -41,13 +41,23 @@ pub fn reset_step(c: &mut cinder_core::Config, d: &cinder_core::Config, step: us
             c.appearance.accent_override = d.appearance.accent_override;
             c.appearance.font_size = d.appearance.font_size;
         }
-        2 => c.capture.games_only = d.capture.games_only,
+        2 => {
+            c.capture.games_only = d.capture.games_only;
+            c.storage.per_game_folders = d.storage.per_game_folders;
+        }
         3 => {
             c.capture.preset = d.capture.preset;
             c.capture.custom = d.capture.custom.clone();
         }
-        4 => c.capture.replay_seconds = d.capture.replay_seconds,
-        5 => c.capture.clip_seconds = d.capture.clip_seconds,
+        4 => {
+            c.capture.replay_seconds = d.capture.replay_seconds;
+            c.capture.replay_ram_limit_mb = d.capture.replay_ram_limit_mb;
+            c.capture.replay_spill_to_disk = d.capture.replay_spill_to_disk;
+        }
+        5 => {
+            c.capture.clip_seconds = d.capture.clip_seconds;
+            c.capture.clear_after_save = d.capture.clear_after_save;
+        }
         6 => {
             let a = &d.audio;
             c.audio.mic_enabled = a.mic_enabled;
@@ -149,7 +159,7 @@ pub fn layer(app: &Cinder) -> Option<El<'_>> {
     // The step slides in from the side it comes from and fades up.
     let t = app.anim_progress(crate::app::Anim::WizardStep);
     let shift = (1.0 - t) * 36.0 * app.wizard_dir;
-    let moving = container(column![header, container(body).width(Length::Fill)].spacing(skin.sp(3.0)).max_width(760))
+    let moving = container(column![header, container(body).width(Length::Fill)].spacing(skin.sp(3.0)).max_width(1080))
         .padding(iced::Padding { left: shift.max(0.0), right: (-shift).max(0.0), top: 0.0, bottom: 0.0 })
         .width(Length::Fill);
     let moving = crate::transitions::reveal(moving, t, 0.0, skin.bg);
@@ -339,8 +349,14 @@ fn screen(app: &Cinder) -> El<'_> {
                         .spacing(10)
                         .align_y(Alignment::Center),
                 ),
-                setting(skin, "A folder for each game", "Sorts clips into a folder per game.", switch(skin, app.config.storage.per_game_folders, |v| edit(move |c| c.storage.per_game_folders = v))),
             ],
+        ),
+        advanced(
+            app,
+            Drawer::Setup,
+            "Folders for games",
+            changed(&[!app.config.storage.per_game_folders]),
+            setting(skin, "A folder for each game", "Sorts clips into a folder per game.", switch(skin, app.config.storage.per_game_folders, |v| edit(move |c| c.storage.per_game_folders = v))),
         ),
         note(
             skin,
@@ -360,20 +376,30 @@ fn quality(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let cap = &app.config.capture;
     let p = cap.profile();
-    let tiles = Row::with_children(
+    let own = app.drawer_open(Drawer::Quality);
+    let face = |name: &'static str, detail: String, glyph: Icon, selected: bool, msg: Message| -> El<'_> {
+        pressable(
+            column![
+                icon(glyph, 16.0, if selected { skin.accent } else { skin.muted }),
+                text(name).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)),
+                text(detail).size(skin.type_size(Type::Caption)).style(skin.muted_text()).wrapping(text::Wrapping::None),
+            ]
+            .spacing(4),
+        )
+        .on_press(msg)
+        .selected(selected)
+        .padding([10.0, 12.0])
+        .width(Length::Fill)
+        .speed(skin.motion)
+        .style(skin.tile_i())
+        .into()
+    };
+    let mut tiles = Row::with_children(
         [(Preset::Light720p60, "Light", Icon::Cpu), (Preset::Balanced1080p60, "Balanced", Icon::Gauge), (Preset::Sharp1440p60, "Sharp", Icon::Monitor), (Preset::High1440p120, "High refresh", Icon::Zap)].into_iter().map(
             |(pr, name, glyph)| {
                 let prof = pr.profile();
-                let selected = cap.preset == pr || (cap.preset == Preset::Custom && cap.custom.width == prof.width && cap.custom.fps == prof.fps && cap.custom.bitrate_kbps == prof.bitrate_kbps);
-                pressable(
-                    column![
-                        icon(glyph, 16.0, if selected { skin.accent } else { skin.muted }),
-                        text(name).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)),
-                        text(format!("{}p · {} fps", prof.height, prof.fps)).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
-                    ]
-                    .spacing(4),
-                )
-                .on_press(edit(move |c| {
+                let selected = !own && QualityDraft::of(&prof) == QualityDraft::of(&p);
+                let pick = edit(move |c| {
                     // Keep a 10-bit choice when switching presets.
                     let ten = c.capture.profile().bit_depth >= 10;
                     c.capture.preset = pr;
@@ -382,17 +408,13 @@ fn quality(app: &Cinder) -> El<'_> {
                         c.capture.preset = Preset::Custom;
                         set_ten_bit(&mut c.capture, true);
                     }
-                }))
-                .selected(selected)
-                .padding([10.0, 12.0])
-                .width(Length::Fill)
-                .speed(skin.motion)
-                .style(skin.tile_i())
-                .into()
+                });
+                face(name, format!("{}p · {} fps", prof.height, prof.fps), glyph, selected, Message::Batch(vec![pick, Message::SetDrawer(Drawer::Quality, false)]))
             },
         ),
     )
     .spacing(skin.sp(1.0));
+    tiles = tiles.push(face("Custom", "Your own mix".into(), Icon::SlidersHorizontal, own, Message::OwnQuality));
     let ten = p.bit_depth >= 10;
     let mut items = vec![setting(
         skin,
@@ -412,7 +434,20 @@ fn quality(app: &Cinder) -> El<'_> {
             pick(skin, &HdrMode::ALL[..], Some(p.hdr), |m| custom(move |prof| prof.hdr = m)),
         ));
     }
-    column![tiles, rows(skin, items), note(skin, Icon::Info, format!("{}×{} at {} fps, about {} Mb/s.", p.width, p.height, p.fps, p.bitrate_kbps / 1000))]
+    items.push(setting(skin, "Codec", "HEVC and AV1 look better at the same size. H.264 plays everywhere.", pick(skin, &Codec::ALL[..], Some(p.codec), |v| custom(move |prof| {
+        prof.codec = v;
+        if !v.supports_10bit() {
+            prof.bit_depth = 8;
+            prof.hdr = HdrMode::Off;
+        }
+    }))));
+    let count = changed(&[ten, p.hdr != HdrMode::Off]);
+    column![column![tiles, own_quality(app)], advanced(app, Drawer::Setup, "10-bit colour, HDR, codec", count, rows(skin, items))]
+        .push(crate::transitions::fold(
+            // (The sliders say so themselves.)
+            note(skin, Icon::Info, format!("{}×{} at {} fps, about {} Mb/s.", p.width, p.height, p.fps, p.bitrate_kbps / 1000)),
+            1.0 - app.drawer_progress(Drawer::Quality),
+        ))
         .spacing(skin.sp(1.75))
         .into()
 }
@@ -420,6 +455,7 @@ fn quality(app: &Cinder) -> El<'_> {
 fn buffer(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let cap = &app.config.capture;
+    let d = Capture::default();
     let len = cap.replay_seconds;
     let quick: Vec<(u32, String, bool)> = [30u32, 60, 120, 300, 600, 900, 1800].into_iter().map(|s| (s, fmt_duration(Duration::from_secs(s as u64)), true)).collect();
     column![
@@ -436,13 +472,25 @@ fn buffer(app: &Cinder) -> El<'_> {
                     }),
                 ),
                 buffer_estimate(app),
-                setting(
-                    skin,
-                    "Spill to disk",
-                    "Older footage moves to disk instead of being lost when memory is full.",
-                    switch(skin, cap.replay_spill_to_disk, |v| edit(move |c| c.capture.replay_spill_to_disk = v)),
-                ),
             ],
+        ),
+        advanced(
+            app,
+            Drawer::Setup,
+            "Memory and disk",
+            changed(&[cap.replay_ram_limit_mb != d.replay_ram_limit_mb, cap.replay_spill_to_disk != d.replay_spill_to_disk]),
+            rows(
+                skin,
+                vec![
+                    setting(skin, "Memory limit", "", slide(skin, 256.0..=8192.0, cap.replay_ram_limit_mb as f32, 256.0, format!("{:.1} GB", cap.replay_ram_limit_mb as f32 / 1000.0), |v| edit(move |c| c.capture.replay_ram_limit_mb = v as u32))),
+                    setting(
+                        skin,
+                        "Spill to disk",
+                        "Older footage moves to disk instead of being lost when memory is full.",
+                        switch(skin, cap.replay_spill_to_disk, |v| edit(move |c| c.capture.replay_spill_to_disk = v)),
+                    ),
+                ],
+            ),
         ),
     ]
     .spacing(skin.sp(1.5))
@@ -456,36 +504,26 @@ fn clip(app: &Cinder) -> El<'_> {
     let mut quick: Vec<(Option<u32>, String, bool)> = vec![(None, format!("Whole buffer ({})", fmt_duration(Duration::from_secs(buf as u64))), true)];
     quick.extend([15u32, 30, 45, 60, 90, 120, 180, 300].into_iter().map(|s| (Some(s), fmt_duration(Duration::from_secs(s as u64)), s < buf)));
     let selected = Some(cap.clip_seconds.filter(|s| *s < buf));
-    let quick15 = app.config.hotkeys.extra_clips.iter().any(|k| k.seconds == 15);
-    let mut items = vec![setting(
-        skin,
-        "Clear the buffer after saving",
-        "Each clip starts where the last one ended, so nothing repeats.",
-        switch(skin, cap.clear_after_save, |v| edit(move |c| c.capture.clear_after_save = v)),
-    )];
+    let mut page = column![choices(skin, quick, selected, |s| edit(move |c| c.capture.clip_seconds = s))].spacing(skin.sp(1.5));
     if cap.clip_seconds.is_some_and(|s| s < buf) {
         let len = cap.clip_length();
-        items.insert(
-            0,
-            setting(skin, "Exact length", "", slide(skin, Capture::MIN_CLIP_SECS as f32..=buf as f32, len as f32, 5.0, fmt_duration(Duration::from_secs(len as u64)), |v| {
-                edit(move |c| c.capture.clip_seconds = Some((((v / 5.0).round() * 5.0) as u32).max(Capture::MIN_CLIP_SECS)))
-            })),
-        );
+        page = page.push(setting(skin, "Exact length", "", slide(skin, Capture::MIN_CLIP_SECS as f32..=buf as f32, len as f32, 5.0, fmt_duration(Duration::from_secs(len as u64)), |v| {
+            edit(move |c| c.capture.clip_seconds = Some((((v / 5.0).round() * 5.0) as u32).max(Capture::MIN_CLIP_SECS)))
+        })));
     }
-    items.push(setting(
-        skin,
-        "A quick 15-second key",
-        "Alt+Shift+F10 saves just the last 15 seconds. Add more in Settings › Hotkeys.",
-        switch(skin, quick15, |v| {
-            edit(move |c| {
-                c.hotkeys.extra_clips.retain(|k| k.seconds != 15);
-                if v {
-                    c.hotkeys.extra_clips.push(ClipKey { keys: "Alt+Shift+F10".into(), seconds: 15, off: false });
-                }
-            })
-        }),
-    ));
-    column![choices(skin, quick, selected, |s| edit(move |c| c.capture.clip_seconds = s)), rows(skin, items)].spacing(skin.sp(1.5)).into()
+    page.push(advanced(
+        app,
+        Drawer::Setup,
+        "What happens to the buffer",
+        changed(&[cap.clear_after_save != Capture::default().clear_after_save]),
+        setting(
+            skin,
+            "Clear the buffer after saving",
+            "Each clip starts where the last one ended, so nothing repeats.",
+            switch(skin, cap.clear_after_save, |v| edit(move |c| c.capture.clear_after_save = v)),
+        ),
+    ))
+    .into()
 }
 
 /// 10-bit on (HEVC unless the codec already carries 10-bit, HDR following
@@ -524,11 +562,14 @@ fn mic(app: &Cinder) -> El<'_> {
     let mut items = vec![setting(skin, "Record my microphone", "On its own track in every file, and in the Master mix.", switch(skin, a.mic_enabled, |v| edit(move |c| c.audio.mic_enabled = v)))];
     if a.mic_enabled {
         items.push(setting(skin, "Input", hint, device));
-        items.push(setting(skin, "Mono", "For mics that only come through on one side.", switch(skin, a.mic_mono, |v| edit(move |c| c.audio.mic_mono = v))));
         items.push(setting(skin, "Noise suppression", "Removes keyboard clatter and fans.", switch(skin, a.mic_noise_suppression, |v| edit(move |c| c.audio.mic_noise_suppression = v))));
         items.push(super::meter(skin, "Level", &app.mic_meter, true));
+    }
+    let mut page = column![rows(skin, items)].spacing(skin.sp(1.5));
+    if a.mic_enabled {
         let (d, m) = a.balance_gains();
-        items.push(super::setting_block(
+        let mono = setting(skin, "Mono", "For mics that only come through on one side.", switch(skin, a.mic_mono, |v| edit(move |c| c.audio.mic_mono = v)));
+        let balance = super::setting_block(
             skin,
             "Desktop and mic balance",
             "How loud each is in the Master track.",
@@ -542,9 +583,11 @@ fn mic(app: &Cinder) -> El<'_> {
                 |v| edit(move |c| c.audio.mix_balance = (v * 20.0).round() / 20.0),
                 None,
             ),
-        ));
+        );
+        let count = changed(&[a.mic_mono, a.mix_balance != 0.0]);
+        page = page.push(advanced(app, Drawer::Setup, "Mono, desktop and mic balance", count, rows(skin, vec![mono, balance])));
     }
-    rows(skin, items)
+    page.into()
 }
 
 fn keys(app: &Cinder) -> El<'_> {
@@ -566,12 +609,14 @@ fn keys(app: &Cinder) -> El<'_> {
         col = col.push(note(skin, Icon::Keyboard, "Your desktop will ask once to allow these. Allow them so they work in games.".into()));
     }
     let fb = &app.config.feedback;
-    let mut feedback = vec![setting(skin, "Play a sound when a clip is saved", "So you know it worked without leaving the game.", switch(skin, fb.sound, |v| edit(move |c| c.feedback.sound = v)))];
-    if fb.sound {
-        feedback.push(setting(skin, "Sound volume", "", slide(skin, 0.0..=1.0, fb.sound_volume, 0.05, format!("{:.0}%", fb.sound_volume * 100.0), |v| edit(move |c| c.feedback.sound_volume = v))));
-    }
-    feedback.push(setting(skin, "Desktop notifications", "", pick(skin, &NotifyWhen::ALL[..], Some(fb.notify), |v| edit(move |c| c.feedback.notify = v))));
-    col = col.push(super::overline(skin, "When something is saved")).push(rows(skin, feedback));
+    let d = cinder_core::config::Config::default().feedback;
+    let sound = setting(skin, "Play a sound when a clip is saved", "So you know it worked without leaving the game.", switch(skin, fb.sound, |v| edit(move |c| c.feedback.sound = v)));
+    let more = vec![
+        setting(skin, "Sound volume", "", slide(skin, 0.0..=1.0, fb.sound_volume, 0.05, format!("{:.0}%", fb.sound_volume * 100.0), |v| edit(move |c| c.feedback.sound_volume = v))),
+        setting(skin, "Desktop notifications", "", pick(skin, &NotifyWhen::ALL[..], Some(fb.notify), |v| edit(move |c| c.feedback.notify = v))),
+    ];
+    let count = changed(&[fb.sound_volume != d.sound_volume, fb.notify != d.notify]);
+    col = col.push(super::divider(skin)).push(sound).push(advanced(app, Drawer::Setup, "Sound volume, notifications", count, rows(skin, more)));
     col = col.push(note(skin, Icon::Info, "Add keys for shorter clips in Settings › Hotkeys.".into()));
     col.into()
 }

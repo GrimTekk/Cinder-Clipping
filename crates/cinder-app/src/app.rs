@@ -206,6 +206,32 @@ pub enum Drawer {
     SaveFolder,
     Blur,
     AddClip,
+    /// The sliders of the Custom quality preset.
+    Quality,
+    /// A setup step's Advanced; each step begins with it closed.
+    Setup,
+}
+
+/// The Custom preset's sliders while they are dragged. Changing the quality
+/// starts the replay buffer over, so it is done once, on letting go.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QualityDraft {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub kbps: u32,
+}
+
+impl QualityDraft {
+    pub fn of(p: &cinder_core::preset::EncoderProfile) -> Self {
+        Self { width: p.width, height: p.height, fps: p.fps, kbps: p.bitrate_kbps }
+    }
+
+    /// Whether these are the numbers of one of the presets.
+    pub fn is_preset(self) -> bool {
+        use cinder_core::preset::Preset;
+        Preset::ALL.iter().any(|p| *p != Preset::Custom && Self::of(&p.profile()) == self)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,7 +416,20 @@ pub enum Message {
 
     SelectTab(Tab),
     SelectSettings(SettingsPage),
+    SettingsSearch(String),
+    /// Enter in the search box: the first thing found.
+    SettingsFirst,
+    /// To the setting with this place in `find::INDEX`.
+    SettingsGo(usize),
     ToggleDrawer(Drawer),
+    SetDrawer(Drawer, bool),
+    /// The Custom quality preset was picked.
+    OwnQuality,
+    QualityDraft(QualityDraft),
+    /// Take the sliders as they are (if they still wait since this change).
+    QualityDone(Option<u64>),
+    /// Never take this for a game: its name, and what to know it by.
+    ExcludeGame(String, String),
 
     EngineReady(EngineHandle),
     Engine(Event),
@@ -607,6 +646,11 @@ pub struct Cinder {
     pub tab: Tab,
     pub tab_anim: Animation<f32>,
     pub settings_page: SettingsPage,
+    pub settings_search: String,
+    /// The setting just found, lit up for a moment (see `Skin::spot`).
+    spot_since: Option<Instant>,
+    pub quality_draft: Option<QualityDraft>,
+    quality_gen: u64,
     pub drawers: std::collections::BTreeMap<Drawer, Animation<bool>>,
     pub now: Instant,
     last_frame: Instant,
@@ -743,6 +787,7 @@ impl Cinder {
         let def = ThemeDef::by_name(&config.appearance.theme, &user_themes);
         let skin = Skin::new(&def, &config.appearance);
         let now = Instant::now();
+        let own_quality = config.capture.preset == cinder_core::preset::Preset::Custom && !QualityDraft::of(&config.capture.custom).is_preset();
 
         let mut app = Self {
             theme: skin.iced_theme(&def.name),
@@ -755,7 +800,12 @@ impl Cinder {
             tab: Tab::Home,
             tab_anim: Animation::new(0.0).easing(Easing::EaseOutCubic),
             settings_page: SettingsPage::Capture,
-            drawers: Default::default(),
+            settings_search: String::new(),
+            spot_since: None,
+            quality_draft: None,
+            quality_gen: 0,
+            // (With values of one's own, the sliders are there to begin with.)
+            drawers: if own_quality { [(Drawer::Quality, Animation::new(true).easing(Easing::EaseOutCubic))].into() } else { Default::default() },
             now,
             last_frame: now,
             refresh_dt: 0.0,
@@ -1142,7 +1192,9 @@ impl Cinder {
 
     fn rebuild_skin(&mut self) {
         let def = ThemeDef::by_name(&self.config.appearance.theme, &self.user_themes);
+        let spot = self.skin.spot;
         self.skin = Skin::new(&def, &self.config.appearance);
+        self.skin.spot = spot;
         self.theme = self.skin.iced_theme(&def.name);
     }
 
@@ -1198,6 +1250,7 @@ impl Cinder {
     fn layers_moving(&self, now: Instant) -> bool {
         self.menu.is_animating(now)
             || !self.arriving.is_empty()
+            || self.spot_since.is_some()
             || self.hover.is_animating()
             || self.stills.is_animating(now)
             || self.choices.is_animating(now)
@@ -1217,6 +1270,12 @@ impl Cinder {
         let now = self.now;
         self.hover.sweep(now);
         self.arriving.retain(|_, at| now < *at + ARRIVE);
+        if let Some(since) = self.spot_since {
+            let s = now.saturating_duration_since(since).as_secs_f32();
+            // In, a moment to see it, and out.
+            let glow = if self.skin.motion > 0.0 { ((s - 0.1) / 0.25).min((2.4 - s) / 0.8).clamp(0.01, 1.0) } else { 1.0 };
+            (self.spot_since, self.skin.spot.1) = if s < 2.4 { (Some(since), glow) } else { (None, 0.0) };
+        }
         self.menu.sweep(now);
         self.choices.sweep(now);
         self.app_picker.sweep(now);
@@ -1254,6 +1313,10 @@ impl Cinder {
         let ms = self.skin.ms(220);
         let anim = self.drawers.entry(d).or_insert_with(|| Animation::new(false).easing(Easing::EaseOutCubic));
         *anim = anim.clone().duration(ms).go(open, self.now);
+    }
+
+    pub fn drawer_open(&self, d: Drawer) -> bool {
+        self.drawers.get(&d).is_some_and(|a| a.value())
     }
 
     /// 0.0 (closed) to 1.0 (open), eased.
@@ -1399,10 +1462,99 @@ impl Cinder {
             }
             Message::InputsListed(list) => self.inputs = Some(list),
             Message::SelectSettings(page) => {
-                if page != self.settings_page {
+                if page != self.settings_page || !self.settings_search.is_empty() {
+                    self.kick(Anim::SettingsPage, 200);
+                    self.settings_search.clear();
+                    self.settings_page = page;
+                    return crate::find::to_top();
+                }
+            }
+            Message::SettingsSearch(q) => {
+                let turned = q.trim().is_empty() != self.settings_search.trim().is_empty();
+                self.settings_search = q;
+                if turned {
                     self.kick(Anim::SettingsPage, 200);
                 }
-                self.settings_page = page;
+                return crate::find::to_top();
+            }
+            Message::SettingsFirst => {
+                if let Some(first) = crate::find::search(&self.settings_search).first() {
+                    return self.update(Message::SettingsGo(*first));
+                }
+            }
+            Message::SettingsGo(i) => {
+                use crate::find::{Place, INDEX};
+                let Some(e) = INDEX.get(i) else { return Task::none() };
+                self.settings_search.clear();
+                let go = match e.place {
+                    Place::Settings(page) => {
+                        self.settings_page = page;
+                        self.kick(Anim::SettingsPage, 240);
+                        Task::none()
+                    }
+                    Place::Audio => self.update(Message::SelectTab(Tab::Audio)),
+                };
+                // Open already as the page comes in: nothing moves about.
+                if e.advanced {
+                    self.drawers.insert(e.place.drawer(), Animation::new(true).easing(Easing::EaseOutCubic));
+                }
+                self.spot_since = Some(Instant::now());
+                self.skin.spot = (crate::style::spot_key(e.label), 0.01);
+                return Task::batch([go, crate::find::scroll_to_spot()]);
+            }
+            Message::SetDrawer(d, open) => self.set_drawer(d, open),
+            Message::OwnQuality => {
+                use cinder_core::preset::Preset;
+                self.quality_draft = None;
+                self.set_drawer(Drawer::Quality, true);
+                let c = &self.config.capture;
+                if c.preset != Preset::Custom {
+                    // From the preset in use, unless there are own values.
+                    let own = (!QualityDraft::of(&c.custom).is_preset()).then(|| c.custom.clone());
+                    let start = own.unwrap_or_else(|| c.profile());
+                    return self.update(edit(move |c| {
+                        c.capture.custom = start.clone();
+                        c.capture.preset = Preset::Custom;
+                    }));
+                }
+            }
+            Message::QualityDraft(d) => {
+                self.quality_draft = Some(d);
+                // Keys and the wheel move a slider without letting go of it.
+                self.quality_gen += 1;
+                let generation = self.quality_gen;
+                return Task::perform(async move { tokio::time::sleep(Duration::from_millis(1500)).await }, move |_| Message::QualityDone(Some(generation)));
+            }
+            Message::QualityDone(generation) => {
+                if generation.is_some_and(|g| g != self.quality_gen) {
+                    return Task::none();
+                }
+                let Some(d) = self.quality_draft.take() else { return Task::none() };
+                if d == QualityDraft::of(&self.config.capture.profile()) {
+                    return Task::none();
+                }
+                return self.update(crate::views::settings::custom(move |p| {
+                    if d.kbps != p.bitrate_kbps {
+                        p.max_bitrate_kbps = d.kbps / 2 * 3;
+                        if !p.rate_control.uses_bitrate() {
+                            p.rate_control = cinder_core::preset::RateControl::Vbr;
+                        }
+                    }
+                    (p.width, p.height, p.fps, p.bitrate_kbps) = (d.width, d.height, d.fps, d.kbps);
+                }));
+            }
+            Message::ExcludeGame(name, matcher) => {
+                self.app_picker.close(self.skin);
+                let m = matcher.trim().to_owned();
+                if m.is_empty() {
+                    return Task::none();
+                }
+                if self.config.games.excludes(&m) {
+                    self.toast(ToastKind::Info, "Already excluded", &name, None);
+                    return Task::none();
+                }
+                self.toast(ToastKind::Info, &format!("{name} is excluded"), "It is no longer treated as a game. Undo it in Settings › Games.", None);
+                return self.update(edit(move |c| c.games.excluded.push(m.clone())));
             }
             Message::ToggleDrawer(d) => {
                 let open = !self.drawers.get(&d).is_some_and(|a| a.value());
@@ -1430,6 +1582,12 @@ impl Cinder {
                 f(&mut self.config);
                 if self.config.appearance != before {
                     self.rebuild_skin();
+                }
+                let cap = &self.config.capture;
+                if cap.preset != cinder_core::preset::Preset::Custom {
+                    self.set_drawer(Drawer::Quality, false);
+                } else if !QualityDraft::of(&cap.custom).is_preset() {
+                    self.set_drawer(Drawer::Quality, true);
                 }
                 self.send(Command::ApplyConfig(Box::new(self.config.clone())));
                 self.save_config();
@@ -2151,6 +2309,13 @@ impl Cinder {
                     };
                     return self.update(msg);
                 }
+                if self.tab == Tab::Settings {
+                    return match (key.as_ref(), mods.control()) {
+                        (Key::Character("f"), true) => iced::widget::operation::focus(crate::find::INPUT),
+                        (Key::Named(Named::Escape), _) if !self.settings_search.is_empty() => self.update(Message::SettingsSearch(String::new())),
+                        _ => Task::none(),
+                    };
+                }
                 if self.tab != Tab::Editor {
                     return Task::none();
                 }
@@ -2424,6 +2589,7 @@ impl Cinder {
                     let out = |l: &mut Vec<String>| l.retain(|x| !x.trim().eq_ignore_ascii_case(m.trim()));
                     match target {
                     PickerTarget::Blocklist => out(&mut c.capture.blocked_apps),
+                    PickerTarget::Excluded => out(&mut c.games.excluded),
                     PickerTarget::AppTrack | PickerTarget::TrackOrGame => out(&mut c.audio.app_tracks),
                     PickerTarget::Game | PickerTarget::RuleMatch(_) => {}
                     }
@@ -2436,7 +2602,17 @@ impl Cinder {
                 if m.is_empty() {
                     return Task::none();
                 }
+                // Adding it is a change of mind about leaving it out.
+                let back = self.config.games.excludes(&m) || self.config.games.excludes(&name);
+                if back {
+                    let (n, m) = (name.trim().to_lowercase(), m.clone());
+                    let _ = self.update(edit(move |c| c.games.excluded.retain(|e| ![n.as_str(), m.as_str()].contains(&e.trim().to_lowercase().as_str()))));
+                }
                 if self.config.games.rules.iter().any(|r| r.matcher.eq_ignore_ascii_case(&m)) {
+                    if back {
+                        self.toast(ToastKind::Info, "A game again", &name, None);
+                        return Task::none();
+                    }
                     self.toast(ToastKind::Info, "Already in your games", &name, None);
                     return Task::none();
                 }
@@ -2466,6 +2642,7 @@ impl Cinder {
             Message::WizardStep(i) => {
                 self.wizard_dir = if self.wizard.as_ref().is_some_and(|w| i < *w) { -1.0 } else { 1.0 };
                 self.kick(Anim::WizardStep, 320);
+                self.drawers.remove(&Drawer::Setup);
                 self.wizard.open(i.min(crate::views::wizard::STEPS - 1), self.skin);
                 if crate::views::wizard::step_needs_inputs(i) && self.inputs.is_none() {
                     return self.update(Message::RefreshInputs);
@@ -2694,6 +2871,7 @@ impl Cinder {
         match target {
             PickerTarget::Game => self.update(Message::AddGameRule(name, matcher)),
             PickerTarget::Blocklist => self.update(Message::Batch(vec![Message::BlockApp(name, matcher), Message::CloseAppPicker])),
+            PickerTarget::Excluded => self.update(Message::ExcludeGame(name, matcher)),
             PickerTarget::RuleMatch(i) => {
                 self.app_picker.close(self.skin);
                 self.update(edit(move |c| {
@@ -3100,6 +3278,8 @@ pub enum PickerTarget {
     Game,
     /// "Never record these apps" (Settings > Capture > Privacy).
     Blocklist,
+    /// Apps that are not games (Settings > Games).
+    Excluded,
     /// An app that gets its own audio track (Audio).
     AppTrack,
     /// What game rule `n` matches (Settings > Games).
@@ -3115,7 +3295,7 @@ impl PickerTarget {
     pub fn default_source(self) -> PickerSource {
         match self {
             PickerTarget::AppTrack | PickerTarget::TrackOrGame => PickerSource::Playing,
-            PickerTarget::Game | PickerTarget::RuleMatch(_) => PickerSource::Running,
+            PickerTarget::Game | PickerTarget::Excluded | PickerTarget::RuleMatch(_) => PickerSource::Running,
             PickerTarget::Blocklist => PickerSource::Installed,
         }
     }
@@ -3129,6 +3309,7 @@ impl PickerTarget {
         match self {
             PickerTarget::Game => ("Add a game", "Add"),
             PickerTarget::Blocklist => ("Never record an app", "Block"),
+            PickerTarget::Excluded => ("Exclude an app", "Exclude"),
             PickerTarget::AppTrack => ("Give an app its own track", "Add"),
             PickerTarget::RuleMatch(_) => ("Which app is this game?", "Use"),
             PickerTarget::TrackOrGame => ("Add an app", "Track"),
@@ -3138,6 +3319,7 @@ impl PickerTarget {
     pub fn note(self) -> &'static str {
         match self {
             PickerTarget::Game => "Picks the right name for Steam, Proton, Flatpak and native games, so you never have to type window classes or ids.",
+            PickerTarget::Excluded => "It is never taken for a game: no folder, no session, no game sound. To keep it out of your clips altogether, use Settings › Capture › Never record these apps.",
             PickerTarget::Blocklist => "While a blocked app is in front, capture pauses and its sound is never recorded.",
             PickerTarget::AppTrack => "Its sound moves off the Game track onto a track of its own, so you can turn it down or cut it in the Editor.",
             PickerTarget::RuleMatch(_) => "The game is recognised by this app from now on.",
@@ -3150,6 +3332,7 @@ impl PickerTarget {
         match self {
             PickerTarget::Game | PickerTarget::AppTrack | PickerTarget::TrackOrGame => "ADDED",
             PickerTarget::Blocklist => "BLOCKED",
+            PickerTarget::Excluded => "EXCLUDED",
             PickerTarget::RuleMatch(_) => "CURRENT",
         }
     }
@@ -3160,6 +3343,7 @@ impl PickerTarget {
         match self {
             PickerTarget::Game => c.games.rules.iter().any(|r| r.matcher.eq_ignore_ascii_case(matcher)),
             PickerTarget::Blocklist => has(&c.capture.blocked_apps),
+            PickerTarget::Excluded => c.games.excludes(matcher),
             PickerTarget::AppTrack => c.audio.app_tracks_enabled && has(&c.audio.app_tracks),
             PickerTarget::RuleMatch(i) => c.games.rules.get(i).is_some_and(|r| r.matcher.eq_ignore_ascii_case(matcher)),
             PickerTarget::TrackOrGame => PickerTarget::AppTrack.contains(c, matcher) || PickerTarget::Game.contains(c, matcher),
