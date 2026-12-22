@@ -67,7 +67,9 @@ fn main<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
     // The tags to choose from take their room from the picture.
     let tags = v.tagging.shown(app.now).map_or(0.0, |s| s.t) * 100.0;
     let below = 232.0 + under + tags + if tracks.is_some() { 50.0 } else { 0.0 };
-    let pic_h = (w * 9.0 / 16.0).min(app.window_height - below).max(170.0);
+    // A wide one is shorter, rather than leave gaps.
+    let wide = shape(app, v).max(16.0 / 9.0);
+    let pic_h = ((w - 2.0 * skin.sp(2.25)) / wide).min(app.window_height - below).max(170.0);
 
     let mut body = column![head(app, v, item, w), picture(app, v, pic_h), seeker(app, v)].spacing(skin.sp(1.25)).push(tracks);
     let pane: El<'_> = match (&v.trim, item) {
@@ -199,29 +201,42 @@ fn tag_drawer<'a>(app: &'a Cinder, v: &'a Viewer, item: &'a crate::library::Libr
     container(col).padding(skin.sp(1.25)).width(Length::Fill).style(skin.well()).into()
 }
 
+/// How wide the capture is for its height: its still knows before the file
+/// has been read, so nothing jumps when it has.
+fn shape(app: &Cinder, v: &Viewer) -> f32 {
+    let still = app.thumbs.get(&v.path).and_then(crate::pictures::aspect_of);
+    still.or_else(|| v.info.as_ref().filter(|i| i.width > 0 && i.height > 0).map(|i| i.width as f32 / i.height as f32)).unwrap_or(16.0 / 9.0)
+}
+
 fn picture<'a>(app: &'a Cinder, v: &'a Viewer, h: f32) -> El<'a> {
     let skin = app.skin;
     let is_shot = crate::viewer::kind_of(app) == Some(cinder_core::cleanup::MediaKind::Screenshot);
-    let media: El<'a> = if is_shot {
-        image(iced::widget::image::Handle::from_path(&v.path)).content_fit(ContentFit::Contain).width(Length::Fill).height(Length::Fill).into()
-    } else {
-        match &v.frame {
-            Some(f) => crate::video::surface(crate::video::Surface::ClipViewer, f.clone()),
-            None => container(icon(Icon::Film, 28.0, skin.soft(skin.muted, 0.5))).center(Length::Fill).into(),
-        }
+    let radius = skin.radius;
+    let small = app.stills.get(&v.path).map(|s| &s.handle).or_else(|| app.thumbs.get(&v.path));
+    let aspect = shape(app, v);
+    let fill = |h: iced::widget::image::Handle| image(h).content_fit(ContentFit::Cover).width(Length::Fill).height(Length::Fill).border_radius(radius);
+    // Its still, until the picture itself is there.
+    let first: El<'a> = match small {
+        Some(h) => fill(h.clone()).into(),
+        None => container(icon(Icon::Film, 28.0, skin.soft(skin.muted, 0.5))).center(Length::Fill).style(skin.media(radius)).into(),
     };
-    let framed = container(media).width(Length::Fill).height(h).clip(true).style(skin.media(skin.radius));
+    let mut layers = stack![first];
+    if is_shot {
+        layers = layers.push(fill(iced::widget::image::Handle::from_path(&v.path)));
+    } else if let Some(f) = &v.frame {
+        layers = layers.push(crate::video::surface(crate::video::Surface::ClipViewer, f.clone(), crate::video::Look { radius, alpha: v.frame_in(app.now, skin.motion), ..Default::default() }));
+    }
+    let framed = |content: El<'a>| container(crate::pictures::framed(content, aspect)).width(Length::Fill).height(h).into();
     if is_shot || !v.is_video() {
-        return framed.into();
+        return framed(layers.into());
     }
     // Clicking the picture plays or pauses; while paused a round button
     // says so.
-    let mut layers = stack![framed];
     if !v.looks_playing() {
         let play = container(icon(Icon::Play, 26.0, skin.on_accent)).center_x(64).center_y(64).style(skin.fill(Color { a: 0.92, ..skin.accent }, 32.0));
         layers = layers.push(container(play).center(Length::Fill));
     }
-    pressable(layers).on_press(msg(ViewMsg::TogglePlay)).padding(0.0).width(Length::Fill).speed(skin.motion).style(skin.media_i()).into()
+    framed(pressable(layers).on_press(msg(ViewMsg::TogglePlay)).padding(0.0).width(Length::Fill).height(Length::Fill).speed(skin.motion).style(skin.media_i()).into())
 }
 
 /// The seeker (with the trim range on it while trimming) and the time.
@@ -256,7 +271,7 @@ fn fullscreen<'a>(app: &'a Cinder, v: &'a Viewer) -> El<'a> {
     let skin = app.skin;
     let d = v.duration();
     let media: El<'a> = match &v.frame {
-        Some(f) => crate::video::surface(crate::video::Surface::ClipViewer, f.clone()),
+        Some(f) => crate::video::surface(crate::video::Surface::ClipViewer, f.clone(), Default::default()),
         None => container(icon(Icon::Film, 36.0, Color { a: 0.4, ..Color::WHITE })).center(Length::Fill).into(),
     };
     // Clicking the picture plays or pauses.

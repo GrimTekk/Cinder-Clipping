@@ -618,7 +618,7 @@ impl Converter {
 
 /// The colour a decoded frame says it is in, with the usual guesses where
 /// the file doesn't say.
-fn yuv_of(f: &ffmpeg::frame::Video) -> Yuv {
+pub(super) fn yuv_of(f: &ffmpeg::frame::Video) -> Yuv {
     use ffmpeg::chroma::Location;
     use ffmpeg::color::{Primaries, Range, Space, TransferCharacteristic as Trc};
     let jpeg = matches!(f.format(), Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ444P);

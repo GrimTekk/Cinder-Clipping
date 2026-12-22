@@ -75,15 +75,7 @@ pub fn stills(path: &Path, times: &[f64], height: u32, exact: bool) -> Result<Ve
         }
         let sc = match &mut scaler {
             Some(s) => s,
-            None => scaler.insert(ffmpeg::software::scaling::Context::get(
-                frame.format(),
-                frame.width(),
-                frame.height(),
-                ffmpeg::format::Pixel::RGBA,
-                width,
-                height,
-                ffmpeg::software::scaling::Flags::BILINEAR,
-            )?),
+            None => scaler.insert(rgba_scaler(&frame, width, height)?),
         };
         let real_at = frame.pts().map(|p| p as f64 * f64::from(tb)).unwrap_or(at);
         out.push(Thumb { width, height, rgba: to_rgba(sc, &frame, width, height)?, at: real_at.max(0.0) });
@@ -94,6 +86,29 @@ pub fn stills(path: &Path, times: &[f64], height: u32, exact: bool) -> Result<Ve
 /// The frame showing at `at` seconds, `height` pixels tall.
 pub fn frame_at(path: &Path, at: f64, height: u32) -> Result<Thumb, EncodeError> {
     stills(path, &[at], height, true)?.into_iter().next().ok_or_else(|| EncodeError::Other("no frame there".into()))
+}
+
+/// To RGBA at `width`×`height`: Lanczos, which keeps small text crisp, and the
+/// file's own colours (swscale would take everything for BT.601).
+fn rgba_scaler(frame: &ffmpeg::frame::Video, width: u32, height: u32) -> Result<ffmpeg::software::scaling::Context, EncodeError> {
+    use super::frame::Matrix;
+    use ffmpeg::software::scaling::Flags;
+    use ffmpeg::sys as ff;
+    let flags = Flags::LANCZOS | Flags::ACCURATE_RND | Flags::FULL_CHR_H_INT;
+    let mut sc = ffmpeg::software::scaling::Context::get(frame.format(), frame.width(), frame.height(), ffmpeg::format::Pixel::RGBA, width, height, flags)?;
+    let yuv = super::player::yuv_of(frame);
+    let matrix = match yuv.matrix {
+        Matrix::Bt601 => ff::SWS_CS_ITU601,
+        Matrix::Bt709 => ff::SWS_CS_ITU709,
+        Matrix::Bt2020 => ff::SWS_CS_BT2020,
+    };
+    unsafe {
+        let from = ff::sws_getCoefficients(matrix);
+        let to = ff::sws_getCoefficients(ff::SWS_CS_DEFAULT);
+        // (Refused for sources that are RGB already, which need none of it.)
+        ff::sws_setColorspaceDetails(sc.as_mut_ptr(), from, yuv.full_range as i32, to, 1, 0, 1 << 16, 1 << 16);
+    }
+    Ok(sc)
 }
 
 pub(crate) fn to_rgba(sc: &mut ffmpeg::software::scaling::Context, frame: &ffmpeg::frame::Video, width: u32, height: u32) -> Result<Vec<u8>, EncodeError> {
@@ -257,8 +272,12 @@ pub fn level_height(rms: f32) -> f32 {
 /// One still from a quarter of the way in, where game footage is usually
 /// past any loading screen.
 pub fn poster(path: &Path, height: u32) -> Result<Thumb, EncodeError> {
-    let strip = filmstrip(path, 4, height)?;
-    strip.into_iter().nth(1).or_else(|| filmstrip(path, 1, height).ok()?.into_iter().next()).ok_or_else(|| EncodeError::Other("no frames".into()))
+    let quarter = super::mux::duration_secs(path)? / 4.0;
+    let mut got = stills(path, &[quarter], height, false)?;
+    if got.is_empty() {
+        got = stills(path, &[0.0], height, false)?;
+    }
+    got.pop().ok_or_else(|| EncodeError::Other("no frames".into()))
 }
 
 /// What the Library shows about a video file.
@@ -339,7 +358,7 @@ mod tests {
         }
     }
 
-    /// Hover-scrub stills on a real clip: `CINDER_QA_CLIP=… cargo test --release filmstrip_timing -- --ignored --nocapture`.
+    /// A strip of stills on a real clip: `CINDER_QA_CLIP=… cargo test --release filmstrip_timing -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn filmstrip_timing() {

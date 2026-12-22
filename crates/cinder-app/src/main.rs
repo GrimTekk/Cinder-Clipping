@@ -15,6 +15,7 @@ mod keylog;
 mod library;
 mod links;
 mod notify;
+mod pictures;
 #[cfg(test)]
 mod qa_screens;
 mod style;

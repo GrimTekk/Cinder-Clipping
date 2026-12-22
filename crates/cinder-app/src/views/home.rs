@@ -115,7 +115,8 @@ fn clips(app: &Cinder) -> El<'_> {
     responsive(move |size| {
         let gap = skin.sp(2.0);
         let big_w = if stacked { size.width } else { size.width * 0.58 };
-        let big_h = (big_w * 9.0 / 16.0).min(440.0);
+        // The card's height at 16:9 inside its edge.
+        let big_h = ((big_w - 2.0 * INSET) * 9.0 / 16.0 + 2.0 * INSET).min(440.0);
         let big = featured(app, first, big_h);
         let mut list = Column::with_children(rest.iter().map(|i| side_clip(app, i))).spacing(gap * 0.6);
         // Room left beside the newest clip: say what will fill it.
@@ -146,6 +147,9 @@ fn clips(app: &Cinder) -> El<'_> {
     .into()
 }
 
+/// Between the big picture and its card, so both have round corners.
+const INSET: f32 = 8.0;
+
 fn featured<'a>(app: &'a Cinder, item: &'a LibraryItem, h: f32) -> El<'a> {
     let skin = app.skin;
     let mut meta = vec![item.when()];
@@ -155,7 +159,7 @@ fn featured<'a>(app: &'a Cinder, item: &'a LibraryItem, h: f32) -> El<'a> {
     meta.push(human_bytes(item.bytes));
     let game = if item.game.is_empty() { kind_name(item).to_string() } else { item.game.clone() };
     // Fill width: a button otherwise shrinks to the picture's own size.
-    let pic = pressable(super::library::thumb(app, item, h, skin.radius)).on_press(play(&item.path)).padding(0.0).width(Length::Fill).speed(skin.motion).style(skin.media_i());
+    let pic = pressable(super::library::thumb(app, item, h - 2.0 * INSET, skin.radius)).on_press(play(&item.path)).padding(0.0).width(Length::Fill).speed(skin.motion).style(skin.media_i());
     let info = row![
         column![
             text(game).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Medium)).style(Skin::colored(hue::of(&item.game))),
@@ -169,7 +173,7 @@ fn featured<'a>(app: &'a Cinder, item: &'a LibraryItem, h: f32) -> El<'a> {
     ]
     .spacing(12)
     .align_y(Alignment::Center);
-    let card = column![pic, container(info).padding([skin.sp(1.5), skin.sp(2.0)])].spacing(0);
+    let card = column![container(pic).padding(iced::Padding { bottom: 0.0, ..iced::Padding::new(INSET) }), container(info).padding([skin.sp(1.5), skin.sp(2.0)])].spacing(0);
     let tile = container(card).width(Length::Fill).clip(true).style(skin.card());
     super::menu::with_menu(tile, super::menu::MenuTarget::LibraryItem(item.path.clone()))
 }

@@ -474,8 +474,12 @@ pub fn rename_file(conn: &Connection, path: &Path, new_stem: &str) -> Result<Pat
 /// Height of cached thumbnails, in pixels.
 pub const THUMB_H: u32 = 216;
 
-/// Height of the large still Home shows for the newest clip.
-pub const POSTER_H: u32 = 720;
+/// Heights of the sharp stills, made only for pictures that are on screen:
+/// a card's, and one for the newest clip on Home or a high-density screen.
+pub const SHARP_H: [u32; 2] = [432, 720];
+
+/// Part of every cached picture's name: a new number has them all made again.
+const LOOK: u8 = 2;
 
 fn thumb_cache_path(item: &LibraryItem, height: u32) -> PathBuf {
     thumb_cache_file(&item.path, item.bytes, item.modified, height)
@@ -484,10 +488,11 @@ fn thumb_cache_path(item: &LibraryItem, height: u32) -> PathBuf {
 fn thumb_cache_file(path: &Path, bytes: u64, modified: SystemTime, height: u32) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    LOOK.hash(&mut h);
     path.hash(&mut h);
     bytes.hash(&mut h);
     secs(modified).hash(&mut h);
-    let name = if height == THUMB_H { format!("{:016x}.png", h.finish()) } else { format!("{:016x}-{height}.png", h.finish()) };
+    let name = if height == THUMB_H { format!("{:016x}.png", h.finish()) } else { format!("{:016x}-{height}.jpg", h.finish()) };
     Config::cache_dir().join("thumbs").join(name)
 }
 
@@ -509,22 +514,31 @@ pub fn still(item: &LibraryItem, height: u32) -> Option<(u32, u32, Vec<u8>)> {
         (t.width, t.height, t.rgba)
     } else {
         let img = image::open(&item.path).ok()?;
-        let img = img.resize(height * 4, height, image::imageops::FilterType::Triangle).to_rgba8();
+        let img = img.resize(height * 4, height, image::imageops::FilterType::Lanczos3).to_rgba8();
         (img.width(), img.height(), img.into_raw())
     };
     if let Some(buf) = image::RgbaImage::from_raw(w, h, rgba.clone()) {
-        let _ = save_png(&buf, &cache);
+        let _ = save_picture(buf, &cache);
     }
     Some((w, h, rgba))
 }
 
 /// Written aside and renamed, so nobody (this app or a notification daemon)
 /// reads a half-written picture.
-fn save_png(img: &image::RgbaImage, to: &Path) -> Option<()> {
+///
+/// Sharp stills are JPEGs: a fifth of a PNG's size, and quicker to read.
+fn save_picture(img: image::RgbaImage, to: &Path) -> Option<()> {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     std::fs::create_dir_all(to.parent()?).ok()?;
     let part = to.with_extension(format!("{}.part", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let done = img.save_with_format(&part, image::ImageFormat::Png).is_ok() && std::fs::rename(&part, to).is_ok();
+    let written = if to.extension().is_some_and(|e| e == "jpg") {
+        let mut jpeg = Vec::new();
+        let rgb = image::DynamicImage::ImageRgba8(img).into_rgb8();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 92).encode_image(&rgb).is_ok() && std::fs::write(&part, &jpeg).is_ok()
+    } else {
+        img.save_with_format(&part, image::ImageFormat::Png).is_ok()
+    };
+    let done = written && std::fs::rename(&part, to).is_ok();
     if !done {
         let _ = std::fs::remove_file(&part);
     }
@@ -539,7 +553,7 @@ pub fn thumbnail_file(path: &Path) -> Option<PathBuf> {
     let cache = thumb_cache_file(path, meta.len(), meta.modified().ok()?, THUMB_H);
     if !cache.exists() {
         let t = cinder_engine::media::thumbs::poster(path, THUMB_H).ok()?;
-        save_png(&image::RgbaImage::from_raw(t.width, t.height, t.rgba)?, &cache)?;
+        save_picture(image::RgbaImage::from_raw(t.width, t.height, t.rgba)?, &cache)?;
     }
     Some(cache)
 }
@@ -547,58 +561,6 @@ pub fn thumbnail_file(path: &Path) -> Option<PathBuf> {
 /// A path as a `file://` address.
 pub fn file_uri(path: &Path) -> String {
     format!("file://{}", percent_encode(&path.to_string_lossy()))
-}
-
-/// Stills for scrubbing a clip's card: about one a second (keyframes come
-/// every second), 6 to 24 of them.
-pub fn filmstrip_count(item: &LibraryItem) -> usize {
-    item.duration.map_or(20, |d| d.round().clamp(6.0, 24.0) as usize)
-}
-
-/// Columns in a cached filmstrip sheet.
-const STRIP_COLS: u32 = 6;
-
-fn filmstrip_cache_path(item: &LibraryItem, count: usize) -> PathBuf {
-    thumb_cache_path(item, THUMB_H).with_extension(format!("strip{count}.jpg"))
-}
-
-/// A clip's scrubbing stills, `(width, height, one RGBA buffer per still)`,
-/// from the cache (one JPEG sheet, a few hundred KB) or freshly made.
-pub fn filmstrip(item: &LibraryItem) -> Option<(u32, u32, Vec<Vec<u8>>)> {
-    let count = filmstrip_count(item);
-    let cache = filmstrip_cache_path(item, count);
-    if let Ok(img) = image::open(&cache) {
-        let sheet = img.to_rgba8();
-        let rows = (count as u32).div_ceil(STRIP_COLS);
-        let (w, h) = (sheet.width() / STRIP_COLS, sheet.height() / rows.max(1));
-        if w > 0 && h > 0 {
-            let frames = (0..count as u32).map(|i| image::imageops::crop_imm(&sheet, (i % STRIP_COLS) * w, (i / STRIP_COLS) * h, w, h).to_image().into_raw()).collect();
-            return Some((w, h, frames));
-        }
-    }
-    let stills = cinder_engine::media::thumbs::filmstrip(&item.path, count, THUMB_H).ok().filter(|s| !s.is_empty())?;
-    let (w, h) = (stills[0].width, stills[0].height);
-    let rows = (stills.len() as u32).div_ceil(STRIP_COLS);
-    let mut sheet = image::RgbImage::new(w * STRIP_COLS, h * rows);
-    for (i, s) in stills.iter().enumerate() {
-        if let Some(img) = image::RgbaImage::from_raw(s.width, s.height, s.rgba.clone()) {
-            let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
-            image::imageops::replace(&mut sheet, &rgb, ((i as u32 % STRIP_COLS) * w) as i64, ((i as u32 / STRIP_COLS) * h) as i64);
-        }
-    }
-    if let Some(dir) = cache.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    // In memory first, then in one go under its name: a crash or a full
-    // disk leaves no half of a sheet to be shown later.
-    let mut jpeg = Vec::new();
-    let part = thumb_cache_path(item, THUMB_H).with_extension(format!("{count}.part"));
-    if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 82).encode_image(&sheet).is_ok()
-        && (std::fs::write(&part, &jpeg).is_err() || std::fs::rename(&part, &cache).is_err())
-    {
-        let _ = std::fs::remove_file(&part);
-    }
-    Some((w, h, stills.into_iter().map(|s| s.rgba).collect()))
 }
 
 /// Once per run, in the background: delete pictures of captures that are
@@ -627,13 +589,6 @@ pub fn sweep_leftovers(config: &Config, items: &[LibraryItem]) {
             }
         });
     });
-}
-
-/// Make a clip's scrubbing stills ahead of time, if not cached yet.
-pub fn prepare_filmstrip(item: &LibraryItem) {
-    if !filmstrip_cache_path(item, filmstrip_count(item)).exists() {
-        let _ = filmstrip(item);
-    }
 }
 
 fn legacy_stars_path() -> PathBuf {
@@ -1053,26 +1008,25 @@ mod tests {
         }
     }
 
-    /// Scrubbing stills, made then read back from the cache:
-    /// `CINDER_QA_CLIP=… cargo test --release filmstrip_cache -- --ignored --nocapture`.
+    /// Stills, made then read back from the cache:
+    /// `CINDER_QA_CLIP=… cargo test --release still_timing -- --ignored --nocapture`.
     #[test]
     #[ignore]
-    fn filmstrip_cache() {
+    fn still_timing() {
         let Some(p) = std::env::var_os("CINDER_QA_CLIP") else { return };
         let mut it = item(p.to_str().unwrap());
         let meta = std::fs::metadata(&it.path).unwrap();
         (it.bytes, it.modified, it.kind) = (meta.len(), meta.modified().unwrap(), MediaKind::Clip);
-        it.duration = Some(cinder_engine::media::thumbs::info(&it.path).unwrap().duration);
-        let _ = std::fs::remove_file(filmstrip_cache_path(&it, filmstrip_count(&it)));
-        let t = std::time::Instant::now();
-        let (w, h, made) = filmstrip(&it).unwrap();
-        let cold = t.elapsed();
-        let t = std::time::Instant::now();
-        let (w2, h2, cached) = filmstrip(&it).unwrap();
-        let warm = t.elapsed();
-        let kb = std::fs::metadata(filmstrip_cache_path(&it, filmstrip_count(&it))).unwrap().len() / 1024;
-        eprintln!("{} stills {w}x{h}: made in {cold:?}, from cache in {warm:?} ({kb} KB)", made.len());
-        assert_eq!((w, h, made.len()), (w2, h2, cached.len()));
+        for height in [THUMB_H, SHARP_H[0], SHARP_H[1]] {
+            let cache = thumb_cache_path(&it, height);
+            let _ = std::fs::remove_file(&cache);
+            let t = std::time::Instant::now();
+            let (w, h, _) = still(&it, height).unwrap();
+            let cold = t.elapsed();
+            let t = std::time::Instant::now();
+            assert_eq!(still(&it, height).map(|s| (s.0, s.1)), Some((w, h)));
+            eprintln!("{w}x{h}: made in {cold:?}, from cache in {:?} ({} KB)", t.elapsed(), std::fs::metadata(&cache).unwrap().len() / 1024);
+        }
     }
 
     #[test]

@@ -252,7 +252,7 @@ fn viewer(app: &Cinder, h: f32) -> El<'_> {
     // Native-resolution frames, drawn from GPU textures that are reused
     // frame to frame (no flicker, no blank frames while seeking).
     let picture: El<'_> = match &e.frame {
-        Some(f) => crate::video::surface(crate::video::Surface::EditorViewer, f.clone()),
+        Some(f) => crate::video::surface(crate::video::Surface::EditorViewer, f.clone(), crate::video::Look { radius: skin.r_sm(), boxed: true, ..Default::default() }),
         None => container(icon(Icon::Film, 28.0, skin.soft(skin.muted, 0.4))).center(Length::Fill).into(),
     };
     let hit = tl.locate(e.playhead);
@@ -273,7 +273,11 @@ fn viewer(app: &Cinder, h: f32) -> El<'_> {
     if let Some(texts) = crate::titles::layer(skin, e) {
         layers = layers.push(texts);
     }
-    let screen = container(layers.push(overlay)).width(Length::Fill).height(h).clip(true).style(skin.media(skin.r_sm()));
+    // In the shape of the picture that is saved, so there are no bars.
+    let (w, tall) = tl.output_size();
+    let aspect = if tl.clips.is_empty() { 16.0 / 9.0 } else { w as f32 / tall.max(1) as f32 };
+    let screen = container(layers.push(overlay)).width(Length::Fill).height(Length::Fill).clip(true).style(skin.media(skin.r_sm()));
+    let screen = container(crate::pictures::framed(screen, aspect)).width(Length::Fill).height(h);
 
     let playing = e.is_playing();
     let transport = row![

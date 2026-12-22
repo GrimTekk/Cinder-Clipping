@@ -38,16 +38,39 @@ pub enum Surface {
     /// The incoming clip's picture during a transition in the Editor.
     EditorIncoming,
     ClipViewer,
+    /// A clip playing under the pointer: one for each, as one leaves while
+    /// the next comes in.
+    Hover(u64),
 }
 
-/// A video surface showing `frame`, letterboxed to fit.
-pub fn surface<'a, Message: 'a>(which: Surface, frame: Arc<VideoFrame>) -> Element<'a, Message> {
-    shader::Shader::new(Program { which, frame }).width(Length::Fill).height(Length::Fill).into()
+/// How a picture sits in its widget.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    /// Of its corners.
+    pub radius: f32,
+    pub alpha: f32,
+    /// Fill the widget and crop what is over, rather than fit in it.
+    pub cover: bool,
+    /// Round the widget's corners, not the picture's: they are the frame of
+    /// an exported picture, which this one may not fill.
+    pub boxed: bool,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self { radius: 0.0, alpha: 1.0, cover: false, boxed: false }
+    }
+}
+
+/// A video surface showing `frame`.
+pub fn surface<'a, Message: 'a>(which: Surface, frame: Arc<VideoFrame>, look: Look) -> Element<'a, Message> {
+    shader::Shader::new(Program { which, frame, look }).width(Length::Fill).height(Length::Fill).into()
 }
 
 struct Program {
     which: Surface,
     frame: Arc<VideoFrame>,
+    look: Look,
 }
 
 impl<Message> shader::Program<Message> for Program {
@@ -55,14 +78,47 @@ impl<Message> shader::Program<Message> for Program {
     type Primitive = Primitive;
 
     fn draw(&self, _state: &(), _cursor: mouse::Cursor, _bounds: Rectangle) -> Primitive {
-        Primitive { which: self.which, frame: self.frame.clone() }
+        Primitive::new(self.which, Some(self.frame.clone()), self.look)
     }
 }
 
 #[derive(Debug)]
 pub struct Primitive {
     which: Surface,
-    frame: Arc<VideoFrame>,
+    /// None while the first one is on its way.
+    frame: Option<Arc<VideoFrame>>,
+    look: Look,
+}
+
+impl Primitive {
+    pub fn new(which: Surface, frame: Option<Arc<VideoFrame>>, look: Look) -> Self {
+        Self { which, frame, look }
+    }
+}
+
+/// Where a picture goes, in the shader's terms.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Place {
+    scale: [f32; 2],
+    /// Half the widget, and half the rectangle with the round corners, in
+    /// pixels of the screen.
+    half: [f32; 2],
+    shape: [f32; 2],
+    radius: f32,
+    alpha: f32,
+}
+
+impl Place {
+    fn of(f: &VideoFrame, look: Look, bounds: &Rectangle, density: f32) -> Self {
+        let mut scale = fit_scale(f.width, f.height, bounds);
+        if look.cover {
+            let k = 1.0 / scale[0].min(scale[1]).max(1e-3);
+            scale = [scale[0] * k, scale[1] * k];
+        }
+        let half = [bounds.width * density / 2.0, bounds.height * density / 2.0];
+        let shape = if look.boxed { half } else { [half[0] * scale[0].min(1.0), half[1] * scale[1].min(1.0)] };
+        Self { scale, half, shape, radius: (look.radius * density).min(shape[0]).min(shape[1]), alpha: look.alpha }
+    }
 }
 
 /// Scale of the picture inside the widget, in clip space, so it fits
@@ -81,7 +137,6 @@ struct Slot {
     uniform: wgpu::Buffer,
     bind: wgpu::BindGroup,
     frame_id: u64,
-    scale: [f32; 2],
     used: bool,
 }
 
@@ -112,6 +167,10 @@ struct Params {
     white2: f32,
     _pad0: u32,
     _pad1: u32,
+    // Half the widget, half the rounded rectangle, in pixels.
+    half_shape: vec4<f32>,
+    // Corner radius in pixels, and how solid it is.
+    look: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -122,6 +181,8 @@ struct Params {
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    // From the widget's middle, in pixels.
+    @location(1) at: vec2<f32>,
 };
 
 @vertex
@@ -132,6 +193,7 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
     var out: VsOut;
     out.pos = vec4<f32>(x * params.scale.x, y * params.scale.y, 0.0, 1.0);
     out.uv = vec2<f32>((x + 1.0) * 0.5, 1.0 - (y + 1.0) * 0.5);
+    out.at = out.pos.xy * params.half_shape.xy;
     return out;
 }
 
@@ -154,13 +216,25 @@ fn to_srgb(l: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, l <= vec3<f32>(0.0031308));
 }
 
-fn finish(rgb: vec3<f32>) -> vec4<f32> {
+// How much of this pixel is the picture: all, but at the round corners.
+fn cover(at: vec2<f32>) -> f32 {
+    let r = params.look.x;
+    if (r <= 0.0) {
+        return params.look.y;
+    }
+    let q = abs(at) - params.half_shape.zw + r;
+    let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+    return clamp(0.5 - d, 0.0, 1.0) * params.look.y;
+}
+
+fn finish(rgb: vec3<f32>, at: vec2<f32>) -> vec4<f32> {
     var c = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     // An sRGB render target encodes on write, so hand it linear light.
     if ((params.flags & SRGB_OUT) != 0u) {
         c = to_linear(c);
     }
-    return vec4<f32>(c, 1.0);
+    let a = cover(at);
+    return vec4<f32>(c * a, a);
 }
 
 // ---- scaling --------------------------------------------------------------
@@ -345,7 +419,7 @@ fn to_screen(k: Params, rgb: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_bgrx(in: VsOut) -> @location(0) vec4<f32> {
     let d = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
-    return finish(plane(plane0, in.uv, d).rgb);
+    return finish(plane(plane0, in.uv, d).rgb, in.at);
 }
 
 // The screen colour of a decoded picture described by `k`.
@@ -373,7 +447,7 @@ fn decoded(k: Params, luma: texture_2d<f32>, chroma: texture_2d<f32>, uv: vec2<f
 @fragment
 fn fs_yuv(in: VsOut) -> @location(0) vec4<f32> {
     let d = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
-    return finish(decoded(params, plane0, plane1, in.uv, d));
+    return finish(decoded(params, plane0, plane1, in.uv, d), in.at);
 }
 
 // ---- transitions between two pictures ----------------------------------------
@@ -429,31 +503,31 @@ fn fs_mix(in: VsOut) -> @location(0) vec4<f32> {
             let black = vec3<f32>(-16.0 / 219.0);
             let a = mix(black, first_at(uv, d), smoothstep(0.8, 1.0, left));
             let b = mix(second_at(uv, d), black, smoothstep(0.2, 1.0, left));
-            return finish(mix(b, a, left));
+            return finish(mix(b, a, left), in.at);
         }
         case 2u: {
             // The second pushes the first out to the left.
             let x = uv.x - floor(left * mixing.size.x) / mixing.size.x;
             if (x >= 0.0) {
-                return finish(second_at(vec2<f32>(x, uv.y), d));
+                return finish(second_at(vec2<f32>(x, uv.y), d), in.at);
             }
-            return finish(first_at(vec2<f32>(x + 1.0, uv.y), d));
+            return finish(first_at(vec2<f32>(x + 1.0, uv.y), d), in.at);
         }
         case 3u: {
             if (uv.x > (floor(left * mixing.size.x) + 1.0) / mixing.size.x) {
-                return finish(second_at(uv, d));
+                return finish(second_at(uv, d), in.at);
             }
-            return finish(first_at(uv, d));
+            return finish(first_at(uv, d), in.at);
         }
         case 4u: {
             let zoom = smoothstep(0.5, 1.0, left);
             // One pixel fills the picture at the closest: the same one.
             let at = (ceil(((uv - 0.5) * zoom + 0.5) * (mixing.size - 1.0)) + 0.5) / mixing.size;
             let a = first_at(at, d * zoom);
-            return finish(mix(second_at(uv, d), a, smoothstep(0.0, 0.5, left)));
+            return finish(mix(second_at(uv, d), a, smoothstep(0.0, 0.5, left)), in.at);
         }
         default: {
-            return finish(mix(second_at(uv, d), first_at(uv, d), left));
+            return finish(mix(second_at(uv, d), first_at(uv, d), left), in.at);
         }
     }
 }
@@ -507,7 +581,7 @@ impl shader::Pipeline for Pipeline {
                     module: &module,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
                 }),
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
                 depth_stencil: None,
@@ -583,8 +657,11 @@ const WIDE_GAMUT: u32 = 64;
 /// preview (files rarely say what they were mastered for).
 const HDR_PEAK_NITS: f32 = cinder_engine::media::color::PREVIEW_PEAK_NITS;
 
-/// The shader's parameters for one frame drawn with `scale`.
-fn params(f: &VideoFrame, scale: [f32; 2], srgb: bool) -> [u8; 64] {
+/// Bytes of the shader's parameters.
+const PARAMS: usize = 96;
+
+/// The shader's parameters for one frame drawn at `place`.
+fn params(f: &VideoFrame, place: Place, srgb: bool) -> [u8; PARAMS] {
     let mut flags = if srgb { SRGB_OUT } else { 0 };
     let (mut shift, mut range, mut coef) = ([0.0f32; 2], [0.0f32, 1.0, 0.0, 1.0], [0.0f32; 4]);
     if let Layout::Nv12(c) | Layout::P010(c) = f.layout {
@@ -610,13 +687,16 @@ fn params(f: &VideoFrame, scale: [f32; 2], srgb: bool) -> [u8; 64] {
     }
     let sdr = cinder_engine::media::color::SDR_WHITE_NITS;
     let white = (HDR_PEAK_NITS.max(sdr) / sdr - 0.8) / 0.2;
-    let mut b = [0u8; 64];
+    let mut b = [0u8; PARAMS];
     let mut put = |i: usize, v: [u8; 4]| b[i * 4..i * 4 + 4].copy_from_slice(&v);
-    for (i, v) in [scale[0], scale[1], shift[0], shift[1]].into_iter().chain(range).chain(coef).enumerate() {
+    for (i, v) in [place.scale[0], place.scale[1], shift[0], shift[1]].into_iter().chain(range).chain(coef).enumerate() {
         put(i, v.to_le_bytes());
     }
     put(12, flags.to_le_bytes());
     put(13, (white * white).to_le_bytes());
+    for (i, v) in place.half.into_iter().chain(place.shape).chain([place.radius, place.alpha]).enumerate() {
+        put(16 + i, v.to_le_bytes());
+    }
     b
 }
 
@@ -665,7 +745,7 @@ impl Pipeline {
             let views: Vec<wgpu::TextureView> = planes.iter().map(|t| t.create_view(&Default::default())).collect();
             let uniform = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cinder video params"),
-                size: 64,
+                size: PARAMS as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -682,7 +762,7 @@ impl Pipeline {
                 ],
             });
             // Replacing the slot drops the old textures right away.
-            self.slots.insert(which, Slot { width: f.width, height: f.height, layout: f.layout, planes, uniform, bind, frame_id: 0, scale: [0.0; 2], used: false });
+            self.slots.insert(which, Slot { width: f.width, height: f.height, layout: f.layout, planes, uniform, bind, frame_id: 0, used: false });
         }
         self.slots.get_mut(&which).expect("inserted above")
     }
@@ -690,7 +770,7 @@ impl Pipeline {
 
 impl Pipeline {
     /// Put a picture in its surface's textures, unless it is there already.
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, which: Surface, f: &VideoFrame, scale: [f32; 2]) {
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, which: Surface, f: &VideoFrame, place: Place) {
         if f.width == 0 || f.height == 0 || f.planes.is_empty() {
             return;
         }
@@ -712,28 +792,27 @@ impl Pipeline {
             }
             slot.frame_id = f.id;
         }
-        queue.write_buffer(&slot.uniform, 0, &params(f, scale, srgb));
-        slot.scale = scale;
+        queue.write_buffer(&slot.uniform, 0, &params(f, place, srgb));
     }
 }
 
 impl shader::Primitive for Primitive {
     type Pipeline = Pipeline;
 
-    fn prepare(&self, pipeline: &mut Pipeline, device: &wgpu::Device, queue: &wgpu::Queue, bounds: &Rectangle, _viewport: &Viewport) {
-        let f = &*self.frame;
+    fn prepare(&self, pipeline: &mut Pipeline, device: &wgpu::Device, queue: &wgpu::Queue, bounds: &Rectangle, viewport: &Viewport) {
+        let Some(f) = self.frame.as_deref() else { return };
         if f.width == 0 || f.height == 0 {
             return;
         }
-        let scale = fit_scale(f.width, f.height, bounds);
+        let place = Place::of(f, self.look, bounds, viewport.scale_factor());
         let Some(m) = &f.mix else {
-            pipeline.upload(device, queue, self.which, f, scale);
+            pipeline.upload(device, queue, self.which, f, place);
             return;
         };
         // The exported picture's shape, with both clips fitted into it.
         let shape = Rectangle { width: f.width as f32, height: f.height as f32, ..Rectangle::default() };
-        pipeline.upload(device, queue, self.which, &m.from, scale);
-        pipeline.upload(device, queue, Surface::EditorIncoming, &m.to, scale);
+        pipeline.upload(device, queue, self.which, &m.from, place);
+        pipeline.upload(device, queue, Surface::EditorIncoming, &m.to, place);
         let mut b = [0u8; 32];
         let kind: u32 = match m.kind {
             TransitionKind::Crossfade => 0,
@@ -754,7 +833,8 @@ impl shader::Primitive for Primitive {
 
     fn draw(&self, pipeline: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
         let Some(slot) = pipeline.slots.get(&self.which) else { return true };
-        if self.frame.mix.is_some() {
+        let Some(frame) = &self.frame else { return true };
+        if frame.mix.is_some() {
             let Some(to) = pipeline.slots.get(&Surface::EditorIncoming) else { return true };
             pass.set_pipeline(&pipeline.mix);
             pass.set_bind_group(1, &to.bind, &[]);
@@ -792,6 +872,20 @@ mod tests {
         assert!(sy == 1.0 && (sx - (1080.0 / 1920.0) / (16.0 / 9.0)).abs() < 1e-5);
         let [sx, sy] = fit_scale(2560, 1080, &b);
         assert!(sx == 1.0 && sy < 1.0);
+    }
+
+    #[test]
+    fn rounds_the_picture_or_its_frame() {
+        let f = VideoFrame { id: 1, width: 2000, height: 1000, layout: Layout::Bgrx, planes: vec![], strides: vec![], at: 0.0, mix: None };
+        let b = Rectangle { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
+        let look = Look { radius: 10.0, ..Look::default() };
+        // Fitted: 100 by 50, on a screen of double density.
+        let p = Place::of(&f, look, &b, 2.0);
+        assert_eq!((p.scale, p.shape, p.radius), ([1.0, 0.5], [100.0, 50.0], 20.0));
+        assert_eq!(Place::of(&f, Look { boxed: true, ..look }, &b, 2.0).shape, [100.0, 100.0]);
+        // Filling it, the sides are cut off and the corners are the widget's.
+        let p = Place::of(&f, Look { cover: true, ..look }, &b, 1.0);
+        assert_eq!((p.scale, p.shape), ([2.0, 1.0], [50.0, 50.0]));
     }
 
     #[test]
@@ -891,7 +985,7 @@ mod tests {
             ];
             for (frame, want) in cases {
                 let frame_layout = frame.layout;
-                let prim = Primitive { which: Surface::EditorViewer, frame: Arc::new(frame) };
+                let prim = Primitive::new(Surface::EditorViewer, Some(Arc::new(frame)), Look::default());
                 let bounds = Rectangle { x: 0.0, y: 0.0, width: w as f32, height: h as f32 };
                 prim.prepare(&mut pipeline, &device, &queue, &bounds, &Viewport::with_physical_size(iced::Size::new(w, h), 1.0));
                 let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -965,7 +1059,7 @@ mod tests {
         let close = |got: [u8; 3], want: [u8; 3], what: &str| assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 3), "{what}: {got:?}, not {want:?}");
         let mut centre = |frame: Arc<VideoFrame>| {
             let size = iced::Size::new(32.0, 32.0);
-            let view: Element<'_, ()> = surface(Surface::EditorViewer, frame);
+            let view: Element<'_, ()> = surface(Surface::EditorViewer, frame, Look::default());
             let mut ui = UserInterface::build(view, size, Cache::new(), &mut renderer);
             ui.draw(&mut renderer, &iced::Theme::Dark, &Style { text_color: iced::Color::WHITE }, mouse::Cursor::Unavailable);
             drop(ui);
@@ -1007,7 +1101,7 @@ mod tests {
         let frame = VideoFrame { id: 9, width: sw, height: sh, layout: Layout::Bgrx, planes: vec![FrameBuf::owned(px)], strides: vec![(sw * 4) as usize], at: 0.0, mix: None };
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut pipeline = Pipeline::new(&device, &queue, format);
-        let prim = Primitive { which: Surface::EditorViewer, frame: Arc::new(frame) };
+        let prim = Primitive::new(Surface::EditorViewer, Some(Arc::new(frame)), Look::default());
         let bounds = Rectangle { x: 0.0, y: 0.0, width: w as f32, height: h as f32 };
         prim.prepare(&mut pipeline, &device, &queue, &bounds, &Viewport::with_physical_size(iced::Size::new(w, h), 1.0));
         let target = device.create_texture(&wgpu::TextureDescriptor {

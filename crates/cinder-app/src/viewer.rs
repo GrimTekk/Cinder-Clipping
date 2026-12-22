@@ -85,6 +85,8 @@ pub struct Viewer {
     pub info: Option<MediaInfo>,
     tl: Timeline,
     pub frame: Option<Arc<VideoFrame>>,
+    /// When the first frame came: it fades in over the still.
+    seen: Option<Instant>,
     pub playhead: f64,
     pub playing: Option<u64>,
     /// It was playing when it was closed: it leaves looking as it did.
@@ -120,6 +122,9 @@ pub struct Viewer {
 
 /// Per audio track, its loudness per slice of the clip.
 pub type Levels = Arc<Vec<Vec<f32>>>;
+
+/// Seconds the first frame takes to come in.
+const FRAME_IN: f32 = 0.18;
 
 /// Below this RMS level (-80 dB) a track counts as silent.
 const SILENT: f32 = 1e-4;
@@ -166,6 +171,7 @@ impl Viewer {
             info: None,
             tl: Timeline::default(),
             frame: None,
+            seen: None,
             playhead: 0.0,
             playing: None,
             left_playing: false,
@@ -321,7 +327,7 @@ impl Viewer {
             if self.play_clock.is_none() {
                 self.play_clock = Some((due, frame.at));
             }
-            self.frame = Some(frame);
+            self.set_frame(frame);
         }
         if self.playing.is_some()
             && let Some((at, t0)) = self.play_clock
@@ -342,8 +348,20 @@ impl Viewer {
         }
     }
 
+    fn set_frame(&mut self, frame: Arc<VideoFrame>) {
+        self.frame = Some(frame);
+        self.seen.get_or_insert_with(Instant::now);
+    }
+
+    /// How far the picture has come in over the still, 0 to 1.
+    pub fn frame_in(&self, now: Instant, motion: f32) -> f32 {
+        let since = self.seen.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+        if motion <= 0.0 { 1.0 } else { (since / FRAME_IN).min(1.0) }
+    }
+
     pub fn is_animating(&self, now: Instant) -> bool {
-        self.playing.is_some() || self.sheet.is_animating(now) || self.tagging.is_animating(now)
+        self.playing.is_some()
+            || self.seen.is_some_and(|t| now.saturating_duration_since(t).as_secs_f32() < FRAME_IN) || self.sheet.is_animating(now) || self.tagging.is_animating(now)
     }
 
     pub fn sweep(&mut self, now: Instant) {
@@ -488,6 +506,7 @@ pub fn open(app: &mut Cinder, path: PathBuf) -> Task<Message> {
     let mut v = Viewer::new(path.clone());
     v.previewer = handle;
     v.fullscreen = full;
+    app.hover.leave();
     app.viewer.open(v, app.skin);
     let p = path.clone();
     let probe = Task::perform(blocking(move || cinder_engine::media::thumbs::info(&p).map_err(|e| e.to_string())), move |r| msg(ViewMsg::Probed(path.clone(), r)));
@@ -726,7 +745,7 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
                 // Playback frames come through the queue (see `tick`).
                 player::Output::Frame { token, frame } => {
                     if token == v.token && v.playing.is_none() {
-                        v.frame = Some(frame);
+                        v.set_frame(frame);
                     }
                 }
                 player::Output::Ended { token } if v.playing == Some(token) => {

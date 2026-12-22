@@ -26,8 +26,8 @@ fn number(s: &str) -> Option<u32> {
 
 /// Strict on purpose: whatever this accepts may be deleted.
 ///
-/// `{key}.png`, `{key}-{height}.png`, `{key}.strip{count}.jpg`, and the
-/// part files `{key}.{n}.part` and `{key}-{height}.{n}.part`.
+/// `{key}.png`, `{key}-{height}.jpg`, what older versions made
+/// (`{key}-{height}.png`, `{key}.strip{count}.jpg`), and the part files `{key}.{n}.part` and `{key}-{height}.{n}.part`.
 fn parse(name: &str) -> Option<Ours<'_>> {
     let (key, rest) = name.split_at_checked(16)?;
     if !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -51,7 +51,8 @@ fn parse(name: &str) -> Option<Ours<'_>> {
         None => {
             // Strips are only ever made at the usual height.
             let strip = || rest.strip_prefix("strip").and_then(|r| r.strip_suffix(".jpg")).and_then(number).is_some_and(|c| c != 0);
-            if rest != "png" && (sized || !strip()) {
+            let known = rest == "png" || if sized { rest == "jpg" } else { strip() };
+            if !known {
                 return None;
             }
             false
@@ -223,10 +224,10 @@ mod tests {
 
     #[test]
     fn knows_its_own_names() {
-        for name in names(GONE).into_iter().chain([format!("{GONE}.0.part"), format!("{GONE}-144.3.part")]) {
+        for name in names(GONE).into_iter().chain([format!("{GONE}-432.jpg"), format!("{GONE}.0.part"), format!("{GONE}-144.3.part")]) {
             assert_eq!(key_of(&name), Some(GONE), "{name}");
         }
-        for tail in ["", ".", ".jpg", ".PNG", ".png.bak", "-.png", "-0.png", "-216.png", "-0720.png", "-+72.png", "-720", "-720.jpg", "-720.strip6.jpg", ".strip.jpg", ".strip0.jpg", ".strip06.jpg", ".strip6.png", ".part", ".x.part", ".01.part", ".png.part", "0.png"] {
+        for tail in ["", ".", ".jpg", ".PNG", ".png.bak", "-.png", "-0.png", "-216.png", "-0720.png", "-+72.png", "-720", "-720.strip6.jpg", ".strip.jpg", ".strip0.jpg", ".strip06.jpg", ".strip6.png", ".part", ".x.part", ".01.part", ".png.part", "0.png"] {
             assert_eq!(key_of(&format!("{GONE}{tail}")), None, "{tail}");
         }
         for name in ["", "abc.png", "FFEEDDCCBBAA9988.png", "ffeeddccbbaa998.png", "ffeeddccbbaa998g.png", "ffeeddccbbaa998é.png"] {

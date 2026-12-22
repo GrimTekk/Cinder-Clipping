@@ -72,7 +72,7 @@ fn draw_ms(device: &wgpu::Device, queue: &wgpu::Queue, frame: Arc<VideoFrame>, w
 
 fn draw(pipeline: &mut Pipeline, device: &wgpu::Device, queue: &wgpu::Queue, frame: Arc<VideoFrame>, w: u32, h: u32, read: bool) -> Vec<u8> {
     let format = wgpu::TextureFormat::Rgba8Unorm;
-    let prim = Primitive { which: Surface::ClipViewer, frame };
+    let prim = Primitive::new(Surface::ClipViewer, Some(frame), Look::default());
     let bounds = Rectangle { x: 0.0, y: 0.0, width: w as f32, height: h as f32 };
     prim.prepare(pipeline, device, queue, &bounds, &Viewport::with_physical_size(iced::Size::new(w, h), 1.0));
     let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -397,7 +397,7 @@ fn qa_shader_cost() {
         ("4K at 1080p", (3840, 2160), (1920, 1080)),
         ("1080p at 1080p", (1920, 1080), (1920, 1080)),
     ] {
-        let prim = Primitive { which: Surface::EditorViewer, frame: picture(sw, sh) };
+        let prim = Primitive::new(Surface::EditorViewer, Some(picture(sw, sh)), Look::default());
         let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
         let bounds = Rectangle { x: 0.0, y: 0.0, width: w as f32, height: h as f32 };
         prim.prepare(&mut pipeline, &device, &queue, &bounds, &Viewport::with_physical_size(iced::Size::new(w, h), 1.0));

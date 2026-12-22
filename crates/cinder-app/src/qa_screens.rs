@@ -116,12 +116,17 @@ impl Stage {
         let mut ui = UserInterface::build(self.app.view(iced::window::Id::unique()), self.size, self.cache.take().unwrap(), &mut self.renderer);
         // One to start the animations, one after they end.
         let redraw = [0, 3].map(|s| Event::Window(iced::window::Event::RedrawRequested(Instant::now() + Duration::from_secs(s))));
-        let _ = ui.update(&redraw, at, &mut self.renderer, &mut clipboard::Null, &mut Vec::new());
+        let mut asked = Vec::new();
+        let _ = ui.update(&redraw, at, &mut self.renderer, &mut clipboard::Null, &mut asked);
         ui.draw(&mut self.renderer, &theme, &Style { text_color: self.app.skin.text }, at);
         self.cache = Some(ui.into_cache());
         let size = Size::new(self.size.width as u32, self.size.height as u32);
         let px = self.renderer.screenshot(size, 1.0, self.app.skin.bg);
         image::RgbaImage::from_raw(size.width, size.height, px).unwrap().save(self.out.join(format!("{name}.png"))).unwrap();
+        // Pictures that came on screen ask for sharp stills.
+        for m in asked.into_iter().filter(|m| matches!(m, Message::Pic(_))) {
+            self.send(m);
+        }
     }
 }
 
@@ -309,6 +314,75 @@ fn qa_screens_clip() {
     s.send(v(ViewMsg::TagFind("clutch".into())));
     assert!(s.app.viewer.is_none() && s.app.visible_items().len() == 2);
     s.shoot("tag-found");
+}
+
+/// Pictures of every shape on Home and in the Library, sharp once they are
+/// on screen, and a clip playing under the pointer.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_previews() {
+    let clip = library_with_clip();
+    for (name, size) in [("Apex Legends", "2560x1440"), ("Ultrawide", "3440x1440"), ("Phone", "1080x1920"), ("Old game", "1440x1080")] {
+        let to = clip.with_file_name(format!("{name}_2026-12-18_14-08-34_clip.mkv"));
+        let from = format!("testsrc2=s={size}:r=60:d=4");
+        let words = "drawtext=text='Kill feed  PlayerOne > PlayerTwo  245 m':x=w/3:y=h/3:fontsize=h/42:fontcolor=white:box=1:boxcolor=black@0.6";
+        assert!(std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", &from, "-vf", words, "-g", "60", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]).arg(&to).status().unwrap().success());
+    }
+    let mut s = Stage::new(Size::new(1440.0, 960.0));
+    s.send(Message::WizardClose);
+    s.send(Message::RefreshLibrary);
+    s.app.toasts.clear();
+    let away = Point::new(2.0, 2.0);
+    s.shoot("home-small-stills");
+    s.shoot("home");
+    s.send(Message::SelectTab(crate::app::Tab::Clips));
+    s.shoot("clips-small-stills");
+    let sharp = s.app.library.iter().filter(|i| s.app.stills.get(&i.path).is_some()).count();
+    assert_eq!(sharp, s.app.library.len(), "every card on screen has a sharp still");
+    s.shoot("clips");
+
+    // The pointer crossing a card starts nothing; resting on it plays it.
+    let card = Point::new(400.0, 220.0);
+    s.input(card, &[Event::Mouse(mouse::Event::CursorMoved { position: card })]);
+    let path = s.app.library.iter().map(|i| i.path.clone()).find(|p| s.app.hover.on(p).is_some()).expect("it plays");
+    let watch = |s: &mut Stage, over: Duration| {
+        let t = Instant::now();
+        while t.elapsed() < over {
+            s.input(card, &[Event::Window(iced::window::Event::RedrawRequested(Instant::now()))]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let at = |s: &Stage| s.app.hover.on(&path).and_then(|p| p.showing()).expect("a frame");
+    watch(&mut s, Duration::from_millis(700));
+    let (from, t) = (at(&s), Instant::now());
+    watch(&mut s, Duration::from_millis(1000));
+    let (to, took) = (at(&s), t.elapsed().as_secs_f64());
+    println!("{:.3} s of video in {took:.3} s", to.0 - from.0);
+    assert!((to.0 - from.0 - took).abs() < 0.08, "at normal speed: {from:?} {to:?}");
+    assert_eq!(to.1, 1.0, "all the way in");
+    // At the end it starts again.
+    let mut again = false;
+    for _ in 0..14 {
+        let was = at(&s).0;
+        watch(&mut s, Duration::from_millis(250));
+        again |= at(&s).0 < was;
+    }
+    assert!(again && at(&s).0 > 0.0);
+    // Off it and back at once: it goes on.
+    s.shoot("clips-playing");
+    watch(&mut s, Duration::from_millis(600));
+    assert_eq!(at(&s).1, 1.0);
+    // Away: it fades, then is gone, and later so is the decoder.
+    s.input(away, &[Event::Mouse(mouse::Event::CursorMoved { position: away })]);
+    s.send(Message::Frame(Instant::now()));
+    assert!(s.app.hover.on(&path).is_none() && !s.app.hover.is_animating());
+    // In the popup, corners are the picture's own.
+    for name in ["Ultrawide", "Phone"] {
+        let p = s.app.library.iter().map(|i| i.path.clone()).find(|p| p.to_string_lossy().contains(name)).unwrap();
+        s.send(Message::SelectItem(Some(p)));
+        s.shoot(&format!("popup-{name}"));
+        s.send(Message::View(crate::viewer::ViewMsg::Close));
+    }
 }
 
 /// The same popups in the smallest window.
