@@ -11,6 +11,7 @@
 //! system has, and a crash in a filter cannot take the app down.
 
 use cinder_core::config::Container;
+use cinder_core::pieces::Env;
 use cinder_core::timeline::{atempo_chain, AudioMode, BlurQuality, ExportCodec, ExportPreset, ExportQuality, Timeline, TransitionKind, TransitionSpan};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
@@ -195,6 +196,31 @@ fn lane_chain(lane: &cinder_core::timeline::Lane, total: f64) -> String {
 }
 
 /// FFmpeg's name for a transition. The viewer's shader draws the same ones.
+/// The filter that keeps only a lane's pieces, each at its level and with
+/// its fades, for a source that was opened at `from` seconds.
+fn shape_filter(envs: &[Env], from: f64) -> String {
+    let one = |e: &Env| {
+        let mut f = format!("{:.5}", e.gain);
+        if e.from.is_finite() {
+            let a = e.from - from;
+            f.push_str(&format!("*gte(t,{a:.6})"));
+            if e.fade_in > 0.0 {
+                f.push_str(&format!("*min(1,(t-({a:.6}))/{:.6})", e.fade_in));
+            }
+        }
+        if e.to.is_finite() {
+            let b = e.to - from;
+            f.push_str(&format!("*lt(t,{b:.6})"));
+            if e.fade_out > 0.0 {
+                f.push_str(&format!("*min(1,({b:.6}-t)/{:.6})", e.fade_out));
+            }
+        }
+        f
+    };
+    // `aeval` works sample by sample, so cuts land where they were made.
+    format!("aeval=exprs='val(ch)*({})':c=same,", envs.iter().map(one).collect::<Vec<_>>().join("+"))
+}
+
 fn xfade_name(k: TransitionKind) -> &'static str {
     match k {
         TransitionKind::Crossfade => "fade",
@@ -322,10 +348,12 @@ pub fn plan_with(tl: &Timeline, output: &Path, burn: Option<&Burn>) -> Result<Re
             g.push(v);
         }
         for &k in &live {
-            if (k as u32) < c.audio_tracks {
+            let shape = c.envelope(k);
+            if (k as u32) < c.audio_tracks && shape.as_ref().is_none_or(|e| !e.is_empty()) {
                 let tempo: Vec<String> = atempo_chain(c.speed).iter().map(|t| format!("atempo={t:.6}")).collect();
                 g.push(format!(
-                    "[{i}:a:{k}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS,{}{},apad,atrim=duration={}[a{i}_{k}]",
+                    "[{i}:a:{k}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS,{}{}{},apad,atrim=duration={}[a{i}_{k}]",
+                    shape.map(|e| shape_filter(&e, from)).unwrap_or_default(),
                     tempo.join(","),
                     // (`apad` after `atempo` and `adelay` loses the delay unless the
                     // samples are counted afresh.)

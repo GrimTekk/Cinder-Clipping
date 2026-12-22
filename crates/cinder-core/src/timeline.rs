@@ -7,6 +7,7 @@
 //! FFmpeg filter graph.
 
 use crate::config::Container;
+use crate::pieces::Piece;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -42,6 +43,10 @@ pub struct Clip {
     /// How the clip before this one turns into it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<Transition>,
+    /// Lanes whose sound was cut up here (see [`crate::pieces`]); any other
+    /// plays whole.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pieces: std::collections::BTreeMap<usize, Vec<Piece>>,
 }
 
 impl Clip {
@@ -605,7 +610,7 @@ impl Timeline {
 
     /// Whether anything on the timeline has this id.
     pub fn has(&self, id: u64) -> bool {
-        self.ids().any(|i| i == id) || self.transition(id).is_some()
+        self.ids().any(|i| i == id) || self.transition(id).is_some() || self.piece(id).is_some()
     }
 
     /// Clips, music and texts: what stands on its own (transitions belong to
@@ -783,7 +788,7 @@ impl Timeline {
         None
     }
 
-    fn id(&mut self) -> u64 {
+    pub(crate) fn id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
     }
@@ -796,7 +801,7 @@ impl Timeline {
     #[allow(clippy::too_many_arguments)]
     pub fn add_clip(&mut self, source: PathBuf, duration: f64, width: u32, height: u32, fps: f64, audio_tracks: u32) -> u64 {
         let id = self.id();
-        self.clips.push(Clip { id, source, source_duration: duration, in_s: 0.0, out_s: duration, speed: 1.0, width, height, fps, audio_tracks, audio_names: Vec::new(), transition: None });
+        self.clips.push(Clip { id, source, source_duration: duration, in_s: 0.0, out_s: duration, speed: 1.0, width, height, fps, audio_tracks, audio_names: Vec::new(), transition: None, pieces: Default::default() });
         self.sync_lanes();
         id
     }
@@ -870,10 +875,73 @@ impl Timeline {
         right.id = self.id();
         right.in_s = hit.source;
         right.transition = None;
+        self.renew_pieces(&mut right);
+        // A fade stays with the half it is in.
+        for p in right.pieces.values_mut().flatten().filter(|p| p.from < hit.source) {
+            p.fade_in = 0.0;
+        }
+        for p in self.clips[hit.index].pieces.values_mut().flatten().filter(|p| p.to > hit.source) {
+            p.fade_out = 0.0;
+        }
         self.clips[hit.index].out_s = hit.source;
         let id = right.id;
         self.clips.insert(hit.index + 1, right);
         Some(id)
+    }
+
+    /// Cut a piece of music, a text or a piece of a clip's sound in two at
+    /// `t`, leaving everything else whole. Returns the right half's id.
+    pub fn split_item(&mut self, id: u64, t: f64) -> Option<u64> {
+        if let Some(i) = self.music.iter().position(|m| m.id == id) {
+            let m = self.music[i].clone();
+            if t - m.at < MIN_CLIP || m.end() - t < MIN_CLIP {
+                return None;
+            }
+            let mut right = m.clone();
+            right.id = self.id();
+            right.in_s = m.in_s + (t - m.at);
+            right.at = t;
+            self.music[i].out_s = right.in_s;
+            self.music.insert(i + 1, right);
+            return Some(self.next_id);
+        }
+        if let Some(i) = self.texts.iter().position(|x| x.id == id) {
+            let x = self.texts[i].clone();
+            if t - x.at < MIN_TEXT || x.end() - t < MIN_TEXT {
+                return None;
+            }
+            let mut right = x.clone();
+            right.id = self.id();
+            right.len = x.end() - t;
+            right.at = t;
+            self.texts[i].len = t - x.at;
+            self.texts.insert(i + 1, right);
+            return Some(self.next_id);
+        }
+        self.split_piece(id, t)
+    }
+
+    /// Where a piece of music, a text or a piece of sound is on the timeline.
+    pub fn item_span(&self, id: u64) -> Option<(f64, f64)> {
+        self.music.iter().find(|m| m.id == id).map(|m| (m.at, m.end())).or_else(|| self.text(id).map(|t| (t.at, t.end()))).or_else(|| self.piece(id).map(|p| (p.start, p.end)))
+    }
+
+    /// Trim one of those so it starts (`head`) or ends at `t`; the rest of
+    /// the timeline stays where it is.
+    pub fn trim_item(&mut self, id: u64, t: f64, head: bool) -> bool {
+        let Some((a, b)) = self.item_span(id) else { return false };
+        if t - a < MIN_TEXT || b - t < MIN_TEXT {
+            return false;
+        }
+        let to = if let Some(m) = self.music.iter().find(|m| m.id == id) {
+            m.in_s + (t - m.at)
+        } else if let Some(p) = self.piece(id) {
+            p.from + (t - a) * self.clips.iter().find(|c| c.id == p.clip).map_or(1.0, |c| c.speed)
+        } else {
+            t
+        };
+        if head { self.set_in(id, to) } else { self.set_out(id, to) }
+        true
     }
 
     /// Which lanes make up a single mixed track: the separate tracks that
@@ -913,6 +981,7 @@ impl Timeline {
             && self.transitions().is_empty()
             && (self.music.is_empty() || self.music_lane.muted)
             && self.lanes.iter().all(|l| l.muted || l.is_neutral())
+            && self.clips.iter().all(|c| (0..self.lanes.len()).all(|k| self.lanes[k].muted || !c.sound_edited(k)))
             && self.clips.iter().all(|c| {
                 (c.speed - 1.0).abs() < 1e-9 && c.width == first.width && c.height == first.height && c.audio_tracks == first.audio_tracks && ext(c) == ext(first)
             })
@@ -952,6 +1021,9 @@ impl Timeline {
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
+        if self.remove_piece(id) {
+            return true;
+        }
         let had = self.has(id);
         self.clips.retain(|c| c.id != id);
         self.music.retain(|c| c.id != id);
@@ -984,6 +1056,7 @@ impl Timeline {
         let mut copy = self.clips[i].clone();
         copy.id = self.id();
         copy.transition = None;
+        self.renew_pieces(&mut copy);
         let new = copy.id;
         self.clips.insert(i + 1, copy);
         Some(new)
@@ -1033,6 +1106,8 @@ impl Timeline {
             let end = t.end();
             t.at = in_s.clamp(0.0, end - MIN_TEXT);
             t.len = end - t.at;
+        } else {
+            self.trim_piece(id, in_s, true);
         }
     }
 
@@ -1045,6 +1120,8 @@ impl Timeline {
             m.out_s = out_s.clamp(m.in_s + MIN_CLIP, m.source_duration);
         } else if let Some(t) = self.text_mut(id) {
             t.len = (out_s - t.at).max(MIN_TEXT);
+        } else {
+            self.trim_piece(id, out_s, false);
         }
     }
 

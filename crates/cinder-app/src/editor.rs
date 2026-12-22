@@ -9,6 +9,7 @@
 
 use crate::app::{blocking, Cinder, Message, Tab, ToastKind};
 use crate::library;
+use cinder_core::pieces::PieceView;
 use cinder_core::config::{Config, Container};
 use cinder_core::timeline::{AudioMode, BlurQuality, ExportCodec, ExportPreset, ExportQuality, Resolution, TextBacking, TextWeight, Timeline, MAX_LANE_OFFSET_MS, TEXT_SIZES, TransitionKind};
 use cinder_engine::media::preview_audio::{AudioPlan, LiveMix, MixParams};
@@ -320,6 +321,42 @@ impl EditorState {
     /// Selected video clips, in timeline order.
     fn selected_clips(&self) -> Vec<u64> {
         self.timeline.clips.iter().filter(|c| self.selection.contains(&c.id)).map(|c| c.id).collect()
+    }
+
+    /// Selected pieces of sound.
+    pub fn selected_pieces(&self) -> Vec<PieceView> {
+        self.selection.iter().filter_map(|id| self.timeline.piece(*id)).collect()
+    }
+
+    /// What a cut at the playhead applies to. `None` is the clip there, with
+    /// all its sound; with sound, music or texts selected (or their track),
+    /// only those: a piece under the playhead on each of those tracks.
+    pub fn cut_items(&self) -> Option<Vec<u64>> {
+        let tl = &self.timeline;
+        let t = self.playhead;
+        let here = |id: &u64| tl.item_span(*id).is_some_and(|(a, b)| t > a && t < b);
+        match self.track {
+            Some(Track::Audio(k)) => return Some(tl.piece_at(k, t).map(|p| p.id).into_iter().collect()),
+            Some(Track::Music) => return Some(tl.music.iter().map(|m| m.id).filter(here).collect()),
+            Some(Track::Text) => return Some(tl.texts.iter().map(|x| x.id).filter(here).collect()),
+            Some(Track::Video) => return None,
+            None => {}
+        }
+        if self.selection.is_empty() || self.selection.iter().any(|id| tl.index_of(*id).is_some() || tl.transition(*id).is_some()) {
+            return None;
+        }
+        let lanes: BTreeSet<usize> = self.selected_pieces().iter().map(|p| p.lane).collect();
+        let mut out: Vec<u64> = lanes.iter().filter_map(|k| tl.piece_at(*k, t)).map(|p| p.id).collect();
+        out.extend(self.selection.iter().filter(|id| tl.piece(**id).is_none()).filter(|id| here(id)));
+        Some(out)
+    }
+
+    /// Whether there is anything to cut at the playhead (see [`Self::cut_items`]).
+    pub fn can_cut(&self) -> bool {
+        match self.cut_items() {
+            Some(ids) => !ids.is_empty(),
+            None => self.timeline.locate(self.playhead).is_some(),
+        }
     }
 
     /// Advance the playhead with the playback clock (called every display
@@ -641,6 +678,16 @@ pub enum EdMsg {
     /// Dragged on the timeline: how far it reaches before and after its cut.
     TransitionSpan(u64, f64, f64),
     MusicGain(u64, f32),
+    /// How loud the selected pieces of sound are, in dB.
+    PieceGain(f32),
+    /// The selected pieces' fade in (true) or out, in seconds.
+    PieceFade(bool, f64),
+    /// Mute the selected pieces of sound, or unmute them.
+    PieceMute,
+    /// Volume, mute and fades of the selected pieces back to nothing.
+    PieceReset,
+    /// Put a clip's sound on one lane back as it was recorded.
+    RestoreSound(u64, usize),
     /// Rename a lane (shown and exported; the file's name is kept).
     LaneRename(usize),
     LaneRenameInput(String),
@@ -693,6 +740,9 @@ fn edits(msg: &EdMsg) -> bool {
             | EdMsg::TrackMute(_)
             | EdMsg::TrackSolo(_)
             | EdMsg::ResetLane(_)
+            | EdMsg::PieceMute
+            | EdMsg::PieceReset
+            | EdMsg::RestoreSound(..)
             | EdMsg::Clear
             | EdMsg::Preset(_)
             | EdMsg::Set(_)
@@ -731,6 +781,8 @@ fn drags(msg: &EdMsg) -> bool {
 enum Slide {
     Speed,
     MusicGain(u64),
+    PieceGain,
+    PieceFade(bool),
     Gain(Track),
     Pan(usize),
     Offset(usize),
@@ -743,6 +795,8 @@ fn slides(msg: &EdMsg) -> Option<Slide> {
     Some(match msg {
         EdMsg::Speed(_) => Slide::Speed,
         EdMsg::MusicGain(id, _) => Slide::MusicGain(*id),
+        EdMsg::PieceGain(_) => Slide::PieceGain,
+        EdMsg::PieceFade(head, _) => Slide::PieceFade(*head),
         EdMsg::LaneGain(i, _) => Slide::Gain(Track::Audio(*i)),
         EdMsg::MusicLaneGain(_) => Slide::Gain(Track::Music),
         EdMsg::LanePan(i, _) => Slide::Pan(*i),
@@ -793,6 +847,7 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
     }
     let msg = match (msg, app.editor.track) {
         (EdMsg::MuteKey, Some(t @ (Track::Audio(_) | Track::Music))) => EdMsg::TrackMute(t),
+        (EdMsg::MuteKey, _) if !app.editor.selected_pieces().is_empty() => EdMsg::PieceMute,
         (EdMsg::MuteKey, _) => EdMsg::ToggleListen,
         (EdMsg::SoloKey, Some(t @ (Track::Audio(_) | Track::Music))) => EdMsg::TrackSolo(t),
         (EdMsg::SoloKey, _) => return Task::none(),
@@ -947,6 +1002,13 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             let tasks: Vec<Task<Message>> = msgs.into_iter().map(|m| update(app, m)).collect();
             return Task::batch(tasks);
         }
+        EdMsg::TrimStartToPlayhead | EdMsg::TrimEndToPlayhead if e.cut_items().is_some() => {
+            let start = matches!(msg, EdMsg::TrimStartToPlayhead);
+            for id in e.cut_items().unwrap_or_default() {
+                e.timeline.trim_item(id, e.playhead, start);
+            }
+            Task::none()
+        }
         EdMsg::TrimStartToPlayhead | EdMsg::TrimEndToPlayhead => {
             e.stop();
             let start = matches!(msg, EdMsg::TrimStartToPlayhead);
@@ -1001,6 +1063,18 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         }
         EdMsg::SelectRange(id) => {
             let tl = &e.timeline;
+            // A run of sound along one track.
+            if let (Some(a), Some(b)) = (e.selected.and_then(|a| tl.piece(a)), tl.piece(id))
+                && a.lane == b.lane
+            {
+                let (from, to) = (a.start.min(b.start), a.end.max(b.end));
+                let run: Vec<u64> = (0..tl.clips.len()).flat_map(|i| tl.piece_views(i, a.lane)).filter(|p| p.start >= from - 1e-6 && p.end <= to + 1e-6).map(|p| p.id).collect();
+                e.selection.extend(run);
+                e.selected = Some(id);
+                e.selection_grew();
+                e.revision += 1;
+                return Task::none();
+            }
             match (e.selected.and_then(|a| tl.index_of(a)), tl.index_of(id)) {
                 (Some(a), Some(b)) => {
                     let (lo, hi) = (a.min(b), a.max(b));
@@ -1098,6 +1172,16 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
                 return Task::none();
             }
             want_frame(e, e.playhead)
+        }
+        EdMsg::Split if e.cut_items().is_some() => {
+            // The other tracks and the picture stay whole.
+            let at = e.playhead;
+            let halves: Vec<u64> = e.cut_items().unwrap_or_default().into_iter().filter_map(|id| e.timeline.split_item(id, at)).collect();
+            if let Some(last) = halves.last() {
+                e.select_only(Some(*last));
+                e.selection.extend(halves);
+            }
+            Task::none()
         }
         EdMsg::Split => {
             e.stop();
@@ -1262,6 +1346,40 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         }
         EdMsg::MusicGain(id, g) => {
             e.timeline.set_music_gain(id, g);
+            Task::none()
+        }
+        EdMsg::PieceGain(g) => {
+            for p in e.selected_pieces() {
+                e.timeline.set_piece_gain(p.id, g);
+            }
+            Task::none()
+        }
+        EdMsg::PieceFade(head, len) => {
+            for p in e.selected_pieces() {
+                e.timeline.set_piece_fade(p.id, head, len);
+            }
+            Task::none()
+        }
+        EdMsg::PieceMute => {
+            let all = e.selected_pieces();
+            let muted = all.iter().any(|p| !p.muted);
+            for p in all {
+                e.timeline.set_piece_muted(p.id, muted);
+            }
+            Task::none()
+        }
+        EdMsg::PieceReset => {
+            for p in e.selected_pieces() {
+                e.timeline.set_piece_muted(p.id, false);
+                e.timeline.set_piece_gain(p.id, 0.0);
+                e.timeline.set_piece_fade(p.id, true, 0.0);
+                e.timeline.set_piece_fade(p.id, false, 0.0);
+            }
+            Task::none()
+        }
+        EdMsg::RestoreSound(clip, lane) => {
+            e.timeline.restore_sound(clip, lane);
+            e.select_only(Some(cinder_core::pieces::whole_id(clip, lane)));
             Task::none()
         }
         EdMsg::LaneRename(i) => {

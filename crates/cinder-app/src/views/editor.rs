@@ -2,13 +2,14 @@
 //! or the export, and a multi-lane timeline (video, one lane per audio track,
 //! music) drawn on a canvas.
 
-use super::{button, card, divider, empty_state, icon, icon_button, overline, page_header, segmented, subtitle, switch, El, Kind, Size as BtnSize, COMPACT_BELOW};
+use super::{button, card, divider, empty_state, icon, icon_button, overline, page_header, segmented_wide, subtitle, switch, El, Kind, Size as BtnSize, COMPACT_BELOW};
 use crate::app::{Cinder, Message};
 use crate::editor::{EdMsg, EditorState, ExportSet, Panel, TextSet, Track, WAVE_RATE};
 use crate::icons::Icon;
 use crate::style::{mix, Skin, Type};
 use crate::widgets::pressable;
 use cinder_core::config::Container;
+use cinder_core::pieces::PieceView;
 use cinder_core::timeline::{AudioMode, BlurQuality, ExportCodec, ExportPreset, ExportQuality, Resolution, Timeline, TransitionKind, TransitionSpan, TRANSITION_LEN, MAX_SPEED, MIN_SPEED, SPEED_STEPS};
 use cinder_engine::media::render;
 use iced::font::Weight;
@@ -282,7 +283,7 @@ fn listen_control(app: &Cinder) -> El<'_> {
     let silent = prefs.preview_muted || prefs.preview_volume <= 0.001;
     let level = if prefs.preview_muted { 0.0 } else { prefs.preview_volume };
     row![
-        tip(skin, icon_button(skin, if silent { Icon::VolumeX } else { Icon::Volume2 }, Some(ed(EdMsg::ToggleListen))), if prefs.preview_muted { "Unmute preview" } else { "Mute preview" }, if app.editor.track.is_none() { "M" } else { "" }),
+        tip(skin, icon_button(skin, if silent { Icon::VolumeX } else { Icon::Volume2 }, Some(ed(EdMsg::ToggleListen))), if prefs.preview_muted { "Unmute preview" } else { "Mute preview" }, if app.editor.track.is_none() && app.editor.selected_pieces().is_empty() { "M" } else { "" }),
         slider(0.0..=1.0, level, |v| ed(EdMsg::SetListen(v))).step(0.01_f32).style(skin.slider()).width(84),
     ]
     .spacing(4)
@@ -295,7 +296,7 @@ fn listen_control(app: &Cinder) -> El<'_> {
 fn inspector(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let e = &app.editor;
-    let tabs = segmented(skin, &[(Panel::Clip, if e.track.is_some() { "Track" } else if e.selected.is_some_and(|id| e.timeline.text(id).is_some()) { "Text" } else { "Clip" }), (Panel::Audio, "Audio"), (Panel::Export, "Export")], e.panel, |p| ed(EdMsg::Panel(p)));
+    let tabs = segmented_wide(skin, &[(Panel::Clip, if e.track.is_some() { "Track" } else if e.selected.is_some_and(|id| e.timeline.text(id).is_some()) { "Text" } else if e.selected.is_some_and(|id| e.timeline.piece(id).is_some()) { "Sound" } else { "Clip" }), (Panel::Audio, "Audio"), (Panel::Export, "Export")], e.panel, |p| ed(EdMsg::Panel(p)));
     let body = match e.panel {
         Panel::Clip => clip_panel(app),
         Panel::Audio => audio_panel(app),
@@ -342,22 +343,22 @@ fn clip_panel(app: &Cinder) -> El<'_> {
     let Some(id) = e.selected else {
         return column![
             text("Nothing selected").size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)),
-            text("Click a clip on the timeline to trim it, change its speed or move it, or a track's name to change its sound.")
+            text("Click a clip on the timeline to edit it, or a sound under it to edit only that track. A track's name opens its mix.")
                 .size(skin.type_size(Type::Body) - 0.5)
                 .style(skin.muted_text()),
             divider(skin),
             overline(skin, "Shortcuts"),
             shortcut(skin, "Space / K", "Play or pause"),
             shortcut(skin, "J / L", "Back / forward one second"),
-            shortcut(skin, "S", "Split at the playhead"),
+            shortcut(skin, "S", "Split what is selected, else the clip"),
             shortcut(skin, "Q / W", "Trim start / end to the playhead"),
             shortcut(skin, "T", "Add text at the playhead"),
             shortcut(skin, "+ on a cut", "Add a transition there"),
-            shortcut(skin, "Delete", "Remove what is selected"),
+            shortcut(skin, "Del / Backspace", "Remove what is selected"),
             shortcut(skin, "Ctrl click", "Add a clip to the selection"),
             shortcut(skin, "Shift click", "Select a run of clips"),
             shortcut(skin, "Ctrl A / Esc", "Select all / none"),
-            shortcut(skin, "M", "Mute the selected track, else the preview"),
+            shortcut(skin, "M", "Mute the selected sound or track"),
             shortcut(skin, "Shift M", "Solo the selected track"),
             shortcut(skin, "Double-click", "Rename a track"),
             shortcut(skin, "Ctrl D", "Duplicate"),
@@ -464,6 +465,9 @@ fn clip_panel(app: &Cinder) -> El<'_> {
     if tl.transition(id).is_some() {
         return transition_panel(app, id);
     }
+    if let Some(p) = tl.piece(id) {
+        return piece_panel(app, &p);
+    }
     text("That clip is gone.").style(skin.muted_text()).into()
 }
 
@@ -532,6 +536,75 @@ fn text_panel<'a>(app: &'a Cinder, t: &'a cinder_core::timeline::TextItem) -> El
             .align_y(Alignment::Center),
         )
         .into()
+}
+
+/// A selected piece of sound: one track's, under one clip.
+fn piece_panel<'a>(app: &'a Cinder, p: &PieceView) -> El<'a> {
+    use super::{group, hue};
+    let skin = app.skin;
+    let e = &app.editor;
+    let tl = &e.timeline;
+    let name = tl.lanes.get(p.lane).map_or("Sound", |l| l.title());
+    let i = tl.index_of(p.clip).unwrap_or(0);
+    let cut = e.can_cut().then_some(());
+    let edited = tl.clips.get(i).is_some_and(|c| c.pieces.contains_key(&p.lane));
+    column![
+        column![
+            text(name).size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)).wrapping(text::Wrapping::None),
+            text(format!("Sound of clip {} · {} – {}", i + 1, fmt_tc(p.start), fmt_tc(p.end))).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+        ]
+        .spacing(2),
+        group(
+            skin,
+            Icon::Scissors,
+            hue::YELLOW,
+            "Cut this track only",
+            row![
+                tip(skin, button(skin, Kind::Secondary, Some(Icon::Scissors), "Split", cut.map(|_| ed(EdMsg::Split)), BtnSize::Sm), "At the playhead; the rest stays whole", "S"),
+                tip(skin, button(skin, Kind::Quiet, Some(Icon::StepBack), "Start", cut.map(|_| ed(EdMsg::TrimStartToPlayhead)), BtnSize::Sm), "Trim the start to the playhead", "Q"),
+                tip(skin, button(skin, Kind::Quiet, Some(Icon::StepForward), "End", cut.map(|_| ed(EdMsg::TrimEndToPlayhead)), BtnSize::Sm), "Trim the end to the playhead", "W"),
+            ]
+            .spacing(6)
+            .wrap(),
+        ),
+        piece_mix(app, p),
+        row![
+            tip(skin, button(skin, Kind::Quiet, Some(Icon::Undo2), "Restore", edited.then(|| ed(EdMsg::RestoreSound(p.clip, p.lane))), BtnSize::Sm), "This track under this clip, as it was recorded", ""),
+            button(skin, Kind::Quiet, Some(Icon::Film), "Select clip", Some(ed(EdMsg::Select(Some(p.clip)))), BtnSize::Sm),
+            space::horizontal(),
+            tip(skin, button(skin, Kind::Danger, Some(Icon::Trash2), "", Some(ed(EdMsg::Delete)), BtnSize::Sm), "Remove; leaves silence", "Del"),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(skin.sp(1.25))
+    .into()
+}
+
+/// Volume, mute and fades of every selected piece of sound; `p` is the one
+/// they are read from.
+fn piece_mix<'a>(app: &'a Cinder, p: &PieceView) -> El<'a> {
+    use super::{group, hue};
+    let skin = app.skin;
+    let longest = ((p.end - p.start) as f32).clamp(0.1, cinder_core::pieces::MAX_FADE as f32);
+    let fade = |s: f64| if s < 0.01 { "Off".to_string() } else { format!("{s:.2} s") };
+    group(
+        skin,
+        Icon::Volume2,
+        hue::GREEN,
+        "Sound",
+        column![
+            fader(skin, "Volume", -40.0..=12.0, p.gain_db, 0.5, format!("{:+.1} dB", p.gain_db), |g| ed(EdMsg::PieceGain(g))),
+            fader(skin, "Fade in", 0.0..=longest, p.fade_in as f32, 0.05, fade(p.fade_in), |v| ed(EdMsg::PieceFade(true, v as f64))),
+            fader(skin, "Fade out", 0.0..=longest, p.fade_out as f32, 0.05, fade(p.fade_out), |v| ed(EdMsg::PieceFade(false, v as f64))),
+            row![
+                tip(skin, button(skin, if p.muted { Kind::Primary } else { Kind::Secondary }, Some(if p.muted { Icon::VolumeX } else { Icon::Volume2 }), if p.muted { "Unmute" } else { "Mute" }, Some(ed(EdMsg::PieceMute)), BtnSize::Sm), "Only here, not the whole track", "M"),
+                button(skin, Kind::Quiet, Some(Icon::Undo2), "Reset", (p.muted || p.gain_db.abs() > 0.01 || p.fade_in + p.fade_out > 1e-6).then_some(ed(EdMsg::PieceReset)), BtnSize::Sm),
+            ]
+            .spacing(6),
+        ]
+        .spacing(skin.sp(0.75)),
+    )
 }
 
 /// A selected transition: its kind and length.
@@ -649,8 +722,9 @@ fn selection_panel(app: &Cinder) -> El<'_> {
     let length: f64 = clips.iter().map(|c| c.duration()).sum();
     let texts: Vec<_> = tl.texts.iter().filter(|t| e.is_selected(t.id)).collect();
     let joins: Vec<_> = tl.transitions().into_iter().filter(|s| e.is_selected(s.id)).collect();
+    let sounds = e.selected_pieces();
     let count = |n: usize, one: &str, many: &str| (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }));
-    let what = [count(clips.len(), "clip", "clips"), count(music, "music", "music"), count(texts.len(), "text", "texts"), count(joins.len(), "transition", "transitions")].into_iter().flatten().collect::<Vec<_>>().join(", ");
+    let what = [count(clips.len(), "clip", "clips"), count(music, "music", "music"), count(texts.len(), "text", "texts"), count(joins.len(), "transition", "transitions"), count(sounds.len(), "sound", "sounds")].into_iter().flatten().collect::<Vec<_>>().join(", ");
     let common_speed = clips.first().map(|c| c.speed).filter(|s| clips.iter().all(|c| (c.speed - s).abs() < 1e-6));
     let mut col = column![
         column![
@@ -680,6 +754,9 @@ fn selection_panel(app: &Cinder) -> El<'_> {
     }
     if let Some(s) = joins.iter().find(|s| e.selected == Some(s.id)).or(joins.first()) {
         col = col.push(transition_style(app, s));
+    }
+    if let Some(p) = sounds.iter().find(|p| e.selected == Some(p.id)).or(sounds.first()) {
+        col = col.push(piece_mix(app, p));
     }
     col.push(divider(skin))
         .push(
@@ -937,7 +1014,7 @@ fn export_panel(app: &Cinder) -> El<'_> {
         sound_note.push_str(" Music joins the first track.");
     }
     let sound = column![
-        segmented(skin, &modes, x.audio, move |a| set(ExportSet::Audio(a))),
+        segmented_wide(skin, &modes, x.audio, move |a| set(ExportSet::Audio(a))),
         text(x.audio.description()).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
         pressable(text(sound_note).size(skin.type_size(Type::Caption)).style(skin.faint_text())).on_press(ed(EdMsg::Panel(Panel::Audio))).padding([2.0, 0.0]).speed(skin.motion).style(skin.ghost_i()),
     ]
@@ -950,14 +1027,14 @@ fn export_panel(app: &Cinder) -> El<'_> {
 
     let picture = column![
         label(skin, "Resolution"),
-        segmented(skin, &res, x.resolution, move |r| set(ExportSet::Resolution(r))),
+        segmented_wide(skin, &res, x.resolution, move |r| set(ExportSet::Resolution(r))),
         label(skin, "Frame rate"),
-        segmented(skin, &fps_opts, x.fps, move |f| set(ExportSet::Fps(f))),
+        segmented_wide(skin, &fps_opts, x.fps, move |f| set(ExportSet::Fps(f))),
         label(skin, "Codec and quality"),
-        segmented(skin, &codecs, x.codec, move |c| set(ExportSet::Codec(c))),
-        segmented(skin, &quals, x.quality, move |q| set(ExportSet::Quality(q))),
+        segmented_wide(skin, &codecs, x.codec, move |c| set(ExportSet::Codec(c))),
+        segmented_wide(skin, &quals, x.quality, move |q| set(ExportSet::Quality(q))),
         label(skin, "Format"),
-        segmented(skin, &[(Container::Mp4, "MP4"), (Container::Mkv, "MKV")], x.container, move |c| set(ExportSet::Container(c))),
+        segmented_wide(skin, &[(Container::Mp4, "MP4"), (Container::Mkv, "MKV")], x.container, move |c| set(ExportSet::Container(c))),
     ]
     .spacing(skin.sp(0.75));
     col = col.push(group(skin, Icon::Monitor, hue::BLUE, "Picture", picture));
@@ -994,7 +1071,7 @@ fn export_panel(app: &Cinder) -> El<'_> {
                 .spacing(8)
                 .align_y(Alignment::Center),
             )
-            .push(segmented(skin, &[(BlurQuality::Blend, "Blend frames"), (BlurQuality::Interpolated, "Interpolated")], x.motion_blur.quality, move |q| set(ExportSet::BlurQuality(q))))
+            .push(segmented_wide(skin, &[(BlurQuality::Blend, "Blend frames"), (BlurQuality::Interpolated, "Interpolated")], x.motion_blur.quality, move |q| set(ExportSet::BlurQuality(q))))
             .push(text(note).size(skin.type_size(Type::Caption)).style(Skin::colored(if x.motion_blur.quality == BlurQuality::Blend && k < 2 { skin.warning } else { skin.muted })));
     }
     col.push(group(skin, Icon::WandSparkles, hue::PINK, "Effects", effects)).push(export_btn).into()
@@ -1029,6 +1106,14 @@ fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
 
     // Editing tools, grouped: cut, then clip actions, then view controls.
     let on_clip = tl.locate(e.playhead).is_some();
+    // With sound, music or text selected, only that is cut.
+    let can_cut = e.can_cut();
+    let (cut_tip, start_tip, end_tip) = if e.cut_items().is_some() {
+        ("Cut only what is selected, at the playhead", "Trim the selected track's start to the playhead", "Trim the selected track's end to the playhead")
+    } else {
+        ("Cut the clip at the playhead", "Trim start to playhead", "Trim end to playhead")
+    };
+    let pieces = e.selected_pieces();
     // What the selection can do: a track's sound, else the clips.
     let sound = e.track.and_then(|t| match t {
         Track::Text | Track::Video => None,
@@ -1040,6 +1125,13 @@ fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
             tip(skin, button(skin, Kind::Quiet, Some(if l.muted { Icon::Volume2 } else { Icon::VolumeX }), if l.muted { "Unmute" } else { "Mute" }, Some(ed(EdMsg::TrackMute(t))), BtnSize::Sm), "The selected track, in the preview and exports", "M"),
             tip(skin, button(skin, Kind::Quiet, Some(Icon::Headphones), if l.solo { "Unsolo" } else { "Solo" }, Some(ed(EdMsg::TrackSolo(t))), BtnSize::Sm), "The selected track, only while listening here", "Shift M"),
         ],
+        None if !pieces.is_empty() && !can_dup => {
+            let muted = pieces.iter().all(|p| p.muted);
+            row![
+                tip(skin, button(skin, Kind::Quiet, Some(if muted { Icon::Volume2 } else { Icon::VolumeX }), if muted { "Unmute" } else { "Mute" }, Some(ed(EdMsg::PieceMute)), BtnSize::Sm), "Only the selected sound", "M"),
+                tip(skin, button(skin, Kind::Quiet, Some(Icon::Trash2), "Delete", Some(ed(EdMsg::Delete)), BtnSize::Sm), "Only the selected sound; the picture stays", "Del"),
+            ]
+        }
         None => row![
             tip(skin, button(skin, Kind::Quiet, Some(Icon::CopyPlus), "Duplicate", can_dup.then_some(ed(EdMsg::Duplicate)), BtnSize::Sm), dup_tip, "Ctrl D"),
             tip(skin, button(skin, Kind::Quiet, Some(Icon::Trash2), if n > 1 { "Delete all" } else { "Delete" }, has_sel.then_some(ed(EdMsg::Delete)), BtnSize::Sm), del_tip, "Del"),
@@ -1048,9 +1140,9 @@ fn timeline(app: &Cinder, inner_w: f32) -> El<'_> {
     .spacing(6)
     .into();
     let toolbar = row![
-        tip(skin, button(skin, Kind::Secondary, Some(Icon::Scissors), "Split", on_clip.then_some(ed(EdMsg::Split)), BtnSize::Sm), "Cut the clip at the playhead", "S"),
-        tip(skin, icon_button(skin, Icon::StepBack, on_clip.then_some(ed(EdMsg::TrimStartToPlayhead))), "Trim start to playhead", "Q"),
-        tip(skin, icon_button(skin, Icon::StepForward, on_clip.then_some(ed(EdMsg::TrimEndToPlayhead))), "Trim end to playhead", "W"),
+        tip(skin, button(skin, Kind::Secondary, Some(Icon::Scissors), "Split", can_cut.then_some(ed(EdMsg::Split)), BtnSize::Sm), cut_tip, "S"),
+        tip(skin, icon_button(skin, Icon::StepBack, can_cut.then_some(ed(EdMsg::TrimStartToPlayhead))), start_tip, "Q"),
+        tip(skin, icon_button(skin, Icon::StepForward, can_cut.then_some(ed(EdMsg::TrimEndToPlayhead))), end_tip, "W"),
         tip(skin, button(skin, Kind::Secondary, Some(Icon::Type), "Text", on_clip.then_some(ed(EdMsg::AddText)), BtnSize::Sm), "Add text at the playhead", "T"),
         toolbar_gap(skin),
         actions,
@@ -1271,6 +1363,44 @@ impl Lanes<'_> {
         }
     }
 
+    /// The sound on lane `k`, as drawn: (piece, x0, x1).
+    fn sounds(&self, k: usize) -> Vec<(PieceView, f32, f32)> {
+        let lay = self.e.layout();
+        let tl = self.tl();
+        let mut at = 0.0;
+        let mut out = Vec::new();
+        for (i, c) in tl.clips.iter().enumerate() {
+            // On its clip, wherever a trim under way has that for now.
+            let by = lay[i].0 - at;
+            at += c.duration();
+            out.extend(tl.piece_views(i, k).into_iter().map(|p| {
+                let (a, b) = (self.x(p.start + by), self.x(p.end + by));
+                (p, a, b)
+            }));
+        }
+        out
+    }
+
+    /// The piece of sound near `x` on lane `k`, and which part of it.
+    fn sound_at(&self, k: usize, x: f32) -> Option<(PieceView, f32, f32, Part)> {
+        let near = |a: f32, b: f32| {
+            let wide = b - a > EDGE_PX * 3.0;
+            if wide && (x - a).abs() <= EDGE_PX { Some(Part::Head) } else if wide && (x - b).abs() <= EDGE_PX { Some(Part::Tail) } else { (x >= a && x <= b).then_some(Part::All) }
+        };
+        let all = self.sounds(k);
+        // Where two meet, the one under the pointer.
+        let inside = all.iter().position(|(_, a, b)| x >= *a && x < *b);
+        let i = inside.or_else(|| all.iter().position(|(_, a, b)| near(*a, *b).is_some()))?;
+        let (p, a, b) = all[i].clone();
+        near(a, b).map(|part| (p, a, b, part))
+    }
+
+    /// The clip that has lane `k` but no sound on it here: (clip id, lane).
+    fn gap_at(&self, k: usize, x: f32) -> Option<(u64, usize)> {
+        let (id, .., i) = self.spans().into_iter().find(|(_, a, b, _)| x >= *a && x <= *b)?;
+        ((k as u32) < self.tl().clips[i].audio_tracks).then_some((id, k))
+    }
+
     /// Transitions as drawn: (span, x0, x1).
     fn joins(&self) -> Vec<(TransitionSpan, f32, f32)> {
         let lay = self.e.layout();
@@ -1327,7 +1457,8 @@ impl Lanes<'_> {
             return Some(s.id);
         }
         match self.row_at(p.y)?.0 {
-            Row_::Video | Row_::Audio(_) => self.spans().into_iter().find(|(_, a, b, _)| p.x >= *a && p.x <= *b).map(|(id, ..)| id),
+            Row_::Video => self.spans().into_iter().find(|(_, a, b, _)| p.x >= *a && p.x <= *b).map(|(id, ..)| id),
+            Row_::Audio(k) => self.sound_at(k, p.x).map(|s| s.0.id),
             Row_::Music | Row_::Text => self.loose().into_iter().rev().find(|l| p.x >= self.x(l.at) && p.x <= self.x(l.end) && p.y >= l.y && p.y <= l.y + l.h).map(|l| l.id),
             Row_::Ruler | Row_::Scrollbar => None,
         }
@@ -1384,6 +1515,9 @@ impl Lanes<'_> {
         if !skip_playhead {
             targets.push(self.e.playhead);
             targets.extend(self.loose().iter().filter(|l| Some(l.id) != moving).flat_map(|l| [l.at, l.end]));
+            for (i, c) in self.tl().clips.iter().enumerate() {
+                targets.extend(c.pieces.keys().flat_map(|k| self.tl().piece_views(i, *k)).filter(|p| Some(p.id) != moving).flat_map(|p| [p.start, p.end]));
+            }
         }
         targets
             .into_iter()
@@ -1446,11 +1580,13 @@ impl canvas::Program<Message> for Lanes<'_> {
                         Row_::Video if tl.transition(id).is_some() => MenuTarget::EditorTransition(id),
                         Row_::Music => MenuTarget::EditorMusic(id),
                         Row_::Text => MenuTarget::EditorText(id),
+                        Row_::Audio(_) => MenuTarget::EditorPiece(id),
                         _ => MenuTarget::EditorClip(id),
                     }),
                     None => {
                         let t = Self::track_of(row)?;
-                        (EdMsg::SelectTrack(t), MenuTarget::EditorTrack(t))
+                        let gap = if let Row_::Audio(k) = row { self.gap_at(k, p.x) } else { None };
+                        (EdMsg::SelectTrack(t), gap.map_or(MenuTarget::EditorTrack(t), |(clip, lane)| MenuTarget::EditorGap(clip, lane)))
                     }
                 };
                 let mut msgs = vec![ed(select), Message::OpenMenu(target, at)];
@@ -1481,7 +1617,31 @@ impl canvas::Program<Message> for Lanes<'_> {
                         state.drag = Some(Drag::Scrub);
                         Some(Action::publish(ed(EdMsg::Seek(t))).and_capture())
                     }
-                    Row_::Video | Row_::Audio(_) => {
+                    Row_::Audio(k) => {
+                        let Some((s, a, _, part)) = self.sound_at(k, p.x) else {
+                            state.drag = Some(Drag::Scrub);
+                            return Some(Action::publish(ed(EdMsg::Batch(vec![EdMsg::Select(None), EdMsg::Seek(t)]))).and_capture());
+                        };
+                        if part == Part::All && (state.ctrl || state.shift) {
+                            state.drag = None;
+                            return Some(Action::publish(ed(if state.shift { EdMsg::SelectRange(s.id) } else { EdMsg::SelectToggle(s.id) })).and_capture());
+                        }
+                        let speed = tl.clips.iter().find(|c| c.id == s.clip).map_or(1.0, |c| c.speed);
+                        let select = EdMsg::Select(Some(s.id));
+                        state.drag = Some(match part {
+                            Part::Head => Drag::TrimIn { id: s.id, x0: p.x, orig: s.from, speed },
+                            Part::Tail => Drag::TrimOut { id: s.id, x0: p.x, orig: s.to, speed, start: s.start, in_s: s.from },
+                            // Sound stays with its picture: along the timeline,
+                            // the whole clip moves.
+                            Part::All => {
+                                let left = self.spans().into_iter().find(|c| c.0 == s.clip).map_or(a, |c| c.1);
+                                state.drag = Some(Drag::Press { id: s.clip, x0: p.x, grab: p.x - left });
+                                return Some(Action::publish(ed(select)).and_capture());
+                            }
+                        });
+                        Some(Action::publish(ed(EdMsg::Batch(vec![select, EdMsg::Checkpoint]))).and_capture())
+                    }
+                    Row_::Video => {
                         if let Some((s, part)) = self.join_at(p) {
                             if state.ctrl || state.shift {
                                 state.drag = None;
@@ -1705,7 +1865,12 @@ impl canvas::Program<Message> for Lanes<'_> {
         match self.row_at(p.y).map(|r| r.0) {
             Some(Row_::Ruler) => mouse::Interaction::Pointer,
             Some(Row_::Scrollbar) if self.thumb(bounds.width).is_some() => mouse::Interaction::Grab,
-            Some(Row_::Video | Row_::Audio(_)) => {
+            Some(Row_::Audio(k)) => match self.sound_at(k, p.x) {
+                Some((.., Part::All)) => mouse::Interaction::Pointer,
+                Some(_) => mouse::Interaction::ResizingHorizontally,
+                None => mouse::Interaction::default(),
+            },
+            Some(Row_::Video) => {
                 match (self.join_at(p), self.plus_at(p)) {
                     (Some((_, Part::All)), _) => return mouse::Interaction::Grab,
                     (Some(_), _) => return mouse::Interaction::ResizingHorizontally,
@@ -1828,13 +1993,33 @@ impl Lanes<'_> {
                 let lane = &tl.lanes[k];
                 let quiet = !self.e.heard(Track::Audio(k));
                 let has = (k as u32) < c.audio_tracks;
-                let base = if quiet || !has { skin.soft(skin.muted, 0.10) } else { skin.soft(lane_color(skin, k), 0.20) };
-                frame.fill(&Path::rounded_rectangle(Point::new(vx0 + 1.0, y), Size::new(vw, h), 5.0.into()), base);
-                if let (true, Some(wave)) = (has, assets.and_then(|a| a.waves.get(k))) {
-                    let color = if quiet { skin.soft(skin.muted, 0.45) } else { lane_color(skin, k) };
-                    // The sound as the offset places it against the picture.
-                    let shift = lane.offset_ms as f64 / 1000.0 * c.speed;
-                    draw_wave(frame, wave, x0 + 1.0, cw, w, y, h, |px| c.source_at((px / self.pps) as f64) - shift, color);
+                if !has {
+                    frame.fill(&Path::rounded_rectangle(Point::new(vx0 + 1.0, y), Size::new(vw, h), 5.0.into()), skin.soft(skin.muted, 0.05));
+                    continue;
+                }
+                // The sound as the offset places it against the picture.
+                let shift = lane.offset_ms as f64 / 1000.0 * c.speed;
+                let shape = c.envelope(k);
+                let at = tl.start_of(ci);
+                for p in tl.piece_views(ci, k) {
+                    let (a, b) = (x0 + ((p.start - at) as f32) * self.pps, x0 + ((p.end - at) as f32) * self.pps);
+                    let (va, vb) = (a.max(-8.0), (b - 1.0).min(w + 8.0));
+                    if vb <= va {
+                        continue;
+                    }
+                    let quiet = quiet || p.muted;
+                    let base = if quiet { skin.soft(skin.muted, 0.10) } else { skin.soft(lane_color(skin, k), 0.20) };
+                    frame.fill(&Path::rounded_rectangle(Point::new(va + 1.0, y), Size::new((vb - va - 1.0).max(1.0), h), 5.0.into()), base);
+                    if let Some(wave) = assets.and_then(|a| a.waves.get(k)) {
+                        let color = if quiet { skin.soft(skin.muted, 0.45) } else { lane_color(skin, k) };
+                        // As loud as it will be, fades and all.
+                        let level = |t: f64| shape.as_ref().filter(|_| !p.muted).map_or(1.0, |e| e.iter().map(|e| e.at(t)).sum());
+                        let from = (a - x0) / self.pps;
+                        draw_wave(frame, wave, a + 1.0, (b - a - 2.0).max(1.0), w, y, h, |px| {
+                            let t = c.source_at((from + px / self.pps) as f64) - shift;
+                            (t, level(t))
+                        }, color);
+                    }
                 }
             }
         }
@@ -1852,7 +2037,7 @@ impl Lanes<'_> {
             frame.fill(&Path::rounded_rectangle(Point::new(vx0 + 1.0, my), Size::new((vx1 - vx0).max(1.0), mh), 6.0.into()), skin.soft(if muted { skin.muted } else { skin.accent_alt }, 0.18));
             if let Some(wave) = self.e.assets.get(&m.source).and_then(|a| a.waves.first()) {
                 let color = if muted { skin.soft(skin.muted, 0.45) } else { skin.accent_alt };
-                draw_wave(frame, wave, x0 + 1.0, cw, w, my + 14.0, mh - 14.0, |px| m.in_s + (px / self.pps) as f64, color);
+                draw_wave(frame, wave, x0 + 1.0, cw, w, my + 14.0, mh - 14.0, |px| (m.in_s + (px / self.pps) as f64, 1.0), color);
             }
         }
     }
@@ -1928,10 +2113,40 @@ impl Lanes<'_> {
                     frame.fill(&Path::rounded_rectangle(Point::new(x, video_y + VIDEO_H / 2.0 - 12.0), Size::new(5.0, 24.0), 2.5.into()), skin.soft(skin.accent, if selected { 1.0 } else { 0.7 }));
                 }
             }
-            // Hairlines on the audio lanes line up with the cut.
-            for (row, y, h) in &rows {
-                if let Row_::Audio(_) = row {
-                    frame.stroke(&Path::rounded_rectangle(Point::new(a + 1.0, *y), Size::new(cw, *h), 5.0.into()), Stroke::default().with_color(if selected { skin.soft(skin.accent, 0.6) } else if hovered == Some(id) { skin.soft(skin.accent, 0.35) } else { hair }).with_width(1.0));
+        }
+
+        // Outlines of the sound under the clips: its own when it is selected
+        // or pointed at, its clip's otherwise.
+        for (row, y, h) in &rows {
+            let Row_::Audio(k) = row else { continue };
+            for (p, a0, b) in self.sounds(*k) {
+                if b < -8.0 || a0 > w + 8.0 {
+                    continue;
+                }
+                let a = a0.max(-8.0);
+                let cw = (b.min(w + 8.0) - a - 2.0).max(1.0);
+                let (own, of_clip) = (self.e.is_selected(p.id), self.e.is_selected(p.clip));
+                let hot = hovered == Some(p.id);
+                let color = if own { skin.accent } else if of_clip { skin.soft(skin.accent, 0.6) } else if hot { skin.soft(skin.accent, 0.55) } else if hovered == Some(p.clip) { skin.soft(skin.accent, 0.35) } else { hair };
+                frame.stroke(&Path::rounded_rectangle(Point::new(a + 1.0, *y), Size::new(cw, *h), 5.0.into()), Stroke::default().with_color(color).with_width(if own { 2.0 } else { 1.0 }));
+                // Its fades, as the slope they are.
+                for (from, len) in [(a0, p.fade_in), (b, -p.fade_out)] {
+                    if len != 0.0 {
+                        let to = from + len as f32 * self.pps;
+                        frame.stroke(&Path::line(Point::new(from, y + h - 3.0), Point::new(to, y + 3.0)), Stroke::default().with_color(skin.soft(skin.text, 0.7)).with_width(1.25));
+                    }
+                }
+                if (own || hot) && b - a0 > EDGE_PX * 3.0 {
+                    for x in [a0 + 1.0, b - 5.0] {
+                        frame.fill(&Path::rounded_rectangle(Point::new(x, y + h / 2.0 - 8.0), Size::new(4.0, 16.0), 2.0.into()), skin.soft(skin.accent, if own { 1.0 } else { 0.7 }));
+                    }
+                }
+                let note = if p.muted { "Muted".to_string() } else if p.gain_db.abs() >= 0.05 { format!("{:+.1} dB", p.gain_db) } else { continue };
+                let nw = note.chars().count() as f32 * 6.0 + 10.0;
+                if b - a0.max(0.0) > nw + 20.0 {
+                    let x = a0.max(0.0) + 8.0;
+                    frame.fill(&Path::rounded_rectangle(Point::new(x, y + 4.0), Size::new(nw, 15.0), 4.0.into()), Color { a: 0.62, ..Color::BLACK });
+                    frame.fill_text(canvas::Text { content: note, position: Point::new(x + 5.0, y + 11.5), color: Color::WHITE, size: 10.0.into(), font: skin.weight(Weight::Medium), align_y: iced::alignment::Vertical::Center, ..canvas::Text::default() });
                 }
             }
         }
@@ -2125,6 +2340,7 @@ impl Lanes<'_> {
                     .find(|m| m.id == id)
                     .map(|m| (if head { m.at } else { m.end() }, Some(if head { m.in_s } else { m.out_s })))
                     .or_else(|| tl.text(id).map(|t| (if head { t.at } else { t.end() }, None)))
+                    .or_else(|| tl.piece(id).map(|p| if head { (p.start, Some(p.from)) } else { (p.end, Some(p.to)) }))
             };
             if let Some((t, src)) = edge {
                 let x = self.x(t);
@@ -2211,9 +2427,10 @@ fn toolbar_gap<'a>(skin: Skin) -> El<'a> {
 
 /// Mirrored peak bars across a block starting at `x0`, `w` wide, drawn
 /// only where it is on a canvas `view_w` wide. `source_at` maps a pixel
-/// offset in the block to a source time (before the start: silence).
+/// offset in the block to a source time (before the start: silence) and how
+/// loud it is there.
 #[allow(clippy::too_many_arguments)]
-fn draw_wave(frame: &mut Frame, wave: &[f32], x0: f32, w: f32, view_w: f32, y: f32, h: f32, source_at: impl Fn(f32) -> f64, color: Color) {
+fn draw_wave(frame: &mut Frame, wave: &[f32], x0: f32, w: f32, view_w: f32, y: f32, h: f32, source_at: impl Fn(f32) -> (f64, f32), color: Color) {
     if wave.is_empty() {
         return;
     }
@@ -2227,13 +2444,13 @@ fn draw_wave(frame: &mut Frame, wave: &[f32], x0: f32, w: f32, view_w: f32, y: f
     let path = Path::new(|b| {
         let mut px = from.max(1.0);
         while px < to {
-            let t = source_at(px);
+            let (t, level) = source_at(px);
             if t >= 0.0 {
                 let i = ((t * WAVE_RATE as f64) as usize).min(wave.len() - 1);
                 let j = (i + 1).min(wave.len() - 1);
                 let v = wave[i].max(wave[j]);
                 // Loudness reads better on a gentle curve than linearly.
-                let a = (v.sqrt() * half).max(0.5);
+                let a = ((v * level).sqrt().min(1.0) * half).max(0.5);
                 b.rectangle(Point::new(x0 + px, mid - a), Size::new(1.4, a * 2.0));
             }
             px += STEP;

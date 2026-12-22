@@ -218,10 +218,11 @@ fn qa_screens_editor() {
     s.click(Point::new(x0, video));
     assert_eq!(s.app.editor.timeline.lanes[0].title(), "Teammates");
     assert!(s.app.editor.track.is_none() && s.app.editor.selected_count() == 1);
-    // On its sound, the same clip.
+    // Its sound is picked on its own.
     let id = s.app.editor.selected;
     s.click(Point::new(x0, video + 50.0));
-    assert_eq!(s.app.editor.selected, id);
+    let sound = s.app.editor.selected.and_then(|i| s.app.editor.timeline.piece(i)).expect("a sound");
+    assert_eq!((Some(sound.clip), s.app.editor.selected_count()), (id, 1));
     let first = s.app.editor.timeline.clips[0].id;
     s.press(Point::new(x0, video));
     s.to(Point::new(x0 + 40.0, video));
@@ -235,6 +236,77 @@ fn qa_screens_editor() {
 
 /// Texts in the viewer and in the exported file, side by side: same place,
 /// same size, same look.
+/// One track's sound picked, cut, deleted and put back by hand.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_sound() {
+    use crate::editor::EdMsg;
+    use iced::keyboard::{key::Named, Key, Modifiers};
+    let mut s = editor_stage();
+    s.shoot("sound-before");
+    // Each track more makes the timeline taller, up from the bottom.
+    let video = 733.0 - (s.app.editor.timeline.shown_lanes().len() - 1) as f32 * 17.0;
+    let lane = video + 50.0;
+    let clips = s.app.editor.timeline.clips.len();
+    let k = s.app.editor.timeline.shown_lanes()[0];
+    let pieces = |s: &Stage| s.app.editor.timeline.piece_views(0, k).len();
+    // Where a time is on the lanes, found from the pieces' own hit test.
+    s.send(Message::Ed(EdMsg::Seek(0.0)));
+    let x0 = 430.0;
+    s.click(Point::new(x0, lane));
+    let first = s.app.editor.timeline.piece(s.app.editor.selected.unwrap()).unwrap();
+    let at = first.start + (first.end - first.start) * 0.4;
+    s.send(Message::Ed(EdMsg::Seek(at)));
+    s.key("s", Modifiers::empty());
+    assert_eq!((s.app.editor.timeline.clips.len(), pieces(&s)), (clips, 2), "only that track is cut");
+    s.send(Message::Ed(EdMsg::Seek(first.start + (first.end - first.start) * 0.7)));
+    s.key("s", Modifiers::empty());
+    assert_eq!(pieces(&s), 3);
+    s.send(Message::Ed(EdMsg::PieceGain(-9.0)));
+    s.send(Message::Ed(EdMsg::PieceFade(true, 1.0)));
+    s.shoot("sound-cut");
+    let mid = s.app.editor.timeline.piece_views(0, k)[1].id;
+    s.send(Message::Ed(EdMsg::Select(Some(mid))));
+    s.send(Message::KeyPressed(Key::Named(Named::Backspace), Modifiers::empty()));
+    assert_eq!((s.app.editor.timeline.clips.len(), pieces(&s)), (clips, 2), "Backspace takes out the piece, not the clip");
+    // A right click offers what can be done with a piece.
+    let p = Point::new(x0, lane);
+    s.to(p);
+    s.event(p, mouse::Event::ButtonPressed(mouse::Button::Right));
+    assert!(matches!(s.app.menu.as_ref().map(|m| &m.target), Some(crate::views::menu::MenuTarget::EditorPiece(_))));
+    s.shoot("sound-menu");
+    s.send(Message::CloseMenu);
+    s.send(Message::Ed(EdMsg::Undo));
+    assert_eq!(pieces(&s), 3);
+    s.send(Message::Ed(EdMsg::Redo));
+    s.send(Message::Ed(EdMsg::RestoreSound(first.clip, k)));
+    assert_eq!(pieces(&s), 1);
+    // The picture still picks and cuts the whole clip.
+    s.click(Point::new(x0, video));
+    s.key("s", Modifiers::empty());
+    assert_eq!(s.app.editor.timeline.clips.len(), clips + 1);
+    s.send(Message::Ed(EdMsg::Undo));
+    for (p, name) in [(crate::editor::Panel::Export, "editor-export"), (crate::editor::Panel::Clip, "editor-clip")] {
+        s.send(Message::Ed(EdMsg::Panel(p)));
+        s.shoot(name);
+    }
+    // Moved to the trash: a toast, not a banner.
+    s.send(Message::SelectTab(crate::app::Tab::Clips));
+    s.app.toasts.clear();
+    s.send(Message::RefreshLibrary);
+    let clip = s.app.library.iter().find(|i| i.is_video()).unwrap().path.clone();
+    s.send(Message::TrashConfirmed(vec![clip.clone()]));
+    assert!(s.app.toasts.iter().any(|t| t.undo) && !clip.exists());
+    s.shoot("toast-trash");
+    // Half way out, its icons as faint as the rest.
+    for t in &mut s.app.toasts {
+        t.visible.go_mut(false, Instant::now() + Duration::from_millis(2850));
+    }
+    s.shoot("toast-leaving");
+    s.send(Message::UndoTrash);
+    assert!(clip.exists());
+}
+
 #[test]
 #[ignore = "draws pictures to look at"]
 fn qa_screens_text() {

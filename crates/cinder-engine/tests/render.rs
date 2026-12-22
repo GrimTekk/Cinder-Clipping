@@ -291,3 +291,89 @@ fn transitions_hold_the_last_picture() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One track cut up, turned down, faded and slowed: the export and the
+/// preview keep the same parts of it, and the other track plays whole.
+#[test]
+fn a_track_cut_up_is_heard_the_same_in_preview_and_export() {
+    use cinder_core::pieces::whole_id;
+    use cinder_engine::media::preview_audio::{AudioPlan, TimelineMixer};
+    use std::sync::Arc;
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        eprintln!("ffmpeg not installed, skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("cinder-pieces-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.mkv");
+    make(&a, &["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=6", "-f", "lavfi", "-i", "sine=frequency=440:duration=6", "-f", "lavfi", "-i", "sine=frequency=1200:duration=6", "-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le"]);
+    let mut tl = Timeline::default();
+    let clip = tl.add_clip(a, 6.0, 320, 180, 30.0, 2);
+    tl.set_in(clip, 1.0);
+    // Track 1: 0-1 as it is, 1-2 gone, 2-3 at -12 dB, then a 1 s fade out.
+    let mid = tl.split_item(whole_id(clip, 0), 1.0).unwrap();
+    let low = tl.split_item(mid, 2.0).unwrap();
+    let last = tl.split_item(low, 3.0).unwrap();
+    tl.remove(mid);
+    tl.set_piece_gain(low, -12.0);
+    tl.set_piece_fade(last, false, 1.0);
+    // Track 2 silent, so only the first is measured.
+    tl.lanes[1].muted = true;
+    tl.export.audio = AudioMode::Mix;
+    tl.export.container = Container::Mkv;
+    for speed in [1.0, 2.0] {
+        tl.set_speed(clip, speed);
+        let out = dir.join("out.mkv");
+        let plan = render::plan(&tl, &out).unwrap();
+        render::run(&plan, |_| {}, &AtomicBool::new(false)).unwrap_or_else(|e| panic!("{e}\n{}", plan.graph));
+        let pcm = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&out).args(["-f", "f32le", "-ac", "2", "-ar", "48000", "-"]).output().unwrap().stdout;
+        let export: Vec<f32> = pcm.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        let mut mixer = TimelineMixer::new(Arc::new(AudioPlan::of(&tl, 1.0)), Arc::new(player::segments(&tl)), 0.0);
+        let preview: Vec<f32> = std::iter::from_fn(|| mixer.next_block()).flatten().collect();
+        // Around source second `t` of the timeline at 1x.
+        let loud = |v: &[f32], t: f64| {
+            let w = &v[((t - 0.1) / speed * 48000.0) as usize * 2..((t + 0.1) / speed * 48000.0) as usize * 2];
+            (w.iter().map(|x| x * x).sum::<f32>() / w.len() as f32).sqrt()
+        };
+        let plain = loud(&export, 0.5);
+        assert!(plain > 0.05);
+        for (t, want) in [(0.5, 1.0), (0.85, 1.0), (1.15, 0.0), (1.85, 0.0), (2.15, 0.25), (2.85, 0.25), (3.5, if speed > 1.0 { 0.75 } else { 1.0 }), (4.5, if speed > 1.0 { 0.25 } else { 0.5 })] {
+            let (e, p) = (loud(&export, t) / plain, loud(&preview, t) / plain);
+            // At 2x the one-second fade is two seconds of the file long.
+            assert!((e - want).abs() < 0.08 && (p - want).abs() < 0.08, "at {t}, {speed}x: export {e}, preview {p}, wanted {want}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whatever the rate and codec, and wherever the clip starts in its file, the
+/// preview's sound is on time and lasts to the end.
+#[test]
+fn preview_sound_is_on_time_to_the_end() {
+    use cinder_engine::media::preview_audio::{AudioPlan, TimelineMixer};
+    use std::sync::Arc;
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        eprintln!("ffmpeg not installed, skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("cinder-ontime-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (codec, rate, ext) in [("pcm_s16le", "44100", "mkv"), ("libopus", "48000", "mkv"), ("aac", "48000", "mp4")] {
+        let f = dir.join(format!("{codec}.{ext}"));
+        // A beep at 3 s, and another from 5.8 s to the end.
+        make(&f, &["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=6", "-f", "lavfi", "-i", &format!("aevalsrc='0.8*sin(2*PI*1000*t)*(between(t,3,3.05)+gte(t,5.8))':d=6:s={rate}"), "-c:v", "libx264", "-preset", "ultrafast", "-g", "30", "-c:a", codec]);
+        for start in [0.0, 1.0, 2.3] {
+            let mut tl = Timeline::default();
+            let c = tl.add_clip(f.clone(), 6.0, 320, 180, 30.0, 1);
+            tl.set_in(c, start);
+            let mut m = TimelineMixer::new(Arc::new(AudioPlan::of(&tl, 1.0)), Arc::new(player::segments(&tl)), 0.0);
+            let v: Vec<f32> = std::iter::from_fn(|| m.next_block()).flatten().collect();
+            let time = |i: usize| i as f64 / 96_000.0 + start;
+            let first = time(v.iter().position(|x| x.abs() > 0.3).unwrap());
+            let last = time(v.iter().rposition(|x| x.abs() > 0.3).unwrap());
+            assert!((first - 3.0).abs() < 0.008, "{codec} from {start}: the beep is at {first}");
+            assert!(last > 5.97, "{codec} from {start}: ends at {last}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

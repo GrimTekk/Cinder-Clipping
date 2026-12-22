@@ -27,6 +27,10 @@ pub enum MenuTarget {
     EditorText(u64),
     EditorTransition(u64),
     EditorTrack(crate::editor::Track),
+    /// One track's sound under a clip, or a piece of it.
+    EditorPiece(u64),
+    /// Where a clip's sound was cut away: the clip and the lane.
+    EditorGap(u64, usize),
     /// A Library video offered in the Editor's "Add from Library".
     EditorSource(PathBuf),
     /// A Library folder.
@@ -215,12 +219,54 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
             ];
             match *track {
                 Track::Audio(i) => {
+                    v.insert(1, keyed(Icon::Scissors, "Split at playhead", "S", tl.piece_at(i, app.editor.playhead).map(|_| ed(EdMsg::Batch(vec![EdMsg::SelectTrack(*track), EdMsg::Split])))));
                     v.push(keyed(Icon::Pencil, "Rename", "2× click", Some(ed(EdMsg::LaneRename(i)))));
                     v.push(keyed(Icon::Undo2, "Reset mix and sync", "", (!lane.is_neutral()).then(|| ed(EdMsg::ResetLane(i)))));
                 }
                 _ => v.push(item(Icon::Upload, "Import music…", ed(EdMsg::Import))),
             }
             v
+        }
+        MenuTarget::EditorPiece(id) => {
+            let e = &app.editor;
+            let tl = &e.timeline;
+            let Some(p) = tl.piece(*id) else { return vec![Entry::Header("That sound is gone".into())] };
+            let sel = |m: EdMsg| ed(EdMsg::Batch(vec![EdMsg::Focus(*id), m]));
+            let n = e.selected_count();
+            let many = n > 1 && e.is_selected(*id);
+            let under = e.playhead > p.start + 0.05 && e.playhead < p.end - 0.05;
+            let edited = tl.clips.iter().any(|c| c.id == p.clip && c.pieces.contains_key(&p.lane));
+            let fade = |head: bool, on: bool| {
+                let (what, len) = (if head { "fade in" } else { "fade out" }, if on { 0.0 } else { 0.5 });
+                item(Icon::AudioLines, format!("{} {what}", if on { "Remove" } else { "Add" }), sel(EdMsg::Once(Box::new(EdMsg::PieceFade(head, len)))))
+            };
+            let louder = |by: f32, name: &str| item(Icon::Volume2, name, sel(EdMsg::Once(Box::new(EdMsg::PieceGain((p.gain_db + by).clamp(-40.0, 12.0))))));
+            vec![
+                Entry::Header(if many { format!("{n} selected") } else { tl.lanes.get(p.lane).map_or("Sound", |l| l.title()).to_string() }),
+                keyed(Icon::Scissors, "Split this track only", "S", under.then(|| sel(EdMsg::Split))),
+                keyed(Icon::StepBack, "Trim start to playhead", "Q", under.then(|| sel(EdMsg::TrimStartToPlayhead))),
+                keyed(Icon::StepForward, "Trim end to playhead", "W", under.then(|| sel(EdMsg::TrimEndToPlayhead))),
+                Entry::Separator,
+                keyed(if p.muted { Icon::Volume2 } else { Icon::VolumeX }, if p.muted { "Unmute here" } else { "Mute here" }, "M", Some(sel(EdMsg::PieceMute))),
+                louder(3.0, "Louder (+3 dB)"),
+                louder(-3.0, "Quieter (−3 dB)"),
+                fade(true, p.fade_in > 0.0),
+                fade(false, p.fade_out > 0.0),
+                Entry::Separator,
+                keyed(Icon::Undo2, "Restore this sound", "", edited.then(|| ed(EdMsg::RestoreSound(p.clip, p.lane)))),
+                item(Icon::Film, "Select the whole clip", ed(EdMsg::Select(Some(p.clip)))),
+                item(Icon::AudioLines, "Track volume and sync", ed(EdMsg::SelectTrack(crate::editor::Track::Audio(p.lane)))),
+                Entry::Separator,
+                danger(Icon::Trash2, if many { format!("Delete {n}") } else { "Delete".into() }, "Del", sel(EdMsg::Delete)),
+            ]
+        }
+        MenuTarget::EditorGap(clip, lane) => {
+            let tl = &app.editor.timeline;
+            vec![
+                Entry::Header(format!("{} · no sound here", tl.lanes.get(*lane).map_or("Sound", |l| l.title()))),
+                item(Icon::Undo2, "Restore this clip's sound", ed(EdMsg::RestoreSound(*clip, *lane))),
+                item(Icon::Film, "Select the whole clip", ed(EdMsg::Select(Some(*clip)))),
+            ]
         }
         MenuTarget::EditorTransition(id) => {
             use cinder_core::timeline::TransitionKind;

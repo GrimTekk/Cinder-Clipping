@@ -10,6 +10,7 @@ pub mod color;
 pub mod config;
 pub mod ipc;
 pub mod overlay;
+pub mod pieces;
 pub mod preset;
 pub mod template;
 pub mod theme;

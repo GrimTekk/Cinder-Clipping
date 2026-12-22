@@ -19,6 +19,7 @@
 use super::ffmpeg::{self, format::Sample, software::resampling, ChannelLayout};
 use super::player::Segment;
 use super::video_enc::EncodeError;
+use cinder_core::pieces::Env;
 use cinder_core::timeline::{atempo_chain, mix_lanes_of, Timeline};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -58,6 +59,8 @@ pub struct MixParams {
     pub lanes: Vec<(f32, f32)>,
     /// Per music clip id: its gain (zero when the music lane is silent).
     pub music: Vec<(u64, f32)>,
+    /// Per clip, in order: the lanes whose sound was cut up, and how.
+    pub pieces: Arc<Vec<Vec<(usize, Vec<Env>)>>>,
 }
 
 impl MixParams {
@@ -83,11 +86,17 @@ impl MixParams {
             .collect();
         let audible = tl.music_audible(true);
         let music = tl.music.iter().map(|m| (m.id, if audible { db(m.gain_db + tl.music_lane.gain_db) } else { 0.0 })).collect();
-        Self { lanes, music }
+        let pieces = Arc::new(tl.clips.iter().map(|c| c.pieces.keys().filter_map(|&k| Some((k, c.envelope(k)?))).collect()).collect());
+        Self { lanes, music, pieces }
     }
 
     fn lane(&self, k: usize) -> (f32, f32) {
         self.lanes.get(k).copied().unwrap_or((0.0, 0.0))
+    }
+
+    /// How lane `k` is shaped under clip `clip`, when it is.
+    fn shape(&self, clip: usize, k: usize) -> Option<&[Env]> {
+        self.pieces.get(clip)?.iter().find(|(l, _)| *l == k).map(|(_, e)| e.as_slice())
     }
 
     fn music(&self, id: u64) -> f32 {
@@ -449,7 +458,9 @@ impl Reader {
         let index = stream.index();
         let tb = f64::from(stream.time_base());
         let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?.decoder().audio()?;
-        let ts = (start.max(0.0) * 1e6) as i64;
+        // A little early: a track's first packet after a keyframe can begin
+        // just past it.
+        let ts = ((start - 0.1).max(0.0) * 1e6) as i64;
         let _ = input.seek(ts, ..ts + 1);
         Ok(Self { input, stream: index, tb, decoder, resampler: None, buf: VecDeque::new(), skip: None, start, left: ((end - start).max(0.0) * RATE as f64) as u64, eof: false })
     }
@@ -490,6 +501,14 @@ impl Reader {
                 while self.decoder.receive_frame(&mut frame).is_ok() {
                     self.take(&frame)?;
                 }
+                // What the resampler still holds.
+                while let Some((r, _)) = &mut self.resampler {
+                    let mut out = ffmpeg::frame::Audio::new(Sample::F32(ffmpeg::format::sample::Type::Packed), BLOCK, ChannelLayout::STEREO);
+                    if r.flush(&mut out).is_err() || out.samples() == 0 {
+                        break;
+                    }
+                    self.keep(&out);
+                }
                 self.eof = true;
                 Ok(())
             }
@@ -508,19 +527,31 @@ impl Reader {
             self.resampler = Some((r, key));
         }
         let (r, _) = self.resampler.as_mut().expect("set above");
-        let mut out = ffmpeg::frame::Audio::empty();
+        // Room for all of it: at another rate there are more samples out
+        // than in, and any that don't fit would pile up in the resampler.
+        let room = (frame.samples() as u64 * RATE as u64 / frame.rate().max(1) as u64) as usize + 256;
+        let mut out = ffmpeg::frame::Audio::new(Sample::F32(ffmpeg::format::sample::Type::Packed), room, ChannelLayout::STEREO);
         let mut f = frame.clone();
         f.set_channel_layout(layout);
         r.run(&f, &mut out)?;
-        let n = out.samples() * CHANNELS;
-        let data = out.data(0);
-        let samples = data[..(n * 4).min(data.len())].chunks_exact(4).map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
         if self.skip.is_none() {
             // Seeking lands on the packet before `start`; drop up to it.
             let t = frame.pts().map(|p| p as f64 * self.tb).unwrap_or(self.start);
             self.skip = Some(((self.start - t).max(0.0) * RATE as f64) as u64 * CHANNELS as u64);
+            // Or the track begins after `start`: silence up to there.
+            self.buf.extend(std::iter::repeat_n(0.0, ((t - self.start).max(0.0) * RATE as f64) as usize * CHANNELS));
         }
-        let skip = self.skip.as_mut().expect("set above");
+        self.keep(&out);
+        Ok(())
+    }
+
+    /// Queue what is after `start`.
+    fn keep(&mut self, out: &ffmpeg::frame::Audio) {
+        let n = out.samples() * CHANNELS;
+        let data = out.data(0);
+        let samples = data[..(n * 4).min(data.len())].chunks_exact(4).map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
+        let mut none = 0;
+        let skip = self.skip.as_mut().unwrap_or(&mut none);
         for v in samples {
             if *skip > 0 {
                 *skip -= 1;
@@ -528,7 +559,6 @@ impl Reader {
                 self.buf.push_back(v);
             }
         }
-        Ok(())
     }
 }
 
@@ -579,8 +609,12 @@ impl Tempo {
 /// One clip's audio: every lane, mixed with the live gains, at the clip's
 /// speed.
 struct ClipVoice {
-    /// (lane, its reader).
-    readers: Vec<(usize, Reader)>,
+    /// Its place among the clips.
+    clip: usize,
+    /// (lane, its reader, the time in the file it started at).
+    readers: Vec<(usize, Reader, f64)>,
+    /// Frames read from every reader.
+    read: u64,
     tempo: Option<Tempo>,
     out: VecDeque<f32>,
 }
@@ -588,7 +622,7 @@ struct ClipVoice {
 impl ClipVoice {
     /// From timeline time `from`, which is before the clip's own start when
     /// it comes in under a transition.
-    fn open(seg: &Segment, plan: &AudioPlan, from: f64) -> Self {
+    fn open(clip: usize, seg: &Segment, plan: &AudioPlan, from: f64) -> Self {
         let src_from = seg.in_s + (from - seg.start) * seg.speed;
         let src_to = seg.out_s + seg.tail * seg.speed;
         let readers = plan
@@ -601,7 +635,7 @@ impl ClipVoice {
                 let lead = ((-start).max(0.0) * RATE as f64) as usize;
                 Reader::open(&seg.path, k, start.max(0.0), (src_to - shift).max(0.0)).ok().map(|mut r| {
                     r.lead(lead);
-                    (k, r)
+                    (k, r, start)
                 })
             })
             .collect();
@@ -610,7 +644,7 @@ impl ClipVoice {
         } else {
             None
         };
-        Self { readers, tempo, out: VecDeque::new() }
+        Self { clip, readers, read: 0, tempo, out: VecDeque::new() }
     }
 
     /// Exactly `frames` frames of this clip (silence where it has none).
@@ -623,7 +657,7 @@ impl ClipVoice {
             let src = BLOCK.max(frames);
             let mut mix = vec![0f32; src * CHANNELS];
             let mut got = 0;
-            for (k, r) in &mut self.readers {
+            for (k, r, start) in &mut self.readers {
                 // Read even silent lanes, so they stay in step for unmuting.
                 if let Ok(s) = r.read(src) {
                     got = got.max(s.len());
@@ -631,12 +665,16 @@ impl ClipVoice {
                     if gl == 0.0 && gr == 0.0 {
                         continue;
                     }
-                    for (pair, v) in mix.chunks_exact_mut(2).zip(s.chunks_exact(2)) {
-                        pair[0] += v[0] * gl;
-                        pair[1] += v[1] * gr;
+                    let shape = params.shape(self.clip, *k);
+                    let t0 = *start + self.read as f64 / RATE as f64;
+                    for (i, (pair, v)) in mix.chunks_exact_mut(2).zip(s.chunks_exact(2)).enumerate() {
+                        let g = shape.map_or(1.0, |e| e.iter().map(|p| p.at(t0 + i as f64 / RATE as f64)).sum::<f32>());
+                        pair[0] += v[0] * gl * g;
+                        pair[1] += v[1] * gr * g;
                     }
                 }
             }
+            self.read += src as u64;
             mix.truncate(got);
             if got == 0 {
                 break; // all sources finished
@@ -708,7 +746,7 @@ impl TimelineMixer {
             let k = match self.voices.iter().position(|v| v.0 == i) {
                 Some(k) => k,
                 None => {
-                    self.voices.push((i, ClipVoice::open(seg, &self.plan, self.from + a as f64 / RATE as f64)));
+                    self.voices.push((i, ClipVoice::open(i, seg, &self.plan, self.from + a as f64 / RATE as f64)));
                     self.voices.len() - 1
                 }
             };
