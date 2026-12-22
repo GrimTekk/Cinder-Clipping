@@ -90,7 +90,6 @@ pub struct Pipeline {
     yuv: wgpu::RenderPipeline,
     mix: wgpu::RenderPipeline,
     mix_params: wgpu::Buffer,
-    mix_bind: wgpu::BindGroup,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// Stand-in second plane for single-plane (BGRx) frames.
@@ -394,7 +393,8 @@ struct Mix {
 @group(1) @binding(0) var<uniform> params_b: Params;
 @group(1) @binding(1) var plane0_b: texture_2d<f32>;
 @group(1) @binding(2) var plane1_b: texture_2d<f32>;
-@group(2) @binding(0) var<uniform> mixing: Mix;
+// (In the first group: Iced's windows allow two.)
+@group(0) @binding(4) var<uniform> mixing: Mix;
 
 fn inside(p: vec2<f32>) -> bool {
     return all(p >= vec2<f32>(0.0)) && all(p <= vec2<f32>(1.0));
@@ -480,16 +480,14 @@ impl shader::Pipeline for Pipeline {
                 tex_entry(1),
                 tex_entry(2),
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                // The transition being drawn, if any.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
             ],
-        });
-        let mix_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("cinder transition"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                count: None,
-            }],
         });
         let mix_params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cinder transition"),
@@ -497,14 +495,9 @@ impl shader::Pipeline for Pipeline {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let mix_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("cinder transition"),
-            layout: &mix_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: mix_params.as_entire_binding() }],
-        });
         let laid_out = |groups: &[&wgpu::BindGroupLayout]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("cinder video"), bind_group_layouts: groups, push_constant_ranges: &[] });
         let pl = laid_out(&[&layout]);
-        let pl_mix = laid_out(&[&layout, &layout, &mix_layout]);
+        let pl_mix = laid_out(&[&layout, &layout]);
         let make = |fs: &str, pl: &wgpu::PipelineLayout| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("cinder video"),
@@ -552,7 +545,6 @@ impl shader::Pipeline for Pipeline {
             yuv: make("fs_yuv", &pl),
             mix: make("fs_mix", &pl_mix),
             mix_params,
-            mix_bind,
             layout,
             sampler,
             blank: blank_tex.create_view(&Default::default()),
@@ -686,6 +678,7 @@ impl Pipeline {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[0]) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(second) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 4, resource: self.mix_params.as_entire_binding() },
                 ],
             });
             // Replacing the slot drops the old textures right away.
@@ -765,7 +758,6 @@ impl shader::Primitive for Primitive {
             let Some(to) = pipeline.slots.get(&Surface::EditorIncoming) else { return true };
             pass.set_pipeline(&pipeline.mix);
             pass.set_bind_group(1, &to.bind, &[]);
-            pass.set_bind_group(2, &pipeline.mix_bind, &[]);
         } else {
             pass.set_pipeline(match slot.layout {
                 Layout::Bgrx => &pipeline.bgrx,
@@ -775,6 +767,16 @@ impl shader::Primitive for Primitive {
         pass.set_bind_group(0, &slot.bind, &[]);
         pass.draw(0..4, 0..1);
         true
+    }
+}
+
+/// A GPU device with the limits Iced asks for its windows (its compositor):
+/// tests on a roomier one would pass with a shader the app can't load.
+#[cfg(test)]
+pub(crate) fn window_device() -> wgpu::DeviceDescriptor<'static> {
+    wgpu::DeviceDescriptor {
+        required_limits: wgpu::Limits { max_bind_groups: 2, max_non_sampler_bindings: 2048, ..wgpu::Limits::default() },
+        ..Default::default()
     }
 }
 
@@ -820,7 +822,7 @@ mod tests {
             eprintln!("no GPU adapter; skipping");
             return;
         };
-        let (device, queue) = rt.block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let (device, queue) = rt.block_on(adapter.request_device(&window_device())).unwrap();
         let (w, h) = (16u32, 16u32);
 
         // BT.709 limited range: pure red is Y=63, Cb=102, Cr=240.
@@ -942,6 +944,43 @@ mod tests {
         }
     }
 
+    /// Through Iced's own renderer, with the device it makes: what a window
+    /// shows, for a clip alone and in every transition.
+    #[test]
+    fn iced_draws_clips_and_transitions() {
+        use cinder_engine::media::frame::{FrameBuf, Mix};
+        use iced::advanced::renderer::{Headless, Style};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let Some(mut renderer) = rt.block_on(<iced::Renderer as Headless>::new(iced::Font::DEFAULT, iced::Pixels(16.0), Some("wgpu"))) else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        // As decoded: BT.709, limited range.
+        let plain = |y: u8, uv: [u8; 2]| {
+            let planes = vec![FrameBuf::owned(vec![y; 32 * 32]), FrameBuf::owned(uv.repeat(16 * 16))];
+            Arc::new(VideoFrame { id: VideoFrame::next_id(), width: 32, height: 32, layout: Layout::Nv12(Yuv::HD), planes, strides: vec![32, 32], at: 0.0, mix: None })
+        };
+        let (red, blue) = (plain(63, [102, 240]), plain(32, [240, 118]));
+        let close = |got: [u8; 3], want: [u8; 3], what: &str| assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 3), "{what}: {got:?}, not {want:?}");
+        let mut centre = |frame: Arc<VideoFrame>| {
+            let size = iced::Size::new(32.0, 32.0);
+            let view: Element<'_, ()> = surface(Surface::EditorViewer, frame);
+            let mut ui = UserInterface::build(view, size, Cache::new(), &mut renderer);
+            ui.draw(&mut renderer, &iced::Theme::Dark, &Style { text_color: iced::Color::WHITE }, mouse::Cursor::Unavailable);
+            drop(ui);
+            let px = renderer.screenshot(iced::Size::new(32, 32), 1.0, iced::Color::from_rgb8(0, 255, 0));
+            let i = (16 * 32 + 16) * 4;
+            [px[i], px[i + 1], px[i + 2]]
+        };
+        close(centre(red.clone()), [255, 0, 0], "a clip alone");
+        for kind in [TransitionKind::Crossfade, TransitionKind::Black, TransitionKind::Slide, TransitionKind::Wipe, TransitionKind::Zoom] {
+            let mut at = |progress| centre(Arc::new(VideoFrame::mixed(Mix { from: red.clone(), to: blue.clone(), kind, progress }, (32, 32), 0.0)));
+            close(at(0.0), [255, 0, 0], &format!("{kind:?} at its start"));
+            close(at(1.0), [0, 0, 255], &format!("{kind:?} at its end"));
+        }
+    }
+
     /// A frame shown five times smaller than its size: fine detail is
     /// averaged, not picked one texel at a time (which shimmers).
     #[test]
@@ -954,7 +993,7 @@ mod tests {
             eprintln!("no GPU adapter; skipping");
             return;
         };
-        let (device, queue) = rt.block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let (device, queue) = rt.block_on(adapter.request_device(&window_device())).unwrap();
         // One-texel black and white stripes, 80 wide, drawn 16 wide: a single
         // bilinear tap per pixel lands on one stripe and reads 0 or 255.
         let (sw, sh, w, h) = (80u32, 16u32, 16u32, 16u32);

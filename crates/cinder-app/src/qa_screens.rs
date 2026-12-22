@@ -437,12 +437,15 @@ fn qa_screens_recording() {
     for (tab, frames) in [(Tab::Home, false), (Tab::Library, false), (Tab::Audio, true), (Tab::Home, false)] {
         s.send(Message::SelectTab(tab));
         s.send(loud());
-        // Page changes are over.
+        // Page changes are over, and no notification is up (the other tests
+        // here share the Library, and may have caused one).
+        s.app.toasts.clear();
         s.app.now = Instant::now() + Duration::from_secs(5);
         assert_eq!((s.app.is_animating(), s.app.pulses()), (frames, !frames), "{tab:?}");
     }
     s.shoot("recording");
     let full = std::io::Error::from_raw_os_error(28);
+    s.app.toasts.clear();
     s.send(Message::Engine(Event::Error(format!("Could not save the clip: {full}"))));
     assert_eq!(s.app.toasts[0].kind, ToastKind::Error);
     s.shoot("error");

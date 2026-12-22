@@ -28,7 +28,7 @@ fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let adapter = rt.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
     eprintln!("GPU: {}", adapter.get_info().name);
-    rt.block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    rt.block_on(adapter.request_device(&super::window_device())).ok()
 }
 
 fn segments(path: &std::path::Path) -> (Arc<Vec<player::Segment>>, thumbs::MediaInfo) {
@@ -376,7 +376,7 @@ fn qa_shader_cost() {
     if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
         return eprintln!("this GPU has no clock to read");
     }
-    let (device, queue) = rt.block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_features: wgpu::Features::TIMESTAMP_QUERY, ..Default::default() })).unwrap();
+    let (device, queue) = rt.block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_features: wgpu::Features::TIMESTAMP_QUERY, ..super::window_device() })).unwrap();
     println!("GPU: {}", adapter.get_info().name);
     let picture = |w: u32, h: u32| {
         Arc::new(VideoFrame {
