@@ -382,7 +382,12 @@ impl Engine {
         let ram = c.replay_ram_limit_mb as u64 * 1_000_000;
         if c.replay_spill_to_disk {
             // RAM holds the newest footage up to the limit; the rest spills.
-            let dir = Config::cache_dir().join("replay");
+            // Each simulated engine has its own, so that tests stay clear of
+            // each other and of a real Cinder's footage.
+            let dir = Config::cache_dir().join(match self.backend {
+                Backend::Simulated => format!("replay-sim-{}-{:?}", std::process::id(), std::thread::current().id()),
+                _ => "replay".into(),
+            });
             self.ring.set_spill(Some(&dir), c.replay_disk_limit_mb as u64 * 1_000_000);
             self.ring.set_limits(secs * 1_000_000, ram);
         } else {
@@ -869,7 +874,8 @@ impl Engine {
             s.store(true, Ordering::Relaxed);
         }
         if self.config.storage.cleanup.clear_temp_on_exit {
-            let _ = std::fs::remove_dir_all(Config::cache_dir().join("buffer"));
+            // Its own files only: the folder may be shared.
+            self.ring.set_spill(None, 0);
         }
     }
 
@@ -1533,7 +1539,7 @@ impl Engine {
                 let _ = events.send(Event::ScreenshotSaved { path, copied_to_clipboard: copied });
             }
             Err(e) => {
-                let _ = events.send(Event::Error(format!("Could not save screenshot: {e}")));
+                let _ = events.send(Event::Error(format!("Could not save the screenshot: {e}")));
             }
         });
     }

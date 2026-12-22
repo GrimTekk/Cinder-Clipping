@@ -567,13 +567,44 @@ pub fn filmstrip(item: &LibraryItem) -> Option<(u32, u32, Vec<Vec<u8>>)> {
     if let Some(dir) = cache.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(file) = std::fs::File::create(&cache) {
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), 82);
-        if enc.encode_image(&sheet).is_err() {
-            let _ = std::fs::remove_file(&cache);
-        }
+    // In memory first, then in one go under its name: a crash or a full
+    // disk leaves no half of a sheet to be shown later.
+    let mut jpeg = Vec::new();
+    let part = thumb_cache_path(item, THUMB_H).with_extension(format!("{count}.part"));
+    if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 82).encode_image(&sheet).is_ok()
+        && (std::fs::write(&part, &jpeg).is_err() || std::fs::rename(&part, &cache).is_err())
+    {
+        let _ = std::fs::remove_file(&part);
     }
     Some((w, h, stills.into_iter().map(|s| s.rgba).collect()))
+}
+
+/// Once per run, in the background: delete pictures of captures that are
+/// gone, and unfinished copies a crash left among the clips.
+pub fn sweep_leftovers(config: &Config, items: &[LibraryItem]) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let s = &config.storage;
+    // A folder that isn't there may be on a drive that is only unplugged:
+    // its captures will want their pictures again.
+    if !s.clips_dir.is_dir() {
+        return;
+    }
+    ONCE.call_once(|| {
+        let live: std::collections::HashSet<String> =
+            items.iter().filter_map(|i| Some(crate::cache_sweep::key_of(&file_name(&thumb_cache_path(i, THUMB_H)))?.to_string())).collect();
+        let clips = [s.clips_dir.clone(), s.sessions_dir.clone()];
+        std::thread::spawn(move || {
+            const DAY: Duration = Duration::from_secs(24 * 3600);
+            match crate::cache_sweep::sweep(&Config::cache_dir().join("thumbs"), &live, DAY, SystemTime::now()) {
+                Ok(s) if s.files > 0 => tracing::info!("deleted {} pictures of captures that are gone ({})", s.files, human_bytes(s.bytes)),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("could not tidy the picture cache: {e}"),
+            }
+            for dir in clips {
+                cinder_engine::media::share::sweep_unfinished(&dir, DAY);
+            }
+        });
+    });
 }
 
 /// Make a clip's scrubbing stills ahead of time, if not cached yet.

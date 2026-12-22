@@ -564,10 +564,32 @@ fn copy_plan(tl: &Timeline, output: &Path) -> RenderPlan {
 
 /// Run a plan. `progress` gets 0.0 to 1.0. Setting `cancel` stops the render
 /// and removes the partial file.
-pub fn run(plan: &RenderPlan, mut progress: impl FnMut(f32), cancel: &AtomicBool) -> Result<(), String> {
+pub fn run(plan: &RenderPlan, progress: impl FnMut(f32), cancel: &AtomicBool) -> Result<(), String> {
     if let Some(dir) = plan.output.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    // Under another name until it is whole: a half-made export never shows
+    // up in the Library, whatever happens meanwhile.
+    super::share::aside(&plan.output, |part| run_to(plan, part, progress, cancel).map(|()| 0)).map(|_| ())
+}
+
+/// The reason in FFmpeg's log: its last line that says something.
+fn reason(log: &str) -> &str {
+    let said = |l: &&str| !l.trim().is_empty() && !l.trim().starts_with("Conversion failed");
+    let line = log.lines().find(|l| l.contains("No space left")).or_else(|| log.lines().rfind(said)).unwrap_or("ffmpeg stopped");
+    // Without "[out#0/mp4 @ 0x55d0c8a3]" in front.
+    line.rsplit_once("] ").filter(|_| line.starts_with('[')).map_or(line, |(_, l)| l).trim()
+}
+
+/// Make the file at `output`, whose name needn't say its kind.
+fn run_to(plan: &RenderPlan, output: &Path, mut progress: impl FnMut(f32), cancel: &AtomicBool) -> Result<(), String> {
+    let format = match plan.output.extension().and_then(|e| e.to_str()) {
+        Some("mkv") => "matroska",
+        Some("m4a") => "ipod",
+        _ => "mp4",
+    };
+    // (The plan's last argument is the finished file.)
+    let args = plan.args.split_last().map_or(&[][..], |(_, rest)| rest);
     for (path, text) in plan.concat_list.iter().chain(&plan.ass_file) {
         std::fs::write(path, text).map_err(|e| e.to_string())?;
     }
@@ -591,7 +613,9 @@ pub fn run(plan: &RenderPlan, mut progress: impl FnMut(f32), cancel: &AtomicBool
         std::fs::write(path, bytes).map_err(|e| e.to_string())?;
     }
     let mut child = Command::new(ffmpeg_program())
-        .args(&plan.args)
+        .args(args)
+        .args(["-f", format])
+        .arg(output)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -627,13 +651,10 @@ pub fn run(plan: &RenderPlan, mut progress: impl FnMut(f32), cancel: &AtomicBool
     let status = child.wait().map_err(|e| e.to_string())?;
     let log = errors.join().unwrap_or_default();
     if cancelled || cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(&plan.output);
         return Err("Export cancelled".into());
     }
     if !status.success() {
-        let _ = std::fs::remove_file(&plan.output);
-        let last = log.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("ffmpeg stopped");
-        return Err(last.to_string());
+        return Err(reason(&log).to_string());
     }
     Ok(())
 }
@@ -651,6 +672,13 @@ mod tests {
         t.export.fps = Some(60);
         t.export.audio = AudioMode::Tracks;
         t
+    }
+
+    #[test]
+    fn the_log_gives_a_reason() {
+        assert_eq!(reason("[libx264 @ 0x5] warning\n[out#0/mp4 @ 0x55] Error opening output: Permission denied\nConversion failed!\n"), "Error opening output: Permission denied");
+        assert_eq!(reason("[a] No space left on device\n[b] Error closing file\n"), "No space left on device");
+        assert_eq!(reason("\n"), "ffmpeg stopped");
     }
 
     #[test]

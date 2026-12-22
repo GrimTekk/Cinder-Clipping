@@ -294,7 +294,11 @@ pub struct Toast {
 }
 
 impl Toast {
-    pub const LIFETIME: Duration = Duration::from_millis(3500);
+    const LIFETIME: Duration = Duration::from_millis(3500);
+    /// Errors stay long enough to read what to do about them.
+    pub fn lifetime(&self) -> Duration {
+        if self.kind == ToastKind::Error { Self::LIFETIME + Duration::from_millis(45) * (self.body.chars().count().min(200) as u32) } else { Self::LIFETIME }
+    }
 }
 
 /// One audio meter, with meter ballistics so it reads smoothly instead of
@@ -364,6 +368,8 @@ pub enum Message {
     WindowCloseRequested(window::Id),
     WindowClosed(window::Id),
     Frame(Instant),
+    /// Time for the recording dot's next shade.
+    Pulse(Instant),
     /// The window's scale factor (HiDPI), for sizing video surfaces.
     ScaleFactor(f32),
 
@@ -407,6 +413,10 @@ pub enum Message {
     BulkToEditor,
     /// Put back what was last moved to the trash.
     UndoTrash,
+    /// Files moved to the trash, and what went wrong with the others.
+    Trashed(Result<(Vec<library::Trashed>, Vec<String>), String>),
+    /// How many came back from it, and what went wrong with the others.
+    Restored(Result<(usize, Vec<String>), String>),
     DismissUndo,
     /// Modifier keys, so a click knows about Ctrl and Shift.
     Modifiers(iced::keyboard::Modifiers),
@@ -659,6 +669,8 @@ pub struct Cinder {
     pub library_sort: LibrarySort,
     /// What the last trash action moved, for Undo.
     pub last_trashed: Vec<library::Trashed>,
+    /// The "start on login" the desktop has been told.
+    autostart_live: Option<bool>,
     pub mods: iced::keyboard::Modifiers,
     pub meta_draft: library::Meta,
     pub rename_draft: String,
@@ -773,6 +785,7 @@ impl Cinder {
             mark_anchor: None,
             library_sort: LibrarySort::Newest,
             last_trashed: Vec::new(),
+            autostart_live: None,
             mods: Default::default(),
             meta_draft: Default::default(),
             rename_draft: String::new(),
@@ -851,11 +864,12 @@ impl Cinder {
         if self.window.is_none() && kind != ToastKind::Error {
             return;
         }
+        let (title, body) = if kind == ToastKind::Error { crate::advice::explain(title, body) } else { (title.into(), body.into()) };
         self.next_toast += 1;
         let now = Instant::now();
         // Ease in and out the same way, so leaving is as smooth as arriving.
         let visible = Animation::new(false).duration(self.skin.ms(260)).easing(Easing::EaseInOutCubic).go(true, now);
-        self.toasts.push(Toast { id: self.next_toast, kind, title: title.into(), body: body.into(), path, born: now, visible });
+        self.toasts.push(Toast { id: self.next_toast, kind, title, body, path, born: now, visible });
         // Keep at most four on screen.
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
@@ -874,6 +888,7 @@ impl Cinder {
             let items = library::sync(db, &config).map_err(|e| e.to_string())?;
             let report = library::run_cleanup(&config, &items);
             let items = if report.removed.is_empty() { items } else { library::sync(db, &config).map_err(|e| e.to_string())? };
+            library::sweep_leftovers(&config, &items);
             Ok(LibrarySnapshot { items, folders: library::folders(db).map_err(|e| e.to_string())?, looks: library::folder_looks(db).map_err(|e| e.to_string())?, removed: report.removed, cleanup: Some(report.shortfall) })
         })
     }
@@ -1014,25 +1029,28 @@ impl Cinder {
         if paths.is_empty() {
             return Task::none();
         }
-        let mut moved = Vec::new();
-        let mut failed = Vec::new();
-        for p in &paths {
-            match library::move_to_trash(p) {
-                Ok(t) => moved.push(t),
-                Err(e) => failed.push(format!("{}: {e}", library::file_name(p))),
-            }
-        }
         if self.selected.as_ref().is_some_and(|s| paths.contains(s)) {
             self.selected = None;
         }
         self.marked.clear();
-        if !moved.is_empty() {
-            self.last_trashed = moved;
-        }
-        if !failed.is_empty() {
-            self.toast(ToastKind::Error, "Could not move to trash", &failed.join("\n"), None);
-        }
-        self.refresh_library()
+        // Gone from view at once. On another drive than the trash each file
+        // is copied over, which can take a while; any that can't be moved
+        // comes back with the next look at the folders.
+        self.library.retain(|i| !paths.contains(&i.path));
+        Task::perform(
+            blocking(move || {
+                let mut moved = Vec::new();
+                let mut failed = Vec::new();
+                for p in &paths {
+                    match library::move_to_trash(p) {
+                        Ok(t) => moved.push(t),
+                        Err(e) => failed.push(format!("{}: {e}", library::file_name(p))),
+                    }
+                }
+                Ok((moved, failed))
+            }),
+            Message::Trashed,
+        )
     }
 
     pub fn selected_item(&self) -> Option<&LibraryItem> {
@@ -1086,7 +1104,11 @@ impl Cinder {
 
     pub(crate) fn save_config(&mut self) {
         self.sync_keylog();
-        if let Err(e) = crate::autostart::apply(self.config.general.start_on_login) {
+        // (The first time too, in case the program has moved.)
+        let login = self.config.general.start_on_login;
+        if self.autostart_live.replace(login) != Some(login)
+            && let Err(e) = crate::autostart::apply(login)
+        {
             tracing::warn!("autostart: {e}");
         }
         if let Err(e) = self.config.save(&self.config_path) {
@@ -1104,11 +1126,22 @@ impl Cinder {
                 || self.anims.values().any(|d| d.is_animating(now))
                 || !self.toasts.is_empty()
                 || self.lib_drag.as_ref().is_some_and(|d| d.active)
-                || self.meters.iter().chain([&self.mic_meter]).any(|m| !m.idle())
+                || (self.shows_meters() && self.meters.iter().chain([&self.mic_meter]).any(|m| !m.idle()))
                 || (self.tab == Tab::Editor && self.editor.is_playing())
                 || self.booting.is_some()
-                || self.viewer.as_ref().is_some_and(|v| v.busy())
-                || self.status.recording == RecordingState::Recording)
+                || self.viewer.as_ref().is_some_and(|v| v.busy()))
+    }
+
+    /// Whether level meters are on screen. Sound plays most of the time, so
+    /// elsewhere they must not keep the window redrawing.
+    fn shows_meters(&self) -> bool {
+        self.tab == Tab::Audio || self.wizard.is_some()
+    }
+
+    /// Whether the recording dot is pulsing with nothing else moving: it gets
+    /// a few redraws a second of its own, not one per screen refresh.
+    pub(crate) fn pulses(&self) -> bool {
+        self.window.is_some() && self.status.recording == RecordingState::Recording && self.skin.motion > 0.0 && !self.is_animating()
     }
 
     /// Whether the desktop can show its own shortcut settings for Cinder.
@@ -1192,6 +1225,7 @@ impl Cinder {
                     crate::viewer::window_closed(self);
                 }
             }
+            Message::Pulse(now) => self.now = now,
             Message::Frame(now) => {
                 let raw_dt = (now - self.last_frame).as_secs_f64();
                 // Ticks come once per screen refresh; players pace to it.
@@ -1219,7 +1253,7 @@ impl Cinder {
                     }
                 }
                 for t in &mut self.toasts {
-                    if t.visible.value() && now.duration_since(t.born) > Toast::LIFETIME {
+                    if t.visible.value() && now.duration_since(t.born) > t.lifetime() {
                         t.visible.go_mut(false, now);
                     }
                 }
@@ -1601,8 +1635,26 @@ impl Cinder {
                 if items.is_empty() {
                     return Task::none();
                 }
-                let failed: Vec<String> = items.iter().filter_map(|t| library::restore_from_trash(t).err().map(|e| format!("{}: {e}", library::file_name(&t.original)))).collect();
-                let back = items.len() - failed.len();
+                return Task::perform(
+                    blocking(move || {
+                        let failed: Vec<String> = items.iter().filter_map(|t| library::restore_from_trash(t).err().map(|e| format!("{}: {e}", library::file_name(&t.original)))).collect();
+                        Ok((items.len() - failed.len(), failed))
+                    }),
+                    Message::Restored,
+                );
+            }
+            Message::Trashed(res) => {
+                let (moved, failed) = res.unwrap_or_else(|e| (Vec::new(), vec![e]));
+                if !moved.is_empty() {
+                    self.last_trashed = moved;
+                }
+                if !failed.is_empty() {
+                    self.toast(ToastKind::Error, "Could not move to trash", &failed.join("\n"), None);
+                }
+                return self.refresh_library();
+            }
+            Message::Restored(res) => {
+                let (back, failed) = res.unwrap_or_else(|e| (0, vec![e]));
                 if back > 0 {
                     self.toast(ToastKind::Info, "Restored from trash", &format!("{back} item{} put back", if back == 1 { "" } else { "s" }), None);
                 }
@@ -1832,7 +1884,10 @@ impl Cinder {
                 }
                 return self.library_op(move |db| library::set_starred(db, &path, starred).map_err(|e| e.to_string()));
             }
-            Message::Reveal(path) => library::reveal(&path),
+            // The file manager may take a moment to answer.
+            Message::Reveal(path) => {
+                std::thread::spawn(move || library::reveal(&path));
+            }
             Message::OpenInEditor(path) => return crate::editor::update(self, crate::editor::EdMsg::Add(path)),
             Message::Ed(msg) => return crate::editor::update(self, msg),
             Message::FileDropped(path) => {
@@ -2540,6 +2595,10 @@ impl Cinder {
                     m.feed(l);
                 }
                 self.mic_meter.feed(levels.mic_input);
+                // Nothing lets them fall while they are out of sight.
+                if !self.shows_meters() {
+                    self.meters.iter_mut().chain([&mut self.mic_meter]).for_each(|m| *m = Meter::default());
+                }
             }
             Event::Playing(apps) => self.playing = apps,
             Event::ClipSaved { path, duration, bytes, game, buffer_cleared, started } => {
@@ -2600,7 +2659,7 @@ impl Cinder {
                 self.config.capture.portal_restore_token = token;
                 self.save_config();
             }
-            Event::Error(e) => self.toast(ToastKind::Error, "Something went wrong", &e, None),
+            Event::Error(e) => self.toast(ToastKind::Error, crate::advice::VAGUE, &e, None),
         }
         Task::none()
     }
@@ -2664,6 +2723,8 @@ impl Cinder {
         // Frames only while something moves: zero idle cost.
         if self.is_animating() {
             subs.push(window::frames().map(Message::Frame));
+        } else if self.pulses() {
+            subs.push(iced::time::every(Duration::from_millis(100)).map(Message::Pulse));
         }
         Subscription::batch(subs)
     }

@@ -203,6 +203,16 @@ fn cr(x: f32) -> f32 {
     return 2.0 * sin(p) * sin(p * 0.5) / (p * p);
 }
 
+// Two neighbouring texels in one bilinear fetch: how far from the first to
+// read, and their weight together. Where the kernel changes sign between
+// them no point does for both, and the heavier one stands for the pair.
+fn pair(a: f32, b: f32) -> vec2<f32> {
+    if (a * b < 0.0) {
+        return vec2<f32>(select(0.0, 1.0, abs(b) > abs(a)), a + b);
+    }
+    return vec2<f32>(b / select(a + b, 1.0, a + b == 0.0), a + b);
+}
+
 // Shrunk: Catmull-Rom stretched to the output's pixel size, like a video
 // player's downscaler. Every texel under the kernel is reached (taps at most
 // about a texel apart, each a bilinear average), so fine detail like HUD
@@ -216,14 +226,16 @@ fn shrink(t: texture_2d<f32>, uv: vec2<f32>, size: vec2<f32>, foot: vec2<f32>) -
         let p = uv * size - 0.5;
         let lo = vec2<i32>(floor(p - radius)) + 1;
         let hi = vec2<i32>(floor(p + radius));
-        let top = vec2<i32>(size) - 1;
         var sum = vec4<f32>(0.0);
         var total = 0.0;
-        for (var y = lo.y; y <= hi.y; y++) {
-            let wy = cr((f32(y) - p.y) / foot.y);
-            for (var x = lo.x; x <= hi.x; x++) {
-                let w = cr((f32(x) - p.x) / foot.x) * wy;
-                sum += textureLoad(t, clamp(vec2<i32>(x, y), vec2<i32>(0), top), 0) * w;
+        for (var y = lo.y; y <= hi.y; y += 2) {
+            let v = (f32(y) - p.y) / foot.y;
+            let py = pair(cr(v), cr(v + 1.0 / foot.y));
+            for (var x = lo.x; x <= hi.x; x += 2) {
+                let u = (f32(x) - p.x) / foot.x;
+                let px = pair(cr(u), cr(u + 1.0 / foot.x));
+                let w = px.y * py.y;
+                sum += tap(t, (vec2<f32>(f32(x) + px.x, f32(y) + py.x) + 0.5) / size) * w;
                 total += w;
             }
         }

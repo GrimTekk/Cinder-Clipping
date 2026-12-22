@@ -413,3 +413,37 @@ fn qa_screens_transitions() {
     s.send(Message::Ed(EdMsg::Undo));
     assert_eq!(find(&s).len(), 2);
 }
+
+/// While recording with sound playing, only what is on screen may ask for
+/// frames. Also what an error looks like.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_recording() {
+    use crate::app::{Tab, ToastKind};
+    use cinder_engine::Event;
+    library_with_clip();
+    let mut s = Stage::new(Size::new(1440.0, 960.0));
+    s.send(Message::WizardClose);
+    s.app.toasts.clear();
+    let mut status = s.app.status.clone();
+    status.recording = cinder_engine::RecordingState::Recording;
+    s.send(Message::Engine(Event::Status(status)));
+    let loud = || {
+        let mut l = cinder_engine::protocol::TrackLevels::default();
+        l.mic_input.peak = 0.8;
+        l.mic_input.rms = 0.5;
+        Message::Engine(Event::Levels(l))
+    };
+    for (tab, frames) in [(Tab::Home, false), (Tab::Library, false), (Tab::Audio, true), (Tab::Home, false)] {
+        s.send(Message::SelectTab(tab));
+        s.send(loud());
+        // Page changes are over.
+        s.app.now = Instant::now() + Duration::from_secs(5);
+        assert_eq!((s.app.is_animating(), s.app.pulses()), (frames, !frames), "{tab:?}");
+    }
+    s.shoot("recording");
+    let full = std::io::Error::from_raw_os_error(28);
+    s.send(Message::Engine(Event::Error(format!("Could not save the clip: {full}"))));
+    assert_eq!(s.app.toasts[0].kind, ToastKind::Error);
+    s.shoot("error");
+}

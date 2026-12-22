@@ -1409,19 +1409,13 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             let first = e.timeline.clips[0].source.file_name().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("Edit.mkv"));
             let output = library::sibling_path(&app.config.storage.clips_dir.join(first), Some("edit"), ext);
             let a = app.skin.accent;
-            let burn = render::Burn {
-                overlay: app.config.overlay.clone(),
-                accent: ((a.r * 255.0) as u32) << 16 | ((a.g * 255.0) as u32) << 8 | (a.b * 255.0) as u32,
-                titles: crate::titles::for_export(&e.timeline),
+            let accent = ((a.r * 255.0) as u32) << 16 | ((a.g * 255.0) as u32) << 8 | (a.b * 255.0) as u32;
+            let (tl, overlay, to) = (e.timeline.clone(), app.config.overlay.clone(), output.clone());
+            // Off the UI thread: it reads key tracks and looks through fonts.
+            let plan = move || {
+                let burn = render::Burn { overlay, accent, titles: crate::titles::for_export(&tl) };
+                render::plan_with(&tl, &to, Some(&burn))
             };
-            let plan = match render::plan_with(&e.timeline, &output, Some(&burn)) {
-                Ok(p) => p,
-                Err(err) => {
-                    app.toast(ToastKind::Error, "Nothing to export", &err, None);
-                    return Task::none();
-                }
-            };
-            tracing::info!(graph = %plan.graph, "export");
             let cancel = Arc::new(AtomicBool::new(false));
             e.export = Some(ExportJob { progress: 0.0, cancel: cancel.clone(), output });
             run_export(plan, cancel)
@@ -1667,12 +1661,20 @@ fn preview_source(e: &mut EditorState, id: u64, head: bool) -> Task<Message> {
     want_frame(e, t.max(0.0))
 }
 
-fn run_export(plan: render::RenderPlan, cancel: Arc<AtomicBool>) -> Task<Message> {
+fn run_export(plan: impl FnOnce() -> Result<render::RenderPlan, String> + Send + 'static, cancel: Arc<AtomicBool>) -> Task<Message> {
     let (tx, rx) = tokio::sync::mpsc::channel::<Message>(8);
     std::thread::Builder::new()
         .name("cinder-export".into())
         .spawn(move || {
             let mut last = -1.0f32;
+            let plan = match plan() {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.blocking_send(ed(EdMsg::Exported(Err(e))));
+                    return;
+                }
+            };
+            tracing::info!(graph = %plan.graph, "export");
             let res = render::run(
                 &plan,
                 |p| {

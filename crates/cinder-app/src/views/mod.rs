@@ -636,7 +636,7 @@ fn toast<'a>(app: &'a Cinder, t: &'a Toast) -> El<'a> {
     };
     let content = (alpha * 1.15 - 0.15).clamp(0.0, 1.0);
     let fade = move |c: Color| Color { a: c.a * content, ..c };
-    let remaining = 1.0 - (now.duration_since(t.born).as_secs_f32() / Toast::LIFETIME.as_secs_f32()).clamp(0.0, 1.0);
+    let remaining = 1.0 - (now.duration_since(t.born).as_secs_f32() / t.lifetime().as_secs_f32()).clamp(0.0, 1.0);
 
     // Everything in the toast is drawn with the same fading alpha (the
     // ordinary buttons keep their own colours and would linger after the

@@ -362,3 +362,88 @@ fn qa_transition_playback() {
         assert_eq!(*mixed, (at - 1.5).abs() < 0.299 || (at - 3.0).abs() < 0.299 || (*mixed && ((at - 1.5).abs() < 0.301 || (at - 3.0).abs() < 0.301)), "at {at}");
     }
 }
+
+/// What the shader costs the GPU itself, by its own clock: the number to
+/// watch for integrated GPUs, which have a small fraction of a gaming card's
+/// speed. (`draw_ms` includes handing the work over.)
+#[test]
+#[ignore = "measures the GPU"]
+fn qa_shader_cost() {
+    use cinder_engine::media::frame::FrameBuf;
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let Ok(adapter) = rt.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
+    if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        return eprintln!("this GPU has no clock to read");
+    }
+    let (device, queue) = rt.block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_features: wgpu::Features::TIMESTAMP_QUERY, ..Default::default() })).unwrap();
+    println!("GPU: {}", adapter.get_info().name);
+    let picture = |w: u32, h: u32| {
+        Arc::new(VideoFrame {
+            id: VideoFrame::next_id(),
+            width: w,
+            height: h,
+            layout: Layout::Nv12(Yuv::HD),
+            planes: vec![FrameBuf::owned((0..w * h).map(|i| (i * 7 % 219 + 16) as u8).collect()), FrameBuf::owned(vec![128; (w * h / 2) as usize])],
+            strides: vec![w as usize; 2],
+            at: 0.0,
+            mix: None,
+        })
+    };
+    for (name, (sw, sh), (w, h)) in [
+        ("1440p in the popup", (2560, 1440), (1056, 594)),
+        ("1440p at 1080p", (2560, 1440), (1920, 1080)),
+        ("4K in the popup", (3840, 2160), (1056, 594)),
+        ("4K at 1080p", (3840, 2160), (1920, 1080)),
+        ("1080p at 1080p", (1920, 1080), (1920, 1080)),
+    ] {
+        let prim = Primitive { which: Surface::EditorViewer, frame: picture(sw, sh) };
+        let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
+        let bounds = Rectangle { x: 0.0, y: 0.0, width: w as f32, height: h as f32 };
+        prim.prepare(&mut pipeline, &device, &queue, &bounds, &Viewport::with_physical_size(iced::Size::new(w, h), 1.0));
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let clock = device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 2 });
+        let ticks = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut times: Vec<f64> = (0..60)
+            .map(|_| {
+                let mut enc = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                        timestamp_writes: Some(wgpu::RenderPassTimestampWrites { query_set: &clock, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1) }),
+                        ..Default::default()
+                    });
+                    // Eight draws, so that the card's clock settles up.
+                    for _ in 0..8 {
+                        prim.draw(&pipeline, &mut pass);
+                    }
+                }
+                enc.resolve_query_set(&clock, 0..2, &ticks, 0);
+                enc.copy_buffer_to_buffer(&ticks, 0, &read, 0, 16);
+                queue.submit([enc.finish()]);
+                read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                let d = read.slice(..).get_mapped_range();
+                let at = |i: usize| u64::from_le_bytes(d[i * 8..i * 8 + 8].try_into().unwrap());
+                let ms = (at(1) - at(0)) as f64 * queue.get_timestamp_period() as f64 / 1e6 / 8.0;
+                drop(d);
+                read.unmap();
+                ms
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!("{name:20} {:.3} ms", times[times.len() / 2]);
+    }
+}

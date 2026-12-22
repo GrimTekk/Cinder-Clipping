@@ -118,7 +118,7 @@ pub fn make(input: &Path, output: &Path, info: &MediaInfo, max_bytes: u64, audio
 
 /// Let `write` make a file under a temporary name beside `output`, and give
 /// it the real one once complete. Nothing is left if it fails.
-fn aside(output: &Path, write: impl FnOnce(&Path) -> Result<u64, String>) -> Result<u64, String> {
+pub(super) fn aside(output: &Path, write: impl FnOnce(&Path) -> Result<u64, String>) -> Result<u64, String> {
     // Its own name for each copy: a cancelled one may still be stopping.
     static COPIES: AtomicU32 = AtomicU32::new(0);
     let mut part = output.as_os_str().to_owned();
@@ -131,6 +131,31 @@ fn aside(output: &Path, write: impl FnOnce(&Path) -> Result<u64, String>) -> Res
     }
     UNFINISHED.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != &part);
     made
+}
+
+/// Delete unfinished copies and exports a crash left in `dir` (and the
+/// folders right inside it), once untouched for `min_age`. Recordings cut
+/// short (`name.mkv.part`) are not among them: those are repaired.
+pub fn sweep_unfinished(dir: &Path, min_age: std::time::Duration) {
+    fn ours(name: &str) -> bool {
+        let Some((stem, tag)) = name.strip_suffix(".part").and_then(|n| n.rsplit_once('.')) else { return false };
+        let made = [".mp4", ".mkv", ".mov", ".m4a"].iter().any(|e| stem.ends_with(e));
+        made && (tag == "copy" || (!tag.is_empty() && tag.bytes().all(|b| b.is_ascii_digit())))
+    }
+    fn level(dir: &Path, min_age: std::time::Duration, deeper: bool) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() && deeper {
+                level(&entry.path(), min_age, false);
+            }
+            let old = || entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a >= min_age));
+            if kind.is_file() && entry.file_name().to_str().is_some_and(ours) && old() {
+                tracing::info!("deleting an unfinished copy: {}", entry.path().display());
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    level(dir, min_age, true);
 }
 
 /// Copies being made right now.
@@ -417,6 +442,22 @@ mod tests {
     use super::*;
 
     const MB: u64 = 1024 * 1024;
+
+    #[test]
+    fn only_our_unfinished_copies_are_swept() {
+        let dir = std::env::temp_dir().join(format!("cinder-unfinished-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Apex")).unwrap();
+        let gone = ["a (share).mp4.0.part", "b.mp4.copy.part", "Apex/c (edit).mkv.12.part"];
+        let kept = ["a.mkv", "rec.mkv.part", "Apex/rec.mp4.part", "notes.3.part", "v.mp4.old.part", "x.mp4..part"];
+        for f in gone.iter().chain(&kept) {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        sweep_unfinished(&dir, std::time::Duration::from_secs(60));
+        assert!(gone.iter().all(|f| dir.join(f).exists()), "just written: maybe still being made");
+        sweep_unfinished(&dir, std::time::Duration::ZERO);
+        assert!(gone.iter().all(|f| !dir.join(f).exists()) && kept.iter().all(|f| dir.join(f).exists()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn shorter_clips_keep_more_of_the_picture() {

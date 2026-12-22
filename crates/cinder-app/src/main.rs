@@ -1,7 +1,9 @@
 //! Cinder Capture: instant replays, recordings, screenshots and quick edits.
 
+mod advice;
 mod app;
 mod autostart;
+mod cache_sweep;
 mod chat_copy;
 mod doctor;
 mod editor;
