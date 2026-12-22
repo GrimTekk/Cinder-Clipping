@@ -436,14 +436,21 @@ pub fn rename_file(conn: &Connection, path: &Path, new_stem: &str) -> Result<Pat
     if target.exists() {
         return Err("A file with that name already exists.".into());
     }
+    // Noted first and settled last, so the file and its title, tags and
+    // folder only ever move together.
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM media WHERE path = ?1", params![target.to_string_lossy()]).map_err(|e| e.to_string())?;
+    tx.execute("UPDATE media SET path = ?2 WHERE path = ?1", params![path.to_string_lossy(), target.to_string_lossy()]).map_err(|e| e.to_string())?;
     std::fs::rename(path, &target).map_err(|e| e.to_string())?;
+    if let Err(e) = tx.commit() {
+        let _ = std::fs::rename(&target, path);
+        return Err(e.to_string());
+    }
     // Its keystroke overlay keys go with it.
     let keys = cinder_core::overlay::sidecar(path);
     if keys.exists() {
         let _ = std::fs::rename(&keys, cinder_core::overlay::sidecar(&target));
     }
-    conn.execute("UPDATE media SET path = ?2 WHERE path = ?1", params![path.to_string_lossy(), target.to_string_lossy()])
-        .map_err(|e| e.to_string())?;
     Ok(target)
 }
 
@@ -944,6 +951,34 @@ mod tests {
         });
         assert_eq!(std::fs::read_dir(trash.join("files")).unwrap().count(), 160, "every file is there");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rename_keeps_the_notes_or_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("cinder-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = open_db(&dir.join("library.db")).unwrap();
+        let (a, b) = (dir.join("a.mkv"), dir.join("b.mkv"));
+        std::fs::write(&a, "a").unwrap();
+        let add = |p: &Path, title: &str| {
+            db.execute("INSERT INTO media(path, kind, bytes, modified, added, title) VALUES(?1, 'clip', 1, 0, 0, ?2)", params![p.to_string_lossy(), title]).unwrap();
+        };
+        let title = |p: &Path| db.query_row("SELECT title FROM media WHERE path = ?1", params![p.to_string_lossy()], |r| r.get::<_, String>(0)).ok();
+        add(&a, "Mine");
+        // Left over from a file that is no longer there.
+        add(&b, "Old");
+        assert_eq!(rename_file(&db, &a, "b").unwrap(), b);
+        assert!(!a.exists() && b.exists());
+        assert_eq!((title(&a), title(&b)), (None, Some("Mine".into())));
+        // Never over another file.
+        std::fs::write(&a, "another").unwrap();
+        assert!(rename_file(&db, &b, "a").is_err());
+        // The file can't be moved: its notes stay with it.
+        std::fs::remove_file(&a).unwrap();
+        std::fs::remove_file(&b).unwrap();
+        assert!(rename_file(&db, &b, "c").is_err());
+        assert_eq!((title(&b), title(&dir.join("c.mkv"))), (Some("Mine".into()), None));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

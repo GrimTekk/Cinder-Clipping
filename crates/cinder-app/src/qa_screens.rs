@@ -657,6 +657,57 @@ fn qa_screens_settings() {
     }
 }
 
+/// Quick trim over the clip and back, and renames while it is being edited.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_trim_and_rename() {
+    use crate::editor::EdMsg;
+    use crate::viewer::{Pane, ViewMsg};
+    let clip = library_with_clip();
+    let was = std::fs::read(&clip).unwrap();
+    let mut s = Stage::new(Size::new(1280.0, 860.0));
+    s.send(Message::WizardClose);
+    s.send(Message::RefreshLibrary);
+    s.app.toasts.clear();
+    s.send(Message::View(ViewMsg::OpenWith(clip.clone(), Pane::Trim)));
+    s.send(Message::View(ViewMsg::TrimRange(1.0, 3.0)));
+    s.shoot("trim-pane");
+    s.send(Message::View(ViewMsg::TrimSave(true)));
+    assert_ne!(std::fs::read(&clip).unwrap(), was, "trimmed");
+    assert!(s.app.toasts.iter().any(|t| t.undo), "with a way back");
+    s.shoot("trim-replaced");
+    s.send(Message::UndoTrash);
+    assert_eq!(std::fs::read(&clip).unwrap(), was, "the whole clip is back");
+    assert_eq!(std::fs::read_dir(clip.parent().unwrap()).unwrap().count(), 1, "and nothing is left beside it");
+
+    // On the timeline it is not trimmed away under the edit.
+    s.send(Message::View(ViewMsg::Close));
+    s.send(Message::Ed(EdMsg::Add(clip.clone())));
+    s.send(Message::Ed(EdMsg::Seek(2.0)));
+    s.send(Message::Ed(EdMsg::Split));
+    s.send(Message::View(ViewMsg::OpenWith(clip.clone(), Pane::Trim)));
+    s.send(Message::View(ViewMsg::TrimRange(1.0, 3.0)));
+    s.send(Message::View(ViewMsg::TrimSave(true)));
+    assert_eq!(std::fs::read(&clip).unwrap(), was, "refused");
+    s.shoot("trim-refused");
+
+    // A rename goes through to the popup, the edit and its undo steps.
+    s.send(Message::RenameDraft("Renamed".into()));
+    s.send(Message::CommitRename);
+    let new = clip.with_file_name("Renamed").with_extension(clip.extension().unwrap());
+    assert!(new.exists() && !clip.exists());
+    assert_eq!(s.app.viewer.as_ref().unwrap().path, new);
+    assert_eq!(s.app.selected.as_ref(), Some(&new));
+    let on = |s: &Stage| s.app.editor.timeline.clips.iter().map(|c| c.source.clone()).collect::<Vec<_>>();
+    assert_eq!(on(&s), [new.clone(), new.clone()]);
+    s.send(Message::RefreshLibrary);
+    assert_eq!(on(&s).len(), 2, "still on the timeline");
+    s.send(Message::Ed(EdMsg::Undo));
+    assert_eq!(on(&s), [new], "and in its history");
+    s.app.toasts.clear();
+    s.shoot("renamed");
+}
+
 /// Saving an edit: as a new clip in a new folder, then over its clip, and
 /// the original back again.
 #[test]

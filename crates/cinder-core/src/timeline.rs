@@ -595,6 +595,17 @@ impl Timeline {
         serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
     }
 
+    /// A file was renamed: everything made from it follows. Returns whether
+    /// anything was.
+    pub fn rename_source(&mut self, from: &Path, to: &Path) -> bool {
+        let mut any = false;
+        for s in self.clips.iter_mut().map(|c| &mut c.source).chain(self.music.iter_mut().map(|m| &mut m.source)).filter(|s| *s == from) {
+            *s = to.to_path_buf();
+            any = true;
+        }
+        any
+    }
+
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -1342,6 +1353,19 @@ mod tests {
         assert_eq!(b.mix_lanes(), vec![0, 1]);
     }
 
+
+    #[test]
+    fn a_renamed_file_is_followed() {
+        let mut t = Timeline::default();
+        t.add_clip("/v/a.mkv".into(), 10.0, 1920, 1080, 60.0, 1);
+        t.add_clip("/v/b.mkv".into(), 10.0, 1920, 1080, 60.0, 1);
+        t.add_music("/v/a.mkv".into(), 4.0, 1.0);
+        assert!(t.rename_source(Path::new("/v/a.mkv"), Path::new("/v/new.mkv")));
+        assert_eq!(t.clips[0].source, Path::new("/v/new.mkv"));
+        assert_eq!(t.clips[1].source, Path::new("/v/b.mkv"));
+        assert_eq!(t.music[0].source, Path::new("/v/new.mkv"));
+        assert!(!t.rename_source(Path::new("/v/a.mkv"), Path::new("/v/x.mkv")));
+    }
 
     #[test]
     fn texts_move_trim_and_stack() {

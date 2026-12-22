@@ -322,7 +322,7 @@ pub enum ViewMsg {
     /// Keep the range: over the original, or as a new clip.
     TrimSave(bool),
     /// Whether it replaced the original, the original, and the result.
-    TrimDone(bool, PathBuf, Result<PathBuf, String>),
+    TrimDone(PathBuf, Result<(PathBuf, Option<library::Trashed>), String>),
     ShareOpen,
     /// Make the copy: replacing the original, or as a new clip.
     ShareMake(bool),
@@ -362,6 +362,42 @@ fn stream(max_height: u32) -> impl iced::futures::Stream<Item = ViewMsg> + use<>
 }
 
 /// Open the popup on `path`.
+/// Put the trimmed file `made` in the place of `clip`, which goes to the
+/// trash with its overlay keys. If that fails the clip is as it was.
+fn replace_with_trim(clip: &std::path::Path, made: &std::path::Path) -> Result<library::Trashed, String> {
+    use cinder_core::overlay::sidecar;
+    let original = library::replace_file(clip, made).inspect_err(|_| {
+        let _ = std::fs::remove_file(made);
+        let _ = std::fs::remove_file(sidecar(made));
+    })?;
+    if sidecar(made).exists() {
+        let _ = std::fs::rename(sidecar(made), sidecar(clip));
+    }
+    Ok(original)
+}
+
+/// The clip was renamed: the popup goes on with it under its new name.
+pub fn moved(app: &mut Cinder, from: &std::path::Path, to: &std::path::Path) {
+    let Some(v) = app.viewer.as_mut().filter(|v| v.path == from) else { return };
+    v.path = to.to_path_buf();
+    v.tl.rename_source(from, to);
+    if let Some(Share::Ready { path, .. }) = &mut v.share
+        && path == from
+    {
+        *path = to.to_path_buf();
+    }
+}
+
+/// The file being shown is another one now: read it again.
+pub fn reread(app: &mut Cinder) -> Task<Message> {
+    let Some(v) = &app.viewer else { return Task::none() };
+    if let Some(p) = &v.previewer {
+        p.0.send(player::Request::Release);
+    }
+    let path = v.path.clone();
+    open(app, path)
+}
+
 pub fn open(app: &mut Cinder, path: PathBuf) -> Task<Message> {
     let handle = app.viewer.as_mut().and_then(|v| v.previewer.take());
     if let Some(v) = app.viewer.as_mut() {
@@ -621,6 +657,11 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
         }
         ViewMsg::TrimSave(replace) => {
             let Some(v) = app.viewer.as_mut() else { return Task::none() };
+            // The Editor's cuts are places in the file as it is now.
+            if replace && crate::editor::uses(&app.editor.timeline, &v.path) {
+                app.toast(ToastKind::Info, "This clip is open in the Editor", "Trimming it there would move your cuts. Save the trim as a new clip instead.", None);
+                return Task::none();
+            }
             let Some(t) = v.trim.as_mut().filter(|t| !t.busy) else { return Task::none() };
             t.busy = true;
             let (a, b) = (t.a, t.b);
@@ -637,27 +678,35 @@ pub fn update(app: &mut Cinder, m: ViewMsg) -> Task<Message> {
                         let _ = keys.slice(a as f32, b as f32).save(&out);
                     }
                     if replace {
-                        std::fs::rename(&out, &src).map_err(|e| e.to_string())?;
-                        if let Some(k) = cinder_core::overlay::KeyTrack::load(&out) {
-                            let _ = k.save(&src);
-                            let _ = std::fs::remove_file(cinder_core::overlay::sidecar(&out));
-                        }
-                        return Ok(src);
+                        let original = replace_with_trim(&src, &out)?;
+                        return Ok((src, Some(original)));
                     }
-                    Ok(out)
+                    Ok((out, None))
                 }),
-                move |r| msg(ViewMsg::TrimDone(replace, from.clone(), r)),
+                move |r| msg(ViewMsg::TrimDone(from.clone(), r)),
             );
         }
-        ViewMsg::TrimDone(replace, src, res) => {
+        ViewMsg::TrimDone(src, res) => {
             // The popup may have moved on to another clip, or be gone.
             let still_here = app.viewer.as_ref().is_some_and(|v| v.path == src);
             if still_here && let Some(t) = app.viewer.as_mut().and_then(|v| v.trim.as_mut()) {
                 t.busy = false;
             }
             match res {
-                Ok(out) => {
-                    app.toast(ToastKind::Clip, if replace { "Trimmed" } else { "Saved the trimmed clip" }, &library::file_name(&out), Some(out.clone()));
+                Ok((out, original)) => {
+                    let replace = original.is_some();
+                    match original {
+                        // The toast has the Undo that brings the whole clip back.
+                        Some(t) => {
+                            app.editor.replaced_elsewhere(&out);
+                            app.overwritten(t);
+                            // Its open file is the old one.
+                            if let Some(p) = app.viewer.as_ref().and_then(|v| v.previewer.as_ref()) {
+                                p.0.send(player::Request::Release);
+                            }
+                        }
+                        None => app.toast(ToastKind::Clip, "Saved the trimmed clip", &library::file_name(&out), Some(out.clone())),
+                    }
                     let config = app.config.clone();
                     let to = out.clone();
                     let carry = app.library_op_pub(move |db| library::carry_over(db, &config, &src, &to));

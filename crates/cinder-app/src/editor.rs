@@ -532,6 +532,19 @@ impl EditorState {
     fn sync_mix(&self) {
         self.live_mix.set(MixParams::of(&self.timeline));
     }
+    /// The clip at `path`, which isn't on the timeline, was saved over by a
+    /// quick trim. If it is edited before that is undone, the edit keeps the
+    /// trimmed clip (see [`worked_on_since`] and [`original_is_back`]).
+    pub fn replaced_elsewhere(&mut self, path: &Path) {
+        self.assets.remove(path);
+        self.reopened = None;
+        self.overwritten = Some((path.to_path_buf(), Timeline::default()));
+        // Its open file is the old one.
+        if let Some(p) = &self.previewer {
+            p.0.send(player::Request::Release);
+        }
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -2004,7 +2017,24 @@ fn forget_file(e: &mut EditorState, path: &Path) {
     }
 }
 
-fn uses(tl: &Timeline, path: &Path) -> bool {
+/// A file was renamed: the edit, and every step of its history, follows it.
+pub fn moved(e: &mut EditorState, from: &Path, to: &Path) -> Task<Message> {
+    let mut any = false;
+    for tl in e.undo.iter_mut().chain(&mut e.redo).chain(&mut e.before).chain(&mut e.reopened).chain([&mut e.timeline]) {
+        any |= tl.rename_source(from, to);
+    }
+    if let Some(a) = e.assets.remove(from) {
+        e.assets.insert(to.to_path_buf(), a);
+    }
+    if !any {
+        return Task::none();
+    }
+    e.revision += 1;
+    save(&e.timeline);
+    load_assets(e)
+}
+
+pub fn uses(tl: &Timeline, path: &Path) -> bool {
     tl.clips.iter().any(|c| c.source == path) || tl.music.iter().any(|m| m.source == path)
 }
 
@@ -2030,7 +2060,7 @@ pub fn original_is_back(app: &mut Cinder, kept: Option<PathBuf>) -> Task<Message
     e.reopened = None;
     if let Some(kept) = kept {
         for tl in e.undo.iter_mut().chain(&mut e.redo).chain([&mut e.timeline]) {
-            tl.clips.iter_mut().map(|c| &mut c.source).chain(tl.music.iter_mut().map(|m| &mut m.source)).filter(|s| **s == path).for_each(|s| *s = kept.clone());
+            tl.rename_source(&path, &kept);
         }
         e.stop();
         if let Some(a) = e.assets.remove(&path) {

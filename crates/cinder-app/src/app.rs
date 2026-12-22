@@ -449,6 +449,8 @@ pub enum Message {
     SaveMeta,
     RenameDraft(String),
     CommitRename,
+    /// The file was renamed from this, to that.
+    Renamed(PathBuf, Result<PathBuf, String>),
     MoveToFolder(PathBuf, Option<String>),
     /// A capture was pressed: it may become a drag.
     LibDragDown(PathBuf),
@@ -687,6 +689,8 @@ pub struct Cinder {
     pub mods: iced::keyboard::Modifiers,
     pub meta_draft: library::Meta,
     pub rename_draft: String,
+    /// Files being renamed now: missing by their old name for a moment.
+    renames: u32,
     /// The new-folder (or edit-folder) popup's draft.
     pub new_folder: Option<FolderDraft>,
     pub folder_looks: HashMap<String, library::FolderLook>,
@@ -803,6 +807,7 @@ impl Cinder {
             mods: Default::default(),
             meta_draft: Default::default(),
             rename_draft: String::new(),
+            renames: 0,
             new_folder: None,
             folder_looks: HashMap::new(),
             thumbs: HashMap::new(),
@@ -1026,6 +1031,9 @@ impl Cinder {
     /// Clips in the Editor whose file is gone are taken off the timeline
     /// (one step, so Ctrl Z brings them back if the file returns).
     fn drop_missing_from_editor(&mut self) {
+        if self.renames > 0 {
+            return;
+        }
         let tl = &self.editor.timeline;
         if tl.clips.iter().map(|c| &c.source).chain(tl.music.iter().map(|m| &m.source)).all(|p| p.exists()) {
             return;
@@ -1750,7 +1758,8 @@ impl Cinder {
                     self.toast(ToastKind::Error, "Could not restore", &failed.join("\n"), None);
                 } else if edited {
                     let back = crate::editor::original_is_back(self, kept);
-                    return Task::batch([back, self.refresh_library()]);
+                    let shown = crate::viewer::reread(self);
+                    return Task::batch([back, shown, self.refresh_library()]);
                 }
                 return self.refresh_library();
             }
@@ -1778,17 +1787,51 @@ impl Cinder {
                     if new == path {
                         return Task::none();
                     }
+                    if self.editor.export.as_ref().is_some_and(|j| j.output == path) || (self.editor.export.is_some() && crate::editor::uses(&self.editor.timeline, &path)) {
+                        self.toast(ToastKind::Info, "Still saving your edit", "Rename this clip once that is done.", None);
+                        return Task::none();
+                    }
                     let link = match self.links.get(&path) {
                         Some(crate::links::LinkUi::Live(url)) => Some(url.clone()),
                         _ => None,
                     };
                     crate::links::renaming(self, &path, &new);
-                    self.selected = Some(new);
-                    return self.library_op(move |db| {
-                        let done = library::rename_file(db, &path, &stem);
-                        crate::links::renamed(&path, link, &done);
-                        done.map(|_| ())
-                    });
+                    self.renames += 1;
+                    let from = path.clone();
+                    return Task::perform(
+                        blocking(move || {
+                            let done = library::open_db(&library::db_path()).map_err(|e| format!("Could not open the library database: {e}")).and_then(|db| library::rename_file(&db, &path, &stem));
+                            crate::links::renamed(&path, link, &done);
+                            done
+                        }),
+                        move |r| Message::Renamed(from.clone(), r),
+                    );
+                }
+            }
+            Message::Renamed(from, res) => {
+                self.renames = self.renames.saturating_sub(1);
+                match res {
+                    Ok(to) => {
+                        if let Some(i) = self.library.iter_mut().find(|i| i.path == from) {
+                            i.path = to.clone();
+                        }
+                        if self.selected.as_ref() == Some(&from) {
+                            self.selected = Some(to.clone());
+                        }
+                        if self.marked.remove(&from) {
+                            self.marked.insert(to.clone());
+                        }
+                        if let Some(t) = self.thumbs.remove(&from) {
+                            self.thumbs.insert(to.clone(), t);
+                        }
+                        crate::viewer::moved(self, &from, &to);
+                        let edit = crate::editor::moved(&mut self.editor, &from, &to);
+                        return Task::batch([edit, self.refresh_library()]);
+                    }
+                    Err(e) => {
+                        self.toast(ToastKind::Error, "Could not rename", &e, None);
+                        return self.refresh_library();
+                    }
                 }
             }
             Message::LibDragDown(path) => {
