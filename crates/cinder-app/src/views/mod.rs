@@ -825,22 +825,18 @@ pub fn section<'a>(skin: Skin, title: &'a str, content: impl Into<El<'a>>) -> El
 fn section_look(title: &str) -> Option<(Icon, Color, &'static str)> {
     Some(match title {
         "Startup and window" => (Icon::Power, hue::TEAL, "How Cinder starts and what closing the window does."),
-        "When something is saved" => (Icon::Bell, hue::YELLOW, "A sound and a notification, so you know it worked."),
+        "When something is saved" => (Icon::Bell, hue::YELLOW, "So you know it worked."),
         "Updates" => (Icon::Download, hue::BLUE, "New versions, checked now and then."),
-        "Control socket" => (Icon::Zap, hue::PURPLE, "For cinder-ctl and your desktop's own shortcuts."),
         "Replay and recording" => (Icon::History, hue::RED, "What is kept, for how long, and what Save clip saves."),
         "Privacy" => (Icon::Shield, hue::GREEN, "Apps and moments that are never recorded."),
-        "Files" => (Icon::FileOutput, hue::ORANGE, "What kind of files Cinder writes."),
-        "Compatibility" => (Icon::Cpu, hue::TEAL, "For setups where the defaults don't suit."),
-        "Fine-tuning" => (Icon::SlidersHorizontal, hue::PURPLE, "Encoder settings, for when the presets aren't enough."),
+        "Display" => (Icon::SlidersHorizontal, hue::PURPLE, "How big and lively the interface is."),
         "Folders" => (Icon::Folder, hue::BLUE, "Where clips, recordings and screenshots go."),
         "Detection" => (Icon::Gamepad2, hue::GREEN, "Which games Cinder notices, and what it does then."),
-        "Status" => (Icon::Keyboard, hue::YELLOW, "Whether your shortcuts work outside Cinder's window."),
-        "Tray menu" => (Icon::LayoutGrid, hue::TEAL, "Quick actions at the top of the tray menu."),
         "Quality preset" => (Icon::Sparkles, hue::PINK, "Higher quality uses more space and power."),
         "Space used" => (Icon::HardDrive, hue::BLUE, ""),
         "Theme" => (Icon::Palette, hue::PINK, ""),
         "Your games and rules" => (Icon::Gamepad2, hue::GREEN, "What happens when each game starts."),
+        "Global shortcuts" => (Icon::Keyboard, hue::ORANGE, "These work while you play."),
         "Extra clip keys" => (Icon::Scissors, hue::YELLOW, "Keys that save a different length than Save clip."),
         "Audio" => (Icon::AudioLines, hue::GREEN, ""),
         "Game" => (Icon::Gamepad2, hue::GREEN, ""),
@@ -1011,31 +1007,31 @@ pub fn meter<'a>(skin: Skin, label: impl Into<String>, m: &crate::app::Meter, en
     meter::meter(skin, label, m, enabled, None)
 }
 
-/// A collapsible "Advanced" drawer. Content height animates open and closed.
-pub fn drawer<'a>(app: &'a Cinder, which: crate::app::Drawer, title: &'a str, content: impl Into<El<'a>>) -> El<'a> {
+/// The "Advanced" section at the foot of a page: closed to begin with, a
+/// quiet header saying what is inside, and how many of those settings are not
+/// at their defaults, so a changed one is never forgotten about.
+pub fn advanced<'a>(app: &'a Cinder, which: crate::app::Drawer, inside: &'a str, changed: usize, content: impl Into<El<'a>>) -> El<'a> {
     let skin = app.skin;
     let progress = app.drawer_progress(which);
     let open = app.drawer_open(which);
-    let header = pressable(
-        row![
-            icon(Icon::SlidersHorizontal, 16.0, skin.accent),
-            text(title).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)),
-            space::horizontal(),
-            badge(skin, "ADVANCED", skin.accent),
-            icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, 16.0, skin.muted),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .on_press(Message::ToggleDrawer(which))
-    .padding([12.0, 16.0])
-    .width(Length::Fill)
-    .speed(skin.motion)
-    .style(skin.row_i());
+    let mut head = row![
+        icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, 16.0, skin.muted),
+        text("Advanced").size(skin.type_size(Type::Body)).font(skin.weight(Weight::Medium)),
+        container(text(inside).size(skin.type_size(Type::Caption)).style(skin.faint_text()).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    if changed > 0 {
+        head = head.push(badge(skin, &format!("{changed} changed"), skin.accent));
+    }
+    let header = pressable(head).on_press(Message::ToggleDrawer(which)).padding([12.0, skin.sp(2.25)]).width(Length::Fill).speed(skin.motion).style(skin.row_i());
 
-    let mut col = column![header].spacing(0);
+    let mut col = column![header];
     if progress > 0.001 {
-        col = col.push(container(container(content).padding(Padding { top: skin.sp(0.5), bottom: skin.sp(2.0), left: skin.sp(2.0), right: skin.sp(2.0) })).max_height(1600.0 * progress).clip(true));
+        let body = column![divider(skin), content.into()].spacing(skin.sp(2.0));
+        // The limit only animates the opening: fully open, nothing is cut off.
+        let limit = if progress > 0.999 { f32::INFINITY } else { 1600.0 * progress };
+        col = col.push(container(container(body).padding(Padding { top: 0.0, bottom: skin.sp(2.25), left: skin.sp(2.25), right: skin.sp(2.25) })).max_height(limit).clip(true));
     }
     container(col).width(Length::Fill).style(skin.card()).into()
 }

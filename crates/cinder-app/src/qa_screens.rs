@@ -590,3 +590,69 @@ fn qa_screens_overlay() {
     let png = s.out.join("overlay-export.png");
     assert!(std::process::Command::new("ffmpeg").args(["-v", "error", "-y", "-ss", "1.5", "-i"]).arg(&out).args(["-frames:v", "1"]).arg(&png).status().unwrap().success());
 }
+
+/// The Audio page and every Settings tab, "Advanced" closed and open, at the
+/// usual window sizes and once in a very tall window to see all of each.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_settings() {
+    use crate::app::{Drawer, SettingsPage, Tab};
+    use cinder_engine::PlayingApp;
+    let playing = |name: &str, game: Option<&str>| PlayingApp {
+        node: 1,
+        name: name.into(),
+        matcher: name.to_lowercase(),
+        track: game.map(|_| "Game".into()),
+        game: game.map(str::to_string),
+        blocked: false,
+        pid: None,
+        binary: name.to_lowercase(),
+        app_id: String::new(),
+    };
+    for (w, h) in [(1440.0, 960.0), (1280.0, 820.0), (900.0, 640.0), (1280.0, 2900.0), (900.0, 3200.0)] {
+        let mut s = Stage::new(Size::new(w, h));
+        s.send(Message::WizardClose);
+        s.app.toasts.clear();
+        let pages = [
+            ("audio", None, Drawer::Audio),
+            ("general", Some(SettingsPage::General), Drawer::General),
+            ("capture", Some(SettingsPage::Capture), Drawer::Capture),
+            ("hotkeys", Some(SettingsPage::Hotkeys), Drawer::Hotkeys),
+            ("storage", Some(SettingsPage::Storage), Drawer::Storage),
+            ("games", Some(SettingsPage::Games), Drawer::Games),
+            ("appearance", Some(SettingsPage::Appearance), Drawer::Appearance),
+        ];
+        for (name, page, drawer) in pages {
+            match page {
+                Some(p) => {
+                    s.send(Message::SelectTab(Tab::Settings));
+                    s.send(Message::SelectSettings(p));
+                }
+                None => s.send(Message::SelectTab(Tab::Audio)),
+            }
+            let size = format!("{w}x{h}");
+            s.app.toasts.clear();
+            s.shoot(&format!("{name}-{size}"));
+            s.send(Message::ToggleDrawer(drawer));
+            s.app.toasts.clear();
+            s.shoot(&format!("{name}-open-{size}"));
+            s.send(Message::ToggleDrawer(drawer));
+        }
+        // With apps playing, then with tracks of their own and a changed setting.
+        s.app.playing = vec![playing("Discord", None), playing("Spotify", None), playing("Deep Rock Galactic", Some("Deep Rock Galactic"))];
+        s.send(Message::SelectTab(Tab::Audio));
+        let audio = s.app.config.audio.clone();
+        s.app.config.audio.app_tracks.clear();
+        s.app.toasts.clear();
+        s.shoot(&format!("audio-playing-{w}x{h}"));
+        s.app.config.audio.app_tracks_enabled = true;
+        s.app.config.audio.app_tracks = vec!["discord".into()];
+        s.app.config.audio.sync_offset_ms = 40;
+        s.app.config.audio.mic_noise_gate_db = Some(-45.0);
+        s.send(Message::ToggleDrawer(Drawer::Audio));
+        s.app.toasts.clear();
+        s.shoot(&format!("audio-tracks-{w}x{h}"));
+        s.send(Message::ToggleDrawer(Drawer::Audio));
+        s.app.config.audio = audio;
+    }
+}

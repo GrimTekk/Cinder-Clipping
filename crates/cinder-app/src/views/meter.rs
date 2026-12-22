@@ -91,11 +91,17 @@ impl canvas::Program<Message> for Bar {
     }
 }
 
+/// The number beside a bar. A meter that has heard nothing yet is silent,
+/// not at full scale.
+fn shown_db(m: &crate::app::Meter) -> f32 {
+    if m.level <= 0.0 && m.peak <= 0.0 { f32::NEG_INFINITY } else { m.readout_db }
+}
+
 /// A labelled meter row: name, bar, and the level in dB.
 pub fn meter<'a>(skin: Skin, label: impl Into<String>, m: &crate::app::Meter, enabled: bool, threshold_db: Option<f32>) -> El<'a> {
     let threshold = threshold_db.map(|db| ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0));
     let bar = Canvas::new(Bar { skin, level: m.level.clamp(0.0, 1.0), peak: m.peak.clamp(m.level, 1.0), enabled, threshold }).width(Length::Fill).height(10);
-    let db = m.readout_db;
+    let db = shown_db(m);
     let readout = if !enabled {
         "off".to_string()
     } else if !db.is_finite() || db < FLOOR_DB + 0.5 {
@@ -128,7 +134,7 @@ pub fn meter<'a>(skin: Skin, label: impl Into<String>, m: &crate::app::Meter, en
 /// Just the bar and its dB readout, for rows that name the track themselves.
 pub fn compact<'a>(skin: Skin, m: &crate::app::Meter, enabled: bool) -> El<'a> {
     let bar = Canvas::new(Bar { skin, level: m.level.clamp(0.0, 1.0), peak: m.peak.clamp(m.level, 1.0), enabled, threshold: None }).width(Length::Fill).height(8);
-    let db = m.readout_db;
+    let db = shown_db(m);
     let readout = if !enabled {
         "off".to_string()
     } else if !db.is_finite() || db < FLOOR_DB + 0.5 {
