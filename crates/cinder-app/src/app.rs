@@ -414,7 +414,7 @@ pub enum Message {
     /// Put back what was last moved to the trash.
     UndoTrash,
     /// Files moved to the trash, and what went wrong with the others.
-    Trashed(Result<(Vec<library::Trashed>, Vec<String>), String>),
+    Trashed(Vec<PathBuf>, Result<(Vec<library::Trashed>, Vec<String>), String>),
     /// How many came back from it, and what went wrong with the others.
     Restored(Result<(usize, Vec<String>), String>),
     DismissUndo,
@@ -669,6 +669,8 @@ pub struct Cinder {
     pub library_sort: LibrarySort,
     /// What the last trash action moved, for Undo.
     pub last_trashed: Vec<library::Trashed>,
+    /// Files on their way to the trash, kept out of the lists meanwhile.
+    trashing: HashSet<PathBuf>,
     /// The "start on login" the desktop has been told.
     autostart_live: Option<bool>,
     pub mods: iced::keyboard::Modifiers,
@@ -785,6 +787,7 @@ impl Cinder {
             mark_anchor: None,
             library_sort: LibrarySort::Newest,
             last_trashed: Vec::new(),
+            trashing: HashSet::new(),
             autostart_live: None,
             mods: Default::default(),
             meta_draft: Default::default(),
@@ -1037,6 +1040,10 @@ impl Cinder {
         // is copied over, which can take a while; any that can't be moved
         // comes back with the next look at the folders.
         self.library.retain(|i| !paths.contains(&i.path));
+        self.trashing.extend(paths.iter().cloned());
+        // Undo is about these now, once they are there.
+        self.last_trashed.clear();
+        let all = paths.clone();
         Task::perform(
             blocking(move || {
                 let mut moved = Vec::new();
@@ -1049,7 +1056,7 @@ impl Cinder {
                 }
                 Ok((moved, failed))
             }),
-            Message::Trashed,
+            move |res| Message::Trashed(all.clone(), res),
         )
     }
 
@@ -1378,6 +1385,7 @@ impl Cinder {
             Message::LibraryLoaded(res) => match res {
                 Ok(snap) => {
                     self.library = snap.items;
+                    self.library.retain(|i| !self.trashing.contains(&i.path));
                     self.folders = snap.folders;
                     self.folder_looks = snap.looks;
                     if let Some(f) = &self.library_folder
@@ -1643,11 +1651,11 @@ impl Cinder {
                     Message::Restored,
                 );
             }
-            Message::Trashed(res) => {
+            Message::Trashed(all, res) => {
+                self.trashing.retain(|p| !all.contains(p));
                 let (moved, failed) = res.unwrap_or_else(|e| (Vec::new(), vec![e]));
-                if !moved.is_empty() {
-                    self.last_trashed = moved;
-                }
+                // Together with a batch that finished just before.
+                self.last_trashed.extend(moved);
                 if !failed.is_empty() {
                     self.toast(ToastKind::Error, "Could not move to trash", &failed.join("\n"), None);
                 }

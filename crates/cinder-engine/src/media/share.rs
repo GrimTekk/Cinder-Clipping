@@ -122,7 +122,7 @@ pub(super) fn aside(output: &Path, write: impl FnOnce(&Path) -> Result<u64, Stri
     // Its own name for each copy: a cancelled one may still be stopping.
     static COPIES: AtomicU32 = AtomicU32::new(0);
     let mut part = output.as_os_str().to_owned();
-    part.push(format!(".{}.part", COPIES.fetch_add(1, Ordering::Relaxed)));
+    part.push(format!(".cinder-{}.part", COPIES.fetch_add(1, Ordering::Relaxed)));
     let part = PathBuf::from(part);
     UNFINISHED.lock().unwrap_or_else(|e| e.into_inner()).push(part.clone());
     let made = write(&part).and_then(|bytes| std::fs::rename(&part, output).map(|()| bytes).map_err(|e| e.to_string()));
@@ -138,7 +138,7 @@ pub(super) fn aside(output: &Path, write: impl FnOnce(&Path) -> Result<u64, Stri
 /// short (`name.mkv.part`) are not among them: those are repaired.
 pub fn sweep_unfinished(dir: &Path, min_age: std::time::Duration) {
     fn ours(name: &str) -> bool {
-        let Some((stem, tag)) = name.strip_suffix(".part").and_then(|n| n.rsplit_once('.')) else { return false };
+        let Some((stem, tag)) = name.strip_suffix(".part").and_then(|n| n.rsplit_once(".cinder-")) else { return false };
         let made = [".mp4", ".mkv", ".mov", ".m4a"].iter().any(|e| stem.ends_with(e));
         made && (tag == "copy" || (!tag.is_empty() && tag.bytes().all(|b| b.is_ascii_digit())))
     }
@@ -447,8 +447,8 @@ mod tests {
     fn only_our_unfinished_copies_are_swept() {
         let dir = std::env::temp_dir().join(format!("cinder-unfinished-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("Apex")).unwrap();
-        let gone = ["a (share).mp4.0.part", "b.mp4.copy.part", "Apex/c (edit).mkv.12.part"];
-        let kept = ["a.mkv", "rec.mkv.part", "Apex/rec.mp4.part", "notes.3.part", "v.mp4.old.part", "x.mp4..part"];
+        let gone = ["a (share).mp4.cinder-0.part", "b.mp4.cinder-copy.part", "Apex/c (edit).mkv.cinder-12.part"];
+        let kept = ["a.mkv", "rec.mkv.part", "Apex/rec.mp4.part", "notes.cinder-3.part", "v.mp4.cinder-old.part", "x.mp4.cinder-.part", "download.mp4.1.part"];
         for f in gone.iter().chain(&kept) {
             std::fs::write(dir.join(f), "x").unwrap();
         }

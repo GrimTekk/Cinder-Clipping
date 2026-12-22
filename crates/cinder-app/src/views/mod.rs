@@ -525,7 +525,7 @@ fn status_card(app: &Cinder, compact: bool) -> El<'_> {
     let skin = app.skin;
     let s = &app.status;
     let (color, title, detail) = status_line(app);
-    let pulse = if s.recording == RecordingState::Recording { 0.55 + 0.45 * crate::app::pulse(app.now) } else { 1.0 };
+    let pulse = if s.recording == RecordingState::Recording && skin.motion > 0.0 { 0.55 + 0.45 * crate::app::pulse(app.now) } else { 1.0 };
     let dot = status_dot(skin, Color { a: pulse, ..color }, 8.0);
     if compact {
         return container(dot).width(Length::Fill).align_x(Alignment::Center).padding([skin.sp(1.0), 0.0]).into();

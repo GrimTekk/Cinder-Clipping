@@ -345,12 +345,12 @@ pub fn trim(input: &Path, output: &Path, start: f64, end: f64) -> Result<(), Enc
 }
 
 /// Stream-copy into `output`, which appears only once complete. The copy
-/// is written as `output.copy.part`: never `output.part`, which may be the
+/// is written as `output.cinder-copy.part`: never `output.part`, which may be the
 /// very file being read (recovering a recording copies `x.mkv.part` to
 /// `x.mkv`).
 fn copy_range(input: &Path, output: &Path, format: &str, first_audio_only: bool, range: Option<(f64, f64)>) -> Result<(), EncodeError> {
     let mut part = output.as_os_str().to_owned();
-    part.push(".copy.part");
+    part.push(".cinder-copy.part");
     let part = PathBuf::from(part);
     if part == input {
         return Err(EncodeError::Other(format!("{} can't be copied onto itself", input.display())));

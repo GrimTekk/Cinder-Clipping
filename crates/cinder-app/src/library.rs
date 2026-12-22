@@ -697,23 +697,35 @@ fn move_to_trash_in(path: &Path, trash: &Path) -> std::io::Result<Trashed> {
     std::fs::create_dir_all(&files)?;
     std::fs::create_dir_all(&info)?;
     let name = path.file_name().ok_or_else(|| std::io::Error::other("no file name"))?.to_string_lossy().into_owned();
-    let mut target = name.clone();
-    let mut n = 1;
-    while files.join(&target).exists() || info.join(format!("{target}.trashinfo")).exists() {
-        n += 1;
-        target = format!("{n}.{name}");
-    }
     let abs = std::fs::canonicalize(path)?;
     let when = chrono_like_now();
+    // Making the note claims the name, as the trash's rules say: two moves
+    // at once (or another program's) can never land on the same one.
+    let mut target = name.clone();
+    let mut n = 1;
+    let mut note = loop {
+        if !files.join(&target).exists() {
+            match std::fs::File::create_new(info.join(format!("{target}.trashinfo"))) {
+                Ok(f) => break f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        n += 1;
+        target = format!("{n}.{name}");
+    };
     let done = Trashed { original: abs.clone(), file: files.join(&target), info: info.join(format!("{target}.trashinfo")) };
-    std::fs::write(
-        info.join(format!("{target}.trashinfo")),
-        format!("[Trash Info]\nPath={}\nDeletionDate={when}\n", percent_encode(&abs.to_string_lossy())),
-    )?;
+    std::io::Write::write_all(&mut note, format!("[Trash Info]\nPath={}\nDeletionDate={when}\n", percent_encode(&abs.to_string_lossy())).as_bytes())?;
     if std::fs::rename(path, files.join(&target)).is_err() {
         // Different filesystem: fall back to copy + delete.
-        std::fs::copy(path, files.join(&target))?;
-        std::fs::remove_file(path)?;
+        if let Err(e) = std::fs::copy(path, &done.file).and_then(|_| std::fs::remove_file(path)) {
+            // Still where it was: no half of it stays in the trash.
+            if path.exists() {
+                let _ = std::fs::remove_file(&done.file);
+                let _ = std::fs::remove_file(&done.info);
+            }
+            return Err(e);
+        }
     }
     // The file's overlay keys travel with it, and come back with it.
     let keys = cinder_core::overlay::sidecar(path);
@@ -861,6 +873,30 @@ mod tests {
         assert!(!cinder_core::overlay::sidecar(&clip).exists());
         restore_from_trash(&t).unwrap();
         assert!(cinder_core::overlay::sidecar(&clip).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moves_at_once_never_share_a_name_in_the_trash() {
+        let dir = std::env::temp_dir().join(format!("cinder-trash-race-{}", std::process::id()));
+        let trash = dir.join("Trash");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let (dir, trash, start) = (&dir, &trash, &start);
+                s.spawn(move || {
+                    let own = dir.join(t.to_string());
+                    std::fs::create_dir_all(&own).unwrap();
+                    start.wait();
+                    for n in 0..20 {
+                        std::fs::write(own.join("clip.mkv"), format!("{t} {n}")).unwrap();
+                        let done = move_to_trash_in(&own.join("clip.mkv"), trash).unwrap();
+                        assert_eq!(std::fs::read_to_string(&done.file).unwrap(), format!("{t} {n}"));
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(trash.join("files")).unwrap().count(), 160, "every file is there");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

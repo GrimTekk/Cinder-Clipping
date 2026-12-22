@@ -5,12 +5,16 @@
 fn hint(error: &str) -> Option<&'static str> {
     let e = error.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
-    Some(if has(&["no space left", "disk quota", "os error 28", "os error 122"]) {
+    // (First: "could not start ffmpeg: No such file or directory" is not about
+    // the user's files.)
+    Some(if has(&["could not start ffmpeg"]) {
+        "Exports, conversions and copies to share need it."
+    } else if has(&["no space left", "disk quota", "os error 28", "os error 122"]) {
         "The disk is full. Free some space, or pick another folder in Settings › Storage."
     } else if has(&["read-only file system", "os error 30"]) {
         "That drive can only be read. Pick another folder in Settings › Storage."
     } else if has(&["permission denied", "operation not permitted", "os error 13"]) {
-        "Cinder may not write there. Check the folder's permissions, or pick another in Settings › Storage."
+        "Cinder isn't allowed to. If this is about a folder, check its permissions, or pick another in Settings › Storage."
     } else if has(&["no such file or directory", "os error 2)"]) {
         "The file or its folder is gone. Was it moved, or is its drive unplugged?"
     } else if has(&["input/output error", "os error 5)", "stale file handle", "transport endpoint"]) {
@@ -19,8 +23,6 @@ fn hint(error: &str) -> Option<&'static str> {
         "Another copy of Cinder may be running. Close it and try again."
     } else if has(&["database disk image is malformed", "file is not a database"]) {
         "The Library's database is damaged; your clips are safe. To start a new one, without your favourites and folders, quit Cinder and rename library.db in ~/.local/share/cinder."
-    } else if has(&["could not start ffmpeg", "ffmpeg: no such file"]) {
-        "Install your distribution's ffmpeg package, then try again."
     } else if has(&["unknown encoder", "encoder not found"]) {
         "Your ffmpeg can't make this format. Pick another codec, or install a full ffmpeg."
     } else if has(&["invalid data found", "moov atom not found", "end of file"]) {
@@ -74,6 +76,8 @@ mod tests {
         assert!(b.starts_with("a.mkv: No such file or directory\nb.mkv: No such file or directory\nThe file or its folder is gone."), "{b}");
         // Messages already in plain words stay as they are.
         assert_eq!(explain(VAGUE, "The replay buffer is off or still empty."), (VAGUE.into(), "The replay buffer is off or still empty.".into()));
+        let (_, b) = explain("Export failed", &format!("could not start ffmpeg: {gone}. Install the ffmpeg package."));
+        assert_eq!(b, "could not start ffmpeg: No such file or directory. Install the ffmpeg package.\nExports, conversions and copies to share need it.");
         // Not every number is that error.
         assert!(hint("failed (os error 25)").is_none());
     }
