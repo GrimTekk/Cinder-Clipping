@@ -188,12 +188,16 @@ impl SettingsPage {
     }
 }
 
-/// Collapsible "Advanced" sections.
+/// The "Advanced" section of each page that has one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Drawer {
-    Encoder,
-    StorageRules,
+    General,
+    Capture,
     Hotkeys,
+    Storage,
+    Games,
+    Appearance,
+    Audio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
