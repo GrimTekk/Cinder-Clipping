@@ -549,6 +549,27 @@ pub struct Placement<'a> {
     pub speed: f32,
 }
 
+/// The keys of an edit made of `pieces`, timed from its start: kept next to
+/// it, so the overlay can still be added to it later.
+pub fn joined(pieces: &[Placement<'_>]) -> KeyTrack {
+    let mut events = Vec::new();
+    for p in pieces {
+        let to_out = |t: f32| p.at + (t - p.src_in) / p.speed.max(0.01);
+        // Held over the cut: down from its start, and up at its end.
+        let mut down = p.keys.down_at(p.src_in);
+        events.extend(down.iter().map(|&code| KeyEvent { t: p.at, code, down: true }));
+        for e in p.keys.events.iter().filter(|e| e.t > p.src_in && e.t < p.src_out) {
+            down.retain(|c| *c != canonical(e.code));
+            if e.down {
+                down.push(canonical(e.code));
+            }
+            events.push(KeyEvent { t: to_out(e.t), code: canonical(e.code), down: e.down });
+        }
+        events.extend(down.iter().map(|&code| KeyEvent { t: to_out(p.src_out), code, down: false }));
+    }
+    KeyTrack { events }
+}
+
 /// The colour of a key that is up (0xRRGGBB).
 pub const IDLE: u32 = 0x15151A;
 
@@ -715,6 +736,20 @@ mod tests {
         assert!(ass.contains("Ctrl+C"));
         assert_eq!(ass_time(3661.25), "1:01:01.25");
         assert!(ass.contains("\\fade(0,0,255,0,0,2000,2500)"), "the history fades as the preview does");
+    }
+
+    #[test]
+    fn keys_follow_an_edit() {
+        let e = |t, code, down| KeyEvent { t, code, down };
+        let k = KeyTrack { events: vec![e(0.5, 17, true), e(2.0, 17, false), e(3.0, 30, true), e(3.5, 30, false)] };
+        // 1 to 4 s at double speed, then the first second.
+        let all = joined(&[Placement { keys: &k, src_in: 1.0, src_out: 4.0, at: 0.0, speed: 2.0 }, Placement { keys: &k, src_in: 0.0, src_out: 1.0, at: 1.5, speed: 1.0 }]);
+        assert_eq!(all.down_at(0.1), vec![17], "held over the cut");
+        assert!(all.down_at(0.6).is_empty());
+        assert_eq!(all.down_at(1.1), vec![30]);
+        assert!(all.down_at(1.6).is_empty());
+        assert_eq!(all.down_at(2.2), vec![17]);
+        assert!(all.down_at(2.6).is_empty(), "nothing is left down at the end");
     }
 
     const WIDE: f32 = 16.0 / 9.0;

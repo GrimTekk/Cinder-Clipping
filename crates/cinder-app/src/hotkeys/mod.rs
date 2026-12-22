@@ -127,7 +127,7 @@ pub enum HotkeyMsg {
 
 /// The shortcut each action is bound to, from the config. Extra clip keys
 /// come last; two with the same length are one action, so only the first
-/// of them counts.
+/// of them counts. Those turned off are left out.
 pub fn bindings(h: &Hotkeys) -> Vec<(Action, String)> {
     let mut list = vec![
         (Action::SaveClip, h.save_clip.clone()),
@@ -137,7 +137,9 @@ pub fn bindings(h: &Hotkeys) -> Vec<(Action, String)> {
         (Action::ScreenshotRegion, h.screenshot_region.clone()),
         (Action::ToggleMic, h.toggle_mic.clone()),
     ];
-    for k in &h.extra_clips {
+    // Not even registered: a desktop could have its own key for it.
+    list.retain(|(a, _)| h.is_on(*a));
+    for k in h.extra_clips.iter().filter(|k| !k.off) {
         let a = Action::SaveClipFor(k.seconds.max(1));
         if !list.iter().any(|(b, _)| *b == a) {
             list.push((a, k.keys.clone()));
@@ -324,10 +326,10 @@ mod tests {
         use cinder_core::config::ClipKey;
         let h = Hotkeys {
             extra_clips: vec![
-                ClipKey { keys: "Ctrl+F10".into(), seconds: 30 },
-                ClipKey { keys: "Shift+F10".into(), seconds: 15 },
+                ClipKey { keys: "Ctrl+F10".into(), seconds: 30, off: false },
+                ClipKey { keys: "Shift+F10".into(), seconds: 15, off: false },
                 // Same length again: ignored rather than registered twice.
-                ClipKey { keys: "Ctrl+Shift+F10".into(), seconds: 30 },
+                ClipKey { keys: "Ctrl+Shift+F10".into(), seconds: 30, off: false },
             ],
             ..Hotkeys::default()
         };
@@ -337,5 +339,16 @@ mod tests {
         // Portal ids are unique.
         let names: std::collections::BTreeSet<String> = bindings(&h).iter().map(|(a, _)| a.name()).collect();
         assert_eq!(names.len(), bindings(&h).len());
+    }
+
+    #[test]
+    fn a_shortcut_turned_off_does_nothing_and_keeps_its_keys() {
+        let mut h = Hotkeys { extra_clips: vec![cinder_core::config::ClipKey { keys: "Ctrl+F10".into(), seconds: 30, off: true }], ..Hotkeys::default() };
+        h.set_on(Action::ToggleRecording, false);
+        assert_eq!(match_in_window(&h, &Key::Named(Named::F9), Modifiers::ALT), None);
+        assert_eq!(match_in_window(&h, &Key::Named(Named::F10), Modifiers::CTRL), None);
+        assert!(bindings(&h).iter().all(|(a, _)| *a != Action::ToggleRecording && *a != Action::SaveClipFor(30)));
+        h.set_on(Action::ToggleRecording, true);
+        assert_eq!(match_in_window(&h, &Key::Named(Named::F9), Modifiers::ALT), Some(Action::ToggleRecording));
     }
 }

@@ -656,3 +656,99 @@ fn qa_screens_settings() {
         s.app.config.audio = audio;
     }
 }
+
+/// Saving an edit: as a new clip in a new folder, then over its clip, and
+/// the original back again.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_save() {
+    use crate::editor::{EdMsg, Panel};
+    use iced::keyboard::{key::Named, Key, Modifiers};
+    let clip = library_with_clip();
+    // Keys noted with it: W down from 1 to 5 s.
+    let e = |t, down| cinder_core::overlay::KeyEvent { t, code: 17, down };
+    cinder_core::overlay::KeyTrack { events: vec![e(1.0, true), e(5.0, false)] }.save(&clip).unwrap();
+    let was = std::fs::read(&clip).unwrap();
+    let mut s = Stage::new(Size::new(1440.0, 960.0));
+    s.send(Message::WizardClose);
+    s.send(Message::RefreshLibrary);
+    s.send(Message::OpenInEditor(clip.clone()));
+    assert_eq!(s.app.editor.timeline.clips.len(), 1);
+    s.send(Message::Ed(EdMsg::Seek(2.0)));
+    s.key("s", Modifiers::empty());
+    s.send(Message::KeyPressed(Key::Named(Named::Delete), Modifiers::empty()));
+    let kept = s.app.editor.timeline.duration();
+    s.app.toasts.clear();
+    s.send(Message::Ed(EdMsg::Panel(Panel::Export)));
+    s.shoot("save-panel");
+
+    s.key("s", Modifiers::CTRL);
+    s.shoot("save-new");
+    let taken = s.app.editor.save.as_ref().unwrap().name.clone();
+    s.send(Message::Ed(EdMsg::SaveName(crate::library::file_name(&clip).rsplit_once('.').unwrap().0.into())));
+    s.send(Message::Ed(EdMsg::Set(crate::editor::ExportSet::Container(cinder_core::config::Container::Mkv))));
+    assert!(crate::editor::save_problem(&s.app).is_some(), "never over another clip by its name");
+    s.send(Message::Ed(EdMsg::SaveName("Best / moment".into())));
+    s.send(Message::Ed(EdMsg::SaveNewFolder(Some("Highlights".into()))));
+    s.shoot("save-folder");
+    s.send(Message::Ed(EdMsg::Export));
+    assert_ne!(taken, "Best _ moment");
+    let new = clip.with_file_name("Best _ moment.mkv");
+    let item = s.app.library.iter().find(|i| i.path == new).expect("it is in the Library").clone();
+    assert_eq!(item.folder.as_deref(), Some("Highlights"));
+    assert!(s.app.folders.contains(&"Highlights".to_string()));
+    assert_eq!(std::fs::read(&clip).unwrap(), was, "the original is untouched");
+    assert!((cinder_engine::media::thumbs::info(&new).unwrap().duration - kept).abs() < 0.2);
+    assert!(cinder_core::overlay::KeyTrack::load(&new).is_some(), "its keys came along");
+
+    // Over the clip itself, starred and titled.
+    s.send(Message::ToggleStar(clip.clone()));
+    let steps = s.app.editor.timeline.clone();
+    s.send(Message::Ed(EdMsg::SaveOpen));
+    s.send(Message::Ed(EdMsg::SaveOver(true)));
+    s.shoot("save-over");
+    s.send(Message::Ed(EdMsg::Export));
+    assert_ne!(std::fs::read(&clip).unwrap(), was);
+    assert!((cinder_engine::media::thumbs::info(&clip).unwrap().duration - kept).abs() < 0.2);
+    assert!(s.app.library.iter().any(|i| i.path == clip && i.starred), "still a favourite");
+    assert!(s.app.toasts.iter().any(|t| t.undo));
+    let tl = &s.app.editor.timeline;
+    assert_eq!(tl.clips.len(), 1);
+    assert!((tl.duration() - kept).abs() < 0.2, "the Editor goes on from the saved clip");
+    assert!(!s.app.editor.can_undo());
+    assert_eq!(tl.shown_lanes().len(), steps.shown_lanes().len(), "no mix beside its own tracks");
+    let left: Vec<_> = std::fs::read_dir(clip.parent().unwrap()).unwrap().flatten().map(|f| f.file_name()).filter(|n| n.to_string_lossy().starts_with('.')).collect();
+    assert!(left.is_empty(), "{left:?}");
+    s.shoot("save-done");
+
+    s.send(Message::UndoTrash);
+    assert_eq!(std::fs::read(&clip).unwrap(), was, "Undo puts the original back");
+    assert_eq!(s.app.editor.timeline.clips, steps.clips, "and the edit as it was");
+
+    // Two clips joined: nothing to overwrite.
+    s.send(Message::Ed(EdMsg::Add(new)));
+    assert!(crate::editor::over_target(&s.app).is_err());
+}
+
+/// Shortcuts turned off, and what is greyed out with them.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_keys_off() {
+    use crate::app::{SettingsPage, Tab};
+    use cinder_core::ipc::Action;
+    library_with_clip();
+    let mut s = Stage::new(Size::new(1440.0, 960.0));
+    s.send(Message::WizardClose);
+    s.send(Message::RefreshLibrary);
+    for a in [Action::ToggleRecording, Action::ScreenshotRegion, Action::ToggleMic] {
+        s.app.config.hotkeys.set_on(a, false);
+    }
+    s.app.toasts.clear();
+    s.send(Message::SelectSettings(SettingsPage::Hotkeys));
+    s.send(Message::SelectTab(Tab::Settings));
+    s.shoot("off-settings");
+    s.send(Message::SelectTab(Tab::Home));
+    s.shoot("off-home");
+    s.send(Message::SelectTab(Tab::Sessions));
+    s.shoot("off-sessions");
+}

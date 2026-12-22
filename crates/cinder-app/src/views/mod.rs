@@ -80,6 +80,9 @@ pub fn root(app: &Cinder) -> El<'_> {
     if let Some(menu) = menu::layer(app) {
         layers = layers.push(menu);
     }
+    if let Some(s) = editor::save_layer(app) {
+        layers = layers.push(s);
+    }
     if let Some(f) = folder_layer(app) {
         layers = layers.push(f);
     }
@@ -296,7 +299,7 @@ fn key_capture_layer(app: &Cinder) -> Option<El<'_>> {
     let was: El<'_> = if current.trim().is_empty() {
         text("Not set now").size(skin.type_size(Type::Caption)).style(skin.faint_text()).into()
     } else {
-        row![text("Now").size(skin.type_size(Type::Caption)).style(skin.faint_text()), settings::keycaps(skin, &current)].spacing(8).align_y(Alignment::Center).into()
+        row![text("Now").size(skin.type_size(Type::Caption)).style(skin.faint_text()), settings::keycaps(skin, &current, true)].spacing(8).align_y(Alignment::Center).into()
     };
     body = body.push(
         row![
@@ -317,8 +320,14 @@ fn key_capture_layer(app: &Cinder) -> Option<El<'_>> {
 }
 
 /// A shortcut's keys with a button that opens the shortcut popup.
-pub fn shortcut_picker<'a>(skin: Skin, value: &str, target: crate::app::KeyTarget) -> El<'a> {
-    row![settings::keycaps(skin, value), button(skin, Kind::Secondary, Some(Icon::Keyboard), "Change", Some(Message::KeyCaptureOpen(target)), Size::Sm)]
+pub fn shortcut_picker<'a>(app: &Cinder, target: crate::app::KeyTarget) -> El<'a> {
+    let skin = app.skin;
+    let on = target.is_on(&app.config);
+    row![
+        settings::keycaps(skin, &target.get(&app.config), on),
+        button(skin, Kind::Secondary, Some(Icon::Keyboard), "Change", on.then_some(Message::KeyCaptureOpen(target)), Size::Sm),
+        switch(skin, on, move |v| crate::app::edit(move |c| target.set_on(c, v))),
+    ]
         .spacing(10)
         .align_y(Alignment::Center)
         .into()
@@ -425,9 +434,11 @@ fn sidebar(app: &Cinder) -> El<'_> {
 
     let nav_item = |tab: Tab| -> El<'_> {
         let selected = app.tab == tab;
-        let color = if selected { skin.text } else { skin.muted };
+        // Nothing new can land there: greyed, but what is there still opens.
+        let on = crate::app::tab_on(&app.config, tab);
+        let color = if !on { skin.faint() } else if selected { skin.text } else { skin.muted };
         // Each page keeps its own colour; the label says which is open.
-        let tint = if selected { tab.hue() } else { Color { a: 0.8, ..tab.hue() } };
+        let tint = if !on { skin.faint() } else if selected { tab.hue() } else { Color { a: 0.8, ..tab.hue() } };
         let content: El<'_> = if compact {
             container(icon(tab.icon(), 18.0, tint)).width(Length::Fill).align_x(Alignment::Center).into()
         } else {
@@ -926,6 +937,12 @@ pub fn divider<'a>(skin: Skin) -> El<'a> {
 pub fn switch<'a>(skin: Skin, value: bool, on: impl Fn(bool) -> Message + 'a) -> El<'a> {
     let off = if skin.dark { mix(skin.raised, skin.text, 0.12) } else { mix(skin.raised, skin.text, 0.18) };
     anim_switch(value, skin.accent, off, Color::WHITE).on_toggle(on).speed(skin.motion).into()
+}
+
+/// A switch that can't be turned on now.
+pub fn switch_off<'a>(skin: Skin) -> El<'a> {
+    let track = mix(skin.raised, skin.text, 0.06);
+    anim_switch(false, skin.accent, track, skin.faint()).speed(skin.motion).into()
 }
 
 /// A segmented control with a sliding selection pill.

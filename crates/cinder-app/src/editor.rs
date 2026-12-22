@@ -64,7 +64,29 @@ pub enum Panel {
 pub struct ExportJob {
     pub progress: f32,
     pub cancel: Arc<AtomicBool>,
+    /// The file it becomes.
     pub output: PathBuf,
+    /// It takes the place of the clip being edited.
+    pub over: bool,
+}
+
+/// The Save popup: where the edit goes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SaveDraft {
+    /// Over the clip being edited, rather than as a new one.
+    pub over: bool,
+    pub name: String,
+    pub folder: Option<String>,
+    /// The name of a folder being made for it.
+    pub new_folder: Option<String>,
+}
+
+/// What finished: the file, and the original if the edit took its place.
+#[derive(Debug, Clone)]
+pub struct Saved {
+    pub path: PathBuf,
+    pub original: Option<library::Trashed>,
+    pub folder: Option<String>,
 }
 
 /// The previewer thread, shared with the UI as a cheap handle.
@@ -197,6 +219,9 @@ pub struct EditorState {
     pub assets: HashMap<PathBuf, SourceAssets>,
     assets_pending: HashSet<PathBuf>,
     pub export: Option<ExportJob>,
+    pub save: Option<SaveDraft>,
+    /// The edit last saved over its clip, for when the original comes back.
+    overwritten: Option<(PathBuf, Timeline)>,
     pub add_open: bool,
 }
 
@@ -239,6 +264,8 @@ impl Default for EditorState {
             assets: HashMap::new(),
             assets_pending: HashSet::new(),
             export: None,
+            save: None,
+            overwritten: None,
             add_open: false,
         }
     }
@@ -717,9 +744,17 @@ pub enum EdMsg {
 
     Preset(ExportPreset),
     Set(ExportSet),
+    /// The Save popup: open, change, close.
+    SaveOpen,
+    SaveOver(bool),
+    SaveName(String),
+    SaveFolder(Option<String>),
+    SaveNewFolder(Option<String>),
+    SaveClose,
+    /// Save as the popup says.
     Export,
     ExportProgress(f32),
-    Exported(Result<PathBuf, String>),
+    Exported(Result<Saved, String>),
     CancelExport,
 }
 
@@ -858,6 +893,10 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         let _ = update(app, EdMsg::LaneRenameDone);
     }
     let e = &mut app.editor;
+    // The clip being saved over is about to change: edits wait for it.
+    if e.export.as_ref().is_some_and(|j| j.over) && (edits(&msg) || drags(&msg) || slides(&msg).is_some() || matches!(msg, EdMsg::Undo | EdMsg::Redo | EdMsg::Picked(_) | EdMsg::Add(_))) {
+        return Task::none();
+    }
     let slide = slides(&msg);
     if let Some(s) = slide {
         let now = Instant::now();
@@ -895,7 +934,12 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             Task::none()
         }
         EdMsg::Probed(path, Ok(info)) => {
-            e.checkpoint();
+            // Opened again after being saved over: the start of an edit,
+            // not a step in one.
+            let again = e.timeline.is_empty() && e.overwritten.as_ref().is_some_and(|(p, _)| *p == path);
+            if !again {
+                e.checkpoint();
+            }
             if info.width > 0 {
                 let id = e.timeline.add_clip(path.clone(), info.duration, info.width, info.height, info.fps, info.audio_tracks);
                 // Lanes are named after the file's tracks (Game, Mic, Discord…).
@@ -1042,10 +1086,8 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
 
         EdMsg::Select(id) => {
             e.select_only(id);
-            if id.is_some() {
-                if e.panel == Panel::Export {
-                    e.panel = Panel::Clip;
-                }
+            if id.is_some() && e.panel == Panel::Export {
+                e.panel = Panel::Clip;
             }
             Task::none()
         }
@@ -1185,10 +1227,8 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         }
         EdMsg::Split => {
             e.stop();
-            match e.timeline.split_at(e.playhead) {
-                Some(id) => e.select_only(Some(id)),
-                None => {
-                }
+            if let Some(id) = e.timeline.split_at(e.playhead) {
+                e.select_only(Some(id));
             }
             Task::none()
         }
@@ -1220,8 +1260,7 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             Task::none()
         }
         EdMsg::MoveClip(id, index) => {
-            if !e.timeline.move_to(id, index) {
-            }
+            e.timeline.move_to(id, index);
             e.select_only(Some(id));
             want_frame(e, e.playhead)
         }
@@ -1517,26 +1556,90 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             }
             Task::none()
         }
-        EdMsg::Export => {
+        EdMsg::SaveOpen => {
             if e.export.is_some() || e.timeline.clips.is_empty() {
                 return Task::none();
             }
             e.stop();
-            let ext = render::extension(&e.timeline);
-            // Edits are clips: they go to the Clips folder, named after the first clip.
-            let first = e.timeline.clips[0].source.file_name().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("Edit.mkv"));
-            let output = library::sibling_path(&app.config.storage.clips_dir.join(first), Some("edit"), ext);
+            let source = e.timeline.clips[0].source.clone();
+            let item = app.library.iter().find(|i| i.path == source);
+            let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Edit".into());
+            let base = library::sibling_path(&app.config.storage.clips_dir.join(format!("{stem}.x")), Some("edit"), render::extension(&e.timeline));
+            let name = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(stem);
+            e.save = Some(SaveDraft { over: false, name, folder: item.and_then(|i| i.folder.clone()), new_folder: None });
+            app.kick(crate::app::Anim::Modal, 200);
+            iced::widget::operation::focus(iced::widget::Id::new("save-name"))
+        }
+        EdMsg::SaveOver(over) => {
+            let can = over_target(app).is_ok();
+            if let Some(d) = &mut app.editor.save {
+                d.over = over && can;
+            }
+            Task::none()
+        }
+        EdMsg::SaveName(v) => {
+            if let Some(d) = &mut e.save {
+                d.name = v.chars().take(120).collect();
+            }
+            Task::none()
+        }
+        EdMsg::SaveFolder(f) => {
+            if let Some(d) = &mut e.save {
+                d.folder = f;
+                d.new_folder = None;
+            }
+            Task::none()
+        }
+        EdMsg::SaveNewFolder(f) => {
+            let mut opened = false;
+            if let Some(d) = &mut e.save {
+                opened = d.new_folder.is_none() && f.is_some();
+                d.new_folder = f.map(|n| n.chars().take(60).collect());
+            }
+            if opened { iced::widget::operation::focus(iced::widget::Id::new("save-folder")) } else { Task::none() }
+        }
+        EdMsg::SaveClose => {
+            e.save = None;
+            Task::none()
+        }
+        EdMsg::Export => {
+            if e.export.is_some() || e.timeline.clips.is_empty() || save_problem(app).is_some() {
+                return Task::none();
+            }
+            let over = over_target(app).ok();
+            let e = &mut app.editor;
+            let Some(d) = e.save.take() else { return Task::none() };
+            e.stop();
+            let mut tl = e.timeline.clone();
+            let over = over.filter(|_| d.over);
+            // Saved over a clip, it stays the same kind of file.
+            if let Some(p) = &over {
+                tl.export.container = if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mkv")) { Container::Mkv } else { Container::Mp4 };
+            }
+            let output = over.clone().unwrap_or_else(|| new_clip_path(&app.config, &d.name, &tl));
+            // Made aside, so the original is untouched until all of it is there.
+            let made = match &over {
+                Some(p) => p.with_file_name(format!(".cinder-save-{}.{}", std::process::id(), render::extension(&tl))),
+                None => output.clone(),
+            };
             let a = app.skin.accent;
             let accent = ((a.r * 255.0) as u32) << 16 | ((a.g * 255.0) as u32) << 8 | (a.b * 255.0) as u32;
-            let (tl, overlay, to) = (e.timeline.clone(), app.config.overlay.clone(), output.clone());
+            let overlay = app.config.overlay.clone();
+            // Of the first clip: an edit is still of that game.
+            let game = app.library.iter().find(|i| i.path == tl.clips[0].source).map(|i| i.game.clone()).unwrap_or_default();
+            let new_folder = d.new_folder.as_ref().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+            // One that is there already, whatever its capitals, is that one.
+            let folder = new_folder.map(|n| app.folders.iter().find(|f| f.eq_ignore_ascii_case(&n)).cloned().unwrap_or(n)).or(d.folder);
+            let config = app.config.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            e.export = Some(ExportJob { progress: 0.0, cancel: cancel.clone(), output: output.clone(), over: over.is_some() });
+            let (keep, to) = (tl.clone(), made.clone());
             // Off the UI thread: it reads key tracks and looks through fonts.
             let plan = move || {
                 let burn = render::Burn { overlay, accent, titles: crate::titles::for_export(&tl) };
                 render::plan_with(&tl, &to, Some(&burn))
             };
-            let cancel = Arc::new(AtomicBool::new(false));
-            e.export = Some(ExportJob { progress: 0.0, cancel: cancel.clone(), output });
-            run_export(plan, cancel)
+            run_export(plan, cancel, move || finish_save(&config, &keep, &made, &output, over.is_some(), folder, game))
         }
         EdMsg::ExportProgress(p) => {
             if let Some(job) = &mut e.export {
@@ -1547,12 +1650,25 @@ fn apply(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         EdMsg::Exported(res) => {
             e.export = None;
             match res {
-                Ok(out) => {
-                    app.toast(ToastKind::Clip, "Edit exported", &library::file_name(&out), Some(out));
+                Ok(Saved { path, original: None, folder }) => {
+                    let place = folder.map(|f| format!(" in {f}")).unwrap_or_default();
+                    app.toast(ToastKind::Clip, "Saved as a new clip", &format!("{}{place}", library::file_name(&path)), Some(path));
                     return app.refresh_library();
                 }
-                Err(err) if err.contains("cancel") => app.toast(ToastKind::Info, "Export cancelled", "Nothing was saved.", None),
-                Err(err) => app.toast(ToastKind::Error, "Export failed", &err, None),
+                // The edit is the clip now: go on from what was saved. The
+                // old steps were about the original, which is in the trash.
+                Ok(Saved { path, original: Some(original), .. }) => {
+                    let mut fresh = Timeline::default();
+                    fresh.export = e.timeline.export.clone();
+                    // Burned in once is enough.
+                    fresh.export.keys = false;
+                    e.overwritten = Some((path.clone(), std::mem::replace(&mut e.timeline, fresh)));
+                    forget_file(e, &path);
+                    app.overwritten(original);
+                    return Task::batch([probe(path), app.refresh_library()]);
+                }
+                Err(err) if err.contains("cancel") => app.toast(ToastKind::Info, "Saving cancelled", "Nothing was changed.", None),
+                Err(err) => app.toast(ToastKind::Error, "Could not save the edit", &err, None),
             }
             Task::none()
         }
@@ -1771,6 +1887,131 @@ fn previewer_stream(max_height: u32) -> impl iced::futures::Stream<Item = EdMsg>
     })
 }
 
+/// The clip an edit can be saved over: the only one it is made of, if it is
+/// in the Library. Otherwise, why not.
+pub fn over_target(app: &Cinder) -> Result<PathBuf, &'static str> {
+    let tl = &app.editor.timeline;
+    let first = tl.clips.first().map(|c| &c.source).ok_or("There is no clip to overwrite.")?;
+    if tl.clips.iter().any(|c| c.source != *first) {
+        return Err("This edit joins several clips, so there isn't one to overwrite.");
+    }
+    if tl.export.preset == ExportPreset::AudioOnly {
+        return Err("Only the sound is being saved. Pick another preset to overwrite the clip.");
+    }
+    if !first.extension().and_then(|x| x.to_str()).is_some_and(|x| ["mkv", "mp4", "mov"].contains(&x.to_ascii_lowercase().as_str())) {
+        return Err("Cinder can't write this kind of file. Save a new clip instead.");
+    }
+    if !app.library.iter().any(|i| i.path == *first) {
+        return Err("This file isn't in your Library, so Cinder won't replace it.");
+    }
+    Ok(first.clone())
+}
+
+fn new_clip_path(config: &Config, name: &str, tl: &Timeline) -> PathBuf {
+    config.storage.clips_dir.join(format!("{}.{}", cinder_core::template::sanitize(name.trim()), render::extension(tl)))
+}
+
+/// What keeps the Save popup from saving, if anything does.
+pub fn save_problem(app: &Cinder) -> Option<&'static str> {
+    let d = app.editor.save.as_ref()?;
+    if d.over {
+        return over_target(app).err();
+    }
+    if cinder_core::template::sanitize(d.name.trim()).is_empty() {
+        return Some("Give it a name.");
+    }
+    if new_clip_path(&app.config, &d.name, &app.editor.timeline).exists() {
+        return Some("A clip with this name already exists.");
+    }
+    None
+}
+
+/// The edit is made: put it where it belongs, with its keys, game and folder.
+fn finish_save(config: &Config, tl: &Timeline, made: &Path, output: &Path, over: bool, folder: Option<String>, game: String) -> Result<Saved, String> {
+    use cinder_core::overlay::{joined, KeyTrack, Placement};
+    // Read before the original moves away. Burned in, they aren't needed.
+    let tracks: Vec<Option<KeyTrack>> = if tl.export.keys { Vec::new() } else { tl.clips.iter().map(|c| KeyTrack::load(&c.source)).collect() };
+    let mut db = library::open_db(&library::db_path()).map_err(|e| e.to_string());
+    let item = db.as_ref().ok().and_then(|db| library::items(db).ok()).and_then(|all| all.into_iter().find(|i| i.path == output));
+    let original = if over {
+        match library::replace_file(output, made) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                let _ = std::fs::remove_file(made);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    let mut at = 0.0;
+    let mut pieces = Vec::new();
+    for (c, k) in tl.clips.iter().zip(&tracks) {
+        if let Some(keys) = k {
+            pieces.push(Placement { keys, src_in: c.in_s as f32, src_out: c.out_s as f32, at: at as f32, speed: c.speed as f32 });
+        }
+        at += c.duration();
+    }
+    if !pieces.is_empty() {
+        let _ = joined(&pieces).save(output);
+    }
+    // The file is saved whatever the Library's notes say.
+    if let Ok(db) = &mut db {
+        let noted = (|| -> rusqlite::Result<()> {
+            library::sync(db, config)?;
+            match &item {
+                Some(i) if over => {
+                    library::set_meta(db, output, &library::Meta::of(i))?;
+                    library::set_starred(db, output, i.starred)?;
+                }
+                _ => library::set_game_if_empty(db, output, &game)?,
+            }
+            let folder = if over { item.as_ref().and_then(|i| i.folder.as_deref()) } else { folder.as_deref() };
+            if let Some(f) = folder {
+                library::add_folder(db, f)?;
+                library::set_folder(db, output, Some(f))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = noted {
+            tracing::warn!("the saved edit's details: {e}");
+        }
+    }
+    Ok(Saved { path: output.to_path_buf(), original, folder: folder.filter(|_| !over) })
+}
+
+/// The file at `path` is another one now: nothing about the old one is kept.
+fn forget_file(e: &mut EditorState, path: &Path) {
+    e.stop();
+    e.undo.clear();
+    e.redo.clear();
+    e.select_only(None);
+    e.playhead = 0.0;
+    e.frame = None;
+    e.assets.remove(path);
+    e.assets_pending.remove(path);
+    e.revision += 1;
+    // Its open file is the old one.
+    if let Some(p) = &e.previewer {
+        p.0.send(player::Request::Release);
+    }
+}
+
+/// The clip an edit was saved over came back from the trash: so does the
+/// edit, as it was before it was saved.
+pub fn original_is_back(app: &mut Cinder) -> Task<Message> {
+    let e = &mut app.editor;
+    let Some((path, _)) = &e.overwritten else { return Task::none() };
+    let path = path.clone();
+    let only_it = e.timeline.clips.iter().all(|c| c.source == path);
+    let Some((_, before)) = e.overwritten.take().filter(|_| only_it) else { return Task::none() };
+    forget_file(e, &path);
+    e.timeline = before;
+    save(&e.timeline);
+    e.sync_mix();
+    Task::batch([load_assets(e), want_frame(e, 0.0)])
+}
+
 /// While trimming, show the frame at the edge being moved.
 fn preview_source(e: &mut EditorState, id: u64, head: bool) -> Task<Message> {
     let Some(i) = e.timeline.index_of(id) else { return Task::none() };
@@ -1779,7 +2020,7 @@ fn preview_source(e: &mut EditorState, id: u64, head: bool) -> Task<Message> {
     want_frame(e, t.max(0.0))
 }
 
-fn run_export(plan: impl FnOnce() -> Result<render::RenderPlan, String> + Send + 'static, cancel: Arc<AtomicBool>) -> Task<Message> {
+fn run_export(plan: impl FnOnce() -> Result<render::RenderPlan, String> + Send + 'static, cancel: Arc<AtomicBool>, finish: impl FnOnce() -> Result<Saved, String> + Send + 'static) -> Task<Message> {
     let (tx, rx) = tokio::sync::mpsc::channel::<Message>(8);
     std::thread::Builder::new()
         .name("cinder-export".into())
@@ -1804,7 +2045,7 @@ fn run_export(plan: impl FnOnce() -> Result<render::RenderPlan, String> + Send +
                 },
                 &cancel,
             );
-            let _ = tx.blocking_send(ed(EdMsg::Exported(res.map(|_| plan.output.clone()))));
+            let _ = tx.blocking_send(ed(EdMsg::Exported(res.and_then(|()| finish()))));
         })
         .expect("spawn export thread");
     Task::run(receiver_stream(rx), |m| m)

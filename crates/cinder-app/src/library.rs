@@ -662,11 +662,27 @@ pub struct Trashed {
     pub original: PathBuf,
     pub file: PathBuf,
     pub info: PathBuf,
+    /// An edit was saved over it: putting it back trashes that edit.
+    pub replaced: bool,
+}
+
+/// Put `new` in the place of `path`, which goes to the trash.
+pub fn replace_file(path: &Path, new: &Path) -> Result<Trashed, String> {
+    let mut t = move_to_trash(path).map_err(|e| format!("The original could not be moved to the trash, so it was left alone: {e}"))?;
+    if let Err(e) = std::fs::rename(new, path) {
+        let _ = restore_from_trash(&t);
+        return Err(format!("The edit could not take its place, so the original is back: {e}"));
+    }
+    t.replaced = true;
+    Ok(t)
 }
 
 /// Put a trashed file back where it was. Fails rather than overwrite a new
-/// file of the same name.
+/// file of the same name, unless that is the edit that replaced it.
 pub fn restore_from_trash(t: &Trashed) -> std::io::Result<()> {
+    if t.replaced && t.original.exists() {
+        move_to_trash(&t.original)?;
+    }
     if t.original.exists() {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} exists again", t.original.display())));
     }
@@ -714,7 +730,7 @@ fn move_to_trash_in(path: &Path, trash: &Path) -> std::io::Result<Trashed> {
         n += 1;
         target = format!("{n}.{name}");
     };
-    let done = Trashed { original: abs.clone(), file: files.join(&target), info: info.join(format!("{target}.trashinfo")) };
+    let done = Trashed { original: abs.clone(), file: files.join(&target), info: info.join(format!("{target}.trashinfo")), replaced: false };
     std::io::Write::write_all(&mut note, format!("[Trash Info]\nPath={}\nDeletionDate={when}\n", percent_encode(&abs.to_string_lossy())).as_bytes())?;
     if std::fs::rename(path, files.join(&target)).is_err() {
         // Different filesystem: fall back to copy + delete.

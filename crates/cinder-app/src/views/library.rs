@@ -79,6 +79,15 @@ pub fn view(app: &Cinder) -> El<'_> {
 
     let mut body = Row::new().spacing(skin.sp(2.5)).height(Length::Fill);
     let mut main = Column::new().spacing(skin.sp(1.5)).width(Length::Fill).height(Length::Fill);
+    if app.library_folder.is_none() && !crate::app::tab_on(&app.config, app.tab) {
+        let what = if app.tab == crate::app::Tab::Sessions { "Recording is turned off, so nothing new lands here." } else { "Screenshots are turned off, so nothing new lands here." };
+        let line = row![
+            icon(Icon::Keyboard, 16.0, skin.muted),
+            text(what).size(skin.type_size(Type::Label)).style(skin.muted_text()).width(Length::Fill),
+            button(skin, Kind::Secondary, None, "Hotkey settings", Some(Message::OpenHotkeySettings), Size::Sm),
+        ];
+        main = main.push(container(line.spacing(10).align_y(Alignment::Center)).padding([8.0, 14.0]).style(skin.well()));
+    }
     if !app.marked.is_empty() {
         main = main.push(bulk_bar(app));
     }

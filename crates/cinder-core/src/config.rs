@@ -3,6 +3,7 @@
 
 use crate::brand::APP_ID;
 use crate::cleanup::CleanupRules;
+use crate::ipc::Action;
 use crate::preset::{EncoderProfile, Preset};
 use crate::theme::Appearance;
 use serde::{Deserialize, Serialize};
@@ -152,7 +153,7 @@ pub struct General {
     /// Quick actions shown at the top of the tray menu, in order. Actions
     /// this version no longer has (e.g. markers) are dropped on load.
     #[serde(deserialize_with = "lenient_actions")]
-    pub tray_actions: Vec<crate::ipc::Action>,
+    pub tray_actions: Vec<Action>,
     /// The first-run setup has been completed or skipped. Settings files
     /// from before the setup existed count as done.
     #[serde(default = "yes")]
@@ -177,7 +178,7 @@ fn yes() -> bool {
 }
 
 /// A list of actions, skipping any this version doesn't know.
-fn lenient_actions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<crate::ipc::Action>, D::Error> {
+fn lenient_actions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Action>, D::Error> {
     let raw: Vec<toml::Value> = Deserialize::deserialize(d)?;
     Ok(raw.into_iter().filter_map(|v| v.try_into().ok()).collect())
 }
@@ -185,14 +186,14 @@ fn lenient_actions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<crate::
 impl General {
     /// Actions that make sense as tray shortcuts.
     pub const TRAY_CHOICES: [crate::ipc::Action; 8] = [
-        crate::ipc::Action::SaveClip,
-        crate::ipc::Action::ToggleRecording,
-        crate::ipc::Action::TogglePause,
-        crate::ipc::Action::Screenshot,
-        crate::ipc::Action::ScreenshotRegion,
-        crate::ipc::Action::ScreenshotWindow,
-        crate::ipc::Action::ToggleMic,
-        crate::ipc::Action::ToggleReplay,
+        Action::SaveClip,
+        Action::ToggleRecording,
+        Action::TogglePause,
+        Action::Screenshot,
+        Action::ScreenshotRegion,
+        Action::ScreenshotWindow,
+        Action::ToggleMic,
+        Action::ToggleReplay,
     ];
 }
 
@@ -547,6 +548,9 @@ impl std::fmt::Display for HotkeyBackend {
 pub struct ClipKey {
     pub keys: String,
     pub seconds: u32,
+    /// Turned off: kept, but does nothing.
+    #[serde(default)]
+    pub off: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -561,6 +565,33 @@ pub struct Hotkeys {
     pub toggle_mic: String,
     /// More clip keys, each with its own length.
     pub extra_clips: Vec<ClipKey>,
+    /// Shortcuts turned off. They keep their keys, but aren't listened for,
+    /// and what they are for is greyed out.
+    pub off: Vec<Action>,
+}
+
+impl Hotkeys {
+    /// Whether `action` is on. Only actions with a shortcut can be off.
+    pub fn is_on(&self, action: Action) -> bool {
+        let of = match action {
+            Action::StartRecording | Action::StopRecording => Action::ToggleRecording,
+            Action::ScreenshotWindow => Action::Screenshot,
+            a => a,
+        };
+        !self.off.contains(&of)
+    }
+
+    pub fn set_on(&mut self, action: Action, on: bool) {
+        self.off.retain(|a| *a != action);
+        if !on {
+            self.off.push(action);
+        }
+    }
+
+    /// The keys that save a clip, if they are set and on.
+    pub fn clip_key(&self) -> Option<&str> {
+        Some(self.save_clip.trim()).filter(|k| !k.is_empty() && self.is_on(Action::SaveClip))
+    }
 }
 
 impl Default for Hotkeys {
@@ -574,6 +605,7 @@ impl Default for Hotkeys {
             screenshot_region: "Alt+Shift+F12".into(),
             toggle_mic: "Alt+M".into(),
             extra_clips: Vec::new(),
+            off: Vec::new(),
         }
     }
 }

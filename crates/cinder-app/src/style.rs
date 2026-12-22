@@ -331,6 +331,11 @@ impl Skin {
         move |_| text::Style { color: Some(Color { a: 0.7, ..self.muted }) }
     }
 
+    /// For what is turned off.
+    pub fn faint(self) -> Color {
+        Color { a: 0.45, ..self.muted }
+    }
+
     pub fn colored(color: Color) -> impl Fn(&Theme) -> text::Style {
         move |_| text::Style { color: Some(color) }
     }

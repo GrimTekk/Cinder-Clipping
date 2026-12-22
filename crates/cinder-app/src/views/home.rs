@@ -55,12 +55,14 @@ fn header(app: &Cinder) -> El<'_> {
     // The one action that matters most, with its key.
     let secs = app.config.capture.clip_length();
     let what = if app.config.capture.clip_seconds.is_some() { format!("Save last {}", fmt_duration(std::time::Duration::from_secs(secs as u64))) } else { "Save the buffer".into() };
-    let key = app.config.hotkeys.save_clip.trim().to_string();
+    let h = &app.config.hotkeys;
+    let key = h.clip_key().unwrap_or_default().to_string();
+    let can_save = h.is_on(Action::SaveClip);
     let mut save = row![
         container(icon(Icon::History, 18.0, skin.on_accent)).padding(9).style(skin.fill(Color { a: 0.18, ..Color::BLACK }, 999.0)),
         column![
             text(what).size(skin.type_size(Type::Body)).font(skin.weight(Weight::Semibold)).style(Skin::colored(skin.on_accent)),
-            text(if s.replay_enabled { "From the replay buffer" } else { "Turn the replay buffer on first" }).size(skin.type_size(Type::Caption)).style(Skin::colored(Color { a: 0.75, ..skin.on_accent })),
+            text(if !can_save { "Turned off in Settings" } else if s.replay_enabled { "From the replay buffer" } else { "Turn the replay buffer on first" }).size(skin.type_size(Type::Caption)).style(Skin::colored(Color { a: 0.75, ..skin.on_accent })),
         ]
         .spacing(1),
     ]
@@ -69,15 +71,15 @@ fn header(app: &Cinder) -> El<'_> {
     if !key.is_empty() {
         save = save.push(container(text(key).size(skin.type_size(Type::Caption)).font(skin.weight(Weight::Bold)).style(Skin::colored(skin.on_accent))).padding([4, 8]).style(skin.fill(Color { a: 0.2, ..Color::BLACK }, skin.r_sm())));
     }
-    let save = pressable(save).on_press_maybe(s.replay_enabled.then_some(Message::Run(Action::SaveClip))).padding([10.0, 18.0]).speed(skin.motion).style(skin.primary_pill_i());
-    let shot = super::tooltip_key(skin, round(skin, Icon::Camera, Some(Message::Screenshot(ScreenshotKind::Monitor))), "Screenshot", "");
-    let region = super::tooltip_key(skin, round(skin, Icon::Scan, Some(Message::Screenshot(ScreenshotKind::Region))), "Screenshot a region", "");
+    let save = pressable(save).on_press_maybe((s.replay_enabled && can_save).then_some(Message::Run(Action::SaveClip))).padding([10.0, 18.0]).speed(skin.motion).style(skin.primary_pill_i());
+    let shot = super::tooltip_key(skin, round(skin, Icon::Camera, h.is_on(Action::Screenshot).then_some(Message::Screenshot(ScreenshotKind::Monitor))), if h.is_on(Action::Screenshot) { "Screenshot" } else { "Turned off in Settings › Hotkeys" }, "");
+    let region = super::tooltip_key(skin, round(skin, Icon::Scan, h.is_on(Action::ScreenshotRegion).then_some(Message::Screenshot(ScreenshotKind::Region))), if h.is_on(Action::ScreenshotRegion) { "Screenshot a region" } else { "Turned off in Settings › Hotkeys" }, "");
     row![title, row![save, shot, region].spacing(10).align_y(Alignment::Center)].spacing(skin.sp(2.0)).align_y(Alignment::Center).into()
 }
 
 /// A round icon button, as next to the Save pill.
 fn round(skin: Skin, glyph: Icon, msg: Option<Message>) -> El<'static> {
-    pressable(container(icon(glyph, 18.0, skin.text)).center_x(24).center_y(24)).on_press_maybe(msg).padding(14.0).speed(skin.motion).style(skin.round_i()).into()
+    pressable(container(icon(glyph, 18.0, if msg.is_some() { skin.text } else { skin.faint() })).center_x(24).center_y(24)).on_press_maybe(msg).padding(14.0).speed(skin.motion).style(skin.round_i()).into()
 }
 
 /// The newest video large, the next three beside it.
@@ -92,7 +94,7 @@ fn clips(app: &Cinder) -> El<'_> {
                     text("No clips yet").size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)),
                     text(format!(
                         "Play something and press {} to keep the last moments. They land here.",
-                        if app.config.hotkeys.save_clip.trim().is_empty() { "Save clip".to_string() } else { app.config.hotkeys.save_clip.clone() }
+                        app.config.hotkeys.clip_key().unwrap_or("Save clip")
                     ))
                     .size(skin.type_size(Type::Body) - 0.5)
                     .style(skin.muted_text()),
@@ -223,9 +225,9 @@ fn tiles(app: &Cinder) -> El<'_> {
     let a = &app.config.audio;
     let tile = |glyph: Icon, tint: Color, title: String, sub: String, on: bool, msg: Option<Message>| -> El<'_> {
         let body = row![
-            icon(glyph, 18.0, if on { tint } else { skin.muted }),
+            icon(glyph, 18.0, if on { tint } else if msg.is_none() { skin.faint() } else { skin.muted }),
             column![
-                text(title).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)).wrapping(iced::widget::text::Wrapping::None),
+                text(title).style(Skin::colored(if on || msg.is_some() { skin.text } else { skin.faint() })).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)).wrapping(iced::widget::text::Wrapping::None),
                 text(sub).size(skin.type_size(Type::Caption)).style(skin.muted_text()).wrapping(iced::widget::text::Wrapping::None),
             ]
             .spacing(1)
@@ -259,7 +261,8 @@ fn tiles(app: &Cinder) -> El<'_> {
         "Microphone".into(),
         if !a.mic_enabled { "Not recorded".into() } else if s.mic_muted { "Muted".into() } else { "On".into() },
         mic_on,
-        Some(if a.mic_enabled { Message::Run(Action::ToggleMic) } else { crate::app::edit(|c| c.audio.mic_enabled = true) }),
+        // Muted, it can always be brought back.
+        if mic_on && !app.config.hotkeys.is_on(Action::ToggleMic) { None } else { Some(if a.mic_enabled { Message::Run(Action::ToggleMic) } else { crate::app::edit(|c| c.audio.mic_enabled = true) }) },
     );
     let game = tile(
         Icon::Gamepad2,
@@ -270,6 +273,7 @@ fn tiles(app: &Cinder) -> El<'_> {
         Some(Message::OpenGamesSettings),
     );
     let recording = s.recording != RecordingState::Idle;
+    let can_record = recording || app.config.hotkeys.is_on(Action::ToggleRecording);
     let rec = tile(
         if recording { Icon::Square } else { Icon::CircleDot },
         hue::RED,
@@ -278,9 +282,9 @@ fn tiles(app: &Cinder) -> El<'_> {
             RecordingState::Paused => format!("Paused {}", fmt_duration(s.recording_elapsed)),
             RecordingState::Idle => "Record".into(),
         },
-        if recording { "Click to stop".into() } else { "A whole session".into() },
+        if recording { "Click to stop".into() } else if !can_record { "Turned off".into() } else { "A whole session".into() },
         recording,
-        Some(Message::Run(Action::ToggleRecording)),
+        can_record.then_some(Message::Run(Action::ToggleRecording)),
     );
     let screen = s.screen.clone().unwrap_or_else(|| if s.resolution.0 > 0 { format!("{}×{}", s.resolution.0, s.resolution.1) } else { "Not sharing".into() });
     let capture = tile(
@@ -321,15 +325,16 @@ fn section_title<'a>(skin: Skin, title: &'a str, trailing: Option<El<'a>>) -> El
 fn shortcuts(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let h = &app.config.hotkeys;
-    let list: Vec<(Icon, Color, &str, &String)> = vec![
-        (Icon::History, hue::GREEN, "Save clip", &h.save_clip),
-        (Icon::CircleDot, hue::RED, "Start / stop recording", &h.toggle_recording),
-        (Icon::Camera, hue::ORANGE, "Screenshot", &h.screenshot),
-        (Icon::Scan, hue::YELLOW, "Screenshot a region", &h.screenshot_region),
-        (Icon::Mic, hue::BLUE, "Mute / unmute mic", &h.toggle_mic),
+    let list: Vec<(Icon, Color, &str, &String, Action)> = vec![
+        (Icon::History, hue::GREEN, "Save clip", &h.save_clip, Action::SaveClip),
+        (Icon::CircleDot, hue::RED, "Start / stop recording", &h.toggle_recording, Action::ToggleRecording),
+        (Icon::Camera, hue::ORANGE, "Screenshot", &h.screenshot, Action::Screenshot),
+        (Icon::Scan, hue::YELLOW, "Screenshot a region", &h.screenshot_region, Action::ScreenshotRegion),
+        (Icon::Mic, hue::BLUE, "Mute / unmute mic", &h.toggle_mic, Action::ToggleMic),
     ];
-    let row_of = |(glyph, tint, name, keys): (Icon, Color, &'static str, &String)| -> El<'_> {
-        row![icon_tile(skin, glyph, tint, 30.0), text(name).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).width(Length::Fill), super::settings::keycaps(skin, keys)]
+    let row_of = |(glyph, tint, name, keys, action): (Icon, Color, &'static str, &String, Action)| -> El<'_> {
+        let on = h.is_on(action);
+        row![icon_tile(skin, glyph, if on { tint } else { skin.faint() }, 30.0), text(name).style(Skin::colored(if on { skin.text } else { skin.faint() })).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).width(Length::Fill), super::settings::keycaps(skin, keys, on)]
             .spacing(12)
             .align_y(Alignment::Center)
             .into()

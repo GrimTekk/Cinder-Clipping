@@ -11,13 +11,13 @@ Rust with [Iced](https://iced.rs).
 - **Recording**: start and stop manually, or let Cinder record whole game sessions automatically.
 - **Screenshots** of a monitor, a region or a window, copied to the clipboard.
 - **Separate audio tracks**: Master (everything, for any player), Game (only detected and added games, several at once, each with its own mute), Mic, and one track per app you choose (Discord, Spotify…). Every sound is on exactly one track, and in Master once; apps that are none of these aren't recorded, and the Audio page lists them with a one-click "Give it a track". Changes made while recording start with the next file, so nothing moves halfway. Noise suppression (RNNoise) is built in.
-- **Keystroke overlay**: optional. Keys and mouse buttons are noted while capturing (memory only, saved only with your clips), shown in the Editor and burned into exports; lay out a keyboard, mouse and key history on a canvas in Settings › Overlay.
+- **Keystroke overlay**: optional. Keys and mouse buttons are noted while capturing (memory only, saved only with your clips), shown in the Editor and burned into the video when you turn on **Show my keys** while saving; lay out a keyboard, mouse and key history on a canvas in Settings › Overlay.
 - **10-bit and HDR10**: 10-bit HEVC and AV1, 10-bit screen capture where the desktop offers it, HDR10 files with mastering metadata, and tone mapping when an HDR screen is saved as SDR.
 - **Games-only capture and a never-record list**: buffer only while a game is in front, and pause (with the app's sound never recorded) whenever an app you list comes to the front.
 - **Hardware encoding** with VAAPI on AMD and Intel and NVENC on NVIDIA, plus x264, x265 and SVT-AV1 in software. Up to 4K and 240 fps.
 - **Game detection** for Steam (native and Proton), Wine, Lutris, Heroic and Bottles games, Flatpak and Snap games (Sober / Roblox included), and anything installed as a game. Add any other game from a list of running apps, by picking its program, or by name.
 - **Library** on SQLite: thumbnails, kinds and folders, search, stars, and editable title, game, tags and notes. Clips and recordings are sorted into a folder per game. Automatic cleanup never removes starred captures, and tells you when it can't get under your storage limit because of them. One-click MKV to MP4, MP4 for sharing, or MOV, all without re-encoding.
-- **Timeline editor**: a video lane, one lane per audio track and a music lane. Click a track or clip to select it and change it from the side panel, toolbar, keys or right-click menu. Split, reorder, trim, duplicate, 0.25x to 4x speed, text you drag and resize on the picture, transitions on cuts (crossfade, fade to black, slide, wipe, zoom), import any video or audio, undo and redo, real-time preview, and export to H.264, HEVC or AV1 in MP4 or MKV, with separate tracks or one mix.
+- **Timeline editor**: a video lane, one lane per audio track and a music lane. Click a clip, or just one track's sound under it, to split, trim, mute, fade or delete only that, from the side panel, toolbar, keys or right-click menu. Split, reorder, trim, duplicate, 0.25x to 4x speed, text you drag and resize on the picture, transitions on cuts (crossfade, fade to black, slide, wipe, zoom), import any video or audio, undo and redo, real-time preview, and export to H.264, HEVC or AV1 in MP4 or MKV, with separate tracks or one mix.
 - **Motion blur** on export: blends the frames inside each output frame's shutter (45° to 360°). Record with the Motion blur source preset (240 fps) for the smoothest result, or use Interpolated mode on any footage.
 - **Tray control centre** with live status and the actions you choose.
 - **First-run setup** for the screen, quality and buffer, microphone and shortcuts, and a daily check for new releases on GitHub.
@@ -86,9 +86,10 @@ them onto the window. Audio files land on the music lane at the playhead.
 
 | Key | Does |
 | --- | --- |
-| Space | Play or pause the preview (silent) |
-| S | Split the clip under the playhead |
-| Delete | Remove the selected clip |
+| Space | Play or pause |
+| S | Split at the playhead: the selected sound or track, else the clip |
+| Delete, Backspace | Remove what is selected |
+| Ctrl+S | Save as a new clip, or over this one |
 | Ctrl+D | Duplicate |
 | Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
 | ← → | Step one frame |
@@ -99,7 +100,9 @@ Drag a clip to reorder it, drag its edges to trim, and drag music to place it.
 Edges and music snap to cuts and the playhead (toggle with Snap). The timeline
 saves itself as you work, so it is still there next time.
 
-Exports are saved in your Clips folder as `<first clip> (edit).mp4` and show
+**Save** (Ctrl+S) makes a new clip, with a name and a folder (or a new one), or
+saves over the clip you are editing. The original then goes to the trash, and
+Undo brings it back with your edit. New clips are in your Clips folder and show
 up in the Library. Rendering uses the `ffmpeg` program from the same FFmpeg that
 Cinder links.
 
@@ -115,7 +118,8 @@ Cinder links.
 | Mic on or off | Alt+M |
 
 They work while a fullscreen game has focus, and do exactly what the
-buttons in the app do. Cinder catches them in the best way your desktop
+buttons in the app do. Each can be turned off in Settings > Hotkeys, which
+greys out what it is for (Sessions, for recording). Cinder catches them in the best way your desktop
 offers (Settings > Hotkeys shows which is working):
 
 1. **The Global Shortcuts portal** on Wayland desktops (KDE Plasma, GNOME 48

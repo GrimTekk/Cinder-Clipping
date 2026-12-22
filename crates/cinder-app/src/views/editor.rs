@@ -90,7 +90,7 @@ pub fn view(app: &Cinder) -> El<'_> {
     let tl = &e.timeline;
 
     let sub = if tl.clips.is_empty() {
-        "Cut, stitch and speed-ramp your captures, then export".to_string()
+        "Cut, stitch and speed-ramp your captures, then save".to_string()
     } else {
         let (w, h) = tl.output_size();
         format!(
@@ -108,13 +108,13 @@ pub fn view(app: &Cinder) -> El<'_> {
         icon_button(skin, Icon::Redo2, e.can_redo().then_some(ed(EdMsg::Redo))),
         button(skin, if e.add_open { Kind::Secondary } else { Kind::Ghost }, Some(Icon::Plus), "Add clip", Some(ed(EdMsg::ToggleAddMenu)), BtnSize::Md),
         button(skin, Kind::Ghost, Some(Icon::Upload), "Import", Some(ed(EdMsg::Import)), BtnSize::Md),
-        button(skin, Kind::Primary, Some(Icon::Download), "Export", (!exporting && !tl.clips.is_empty()).then_some(ed(EdMsg::Export)), BtnSize::Md),
+        tip(skin, button(skin, Kind::Primary, Some(Icon::Check), "Save", (!exporting && !tl.clips.is_empty()).then_some(ed(EdMsg::SaveOpen)), BtnSize::Md), "As a new clip, or over this one", "Ctrl S"),
     ];
     let header = page_header(skin, "Editor", subtitle(skin, sub), actions);
 
     let mut page = Column::new().spacing(skin.sp(2.0)).padding(iced::Padding { right: SCROLLBAR_ROOM, ..Default::default() }).push(header);
     if let Some(job) = &e.export {
-        page = page.push(export_banner(skin, job.progress, &job.output));
+        page = page.push(export_banner(skin, job));
     }
 
     if tl.is_empty() {
@@ -168,15 +168,16 @@ pub fn view(app: &Cinder) -> El<'_> {
     scrollable(page).style(skin.scroll()).height(Length::Fill).into()
 }
 
-fn export_banner<'a>(skin: Skin, progress: f32, output: &std::path::Path) -> El<'a> {
-    let name = output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+fn export_banner(skin: Skin, job: &crate::editor::ExportJob) -> El<'_> {
+    let progress = job.progress;
+    let name = job.output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     card(
         skin,
         row![
             icon(Icon::Download, 18.0, skin.accent),
             column![
                 row![
-                    text(format!("Exporting {name}")).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).width(Length::Fill),
+                    text(if job.over { format!("Saving over {name}. Editing goes on when it is done.") } else { format!("Saving {name}") }).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).width(Length::Fill),
                     text(format!("{:.0}%", progress * 100.0)).size(skin.type_size(Type::Label)).font(skin.mono()),
                 ],
                 super::progress_bar(skin, progress, 6.0),
@@ -358,6 +359,7 @@ fn clip_panel(app: &Cinder) -> El<'_> {
             shortcut(skin, "Ctrl click", "Add a clip to the selection"),
             shortcut(skin, "Shift click", "Select a run of clips"),
             shortcut(skin, "Ctrl A / Esc", "Select all / none"),
+            shortcut(skin, "Ctrl S", "Save the edit"),
             shortcut(skin, "M", "Mute the selected sound or track"),
             shortcut(skin, "Shift M", "Solo the selected track"),
             shortcut(skin, "Double-click", "Rename a track"),
@@ -998,7 +1000,6 @@ fn export_panel(app: &Cinder) -> El<'_> {
     let summary = column![
         kv(skin, "Output", how),
         kv(skin, "Length", fmt_time(tl.duration())),
-        kv(skin, "Saved in", app.config.storage.clips_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Clips".into())),
     ]
     .spacing(4);
     let mut col = column![group(skin, Icon::Sparkles, hue::PURPLE, "Preset", preset), summary].spacing(skin.sp(1.25));
@@ -1020,7 +1021,7 @@ fn export_panel(app: &Cinder) -> El<'_> {
     ]
     .spacing(skin.sp(0.75));
     col = col.push(group(skin, Icon::AudioLines, hue::GREEN, "Sound", sound));
-    let export_btn = button(skin, Kind::Primary, Some(Icon::Download), if audio_only { "Export audio" } else { "Export" }, (app.editor.export.is_none() && !tl.clips.is_empty()).then_some(ed(EdMsg::Export)), BtnSize::Md);
+    let export_btn = button(skin, Kind::Primary, Some(Icon::Check), if audio_only { "Save the sound" } else { "Save" }, (app.editor.export.is_none() && !tl.clips.is_empty()).then_some(ed(EdMsg::SaveOpen)), BtnSize::Md);
     if audio_only {
         return col.push(export_btn).into();
     }
@@ -1037,7 +1038,6 @@ fn export_panel(app: &Cinder) -> El<'_> {
         segmented_wide(skin, &[(Container::Mp4, "MP4"), (Container::Mkv, "MKV")], x.container, move |c| set(ExportSet::Container(c))),
     ]
     .spacing(skin.sp(0.75));
-    col = col.push(group(skin, Icon::Monitor, hue::BLUE, "Picture", picture));
 
     let switch_row = |title: &'static str, about: &'static str, on: bool, f: fn(bool) -> ExportSet| -> El<'_> {
         row![
@@ -1048,10 +1048,26 @@ fn export_panel(app: &Cinder) -> El<'_> {
         .align_y(Alignment::Center)
         .into()
     };
+    let layout = |name: &'static str| button(skin, Kind::Quiet, Some(Icon::Keyboard), name, Some(Message::OpenOverlaySettings), BtnSize::Sm);
+    // Always here, so it can be found: without keys it says how to get them.
+    let keys: El<'_> = if app.editor.has_keys() {
+        column![switch_row("Show my keys", "Keyboard, mouse and key history in the video", x.keys, ExportSet::Keys), layout("Edit layout")].spacing(skin.sp(0.75)).into()
+    } else {
+        let why = if app.config.overlay.enabled { "These clips have no keys noted. New ones will, now that the overlay is on." } else { "These clips have no keys noted. Turn the overlay on, and new clips can show them." };
+        column![
+            row![
+                text("Show my keys").size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)).style(skin.muted_text()).width(Length::Fill),
+                super::switch_off(skin),
+            ]
+            .align_y(Alignment::Center),
+            text(why).size(skin.type_size(Type::Caption)).style(skin.muted_text()),
+            layout("Set up overlay"),
+        ]
+        .spacing(skin.sp(0.75))
+        .into()
+    };
+    col = col.push(group(skin, Icon::Keyboard, hue::YELLOW, "Key overlay", keys)).push(group(skin, Icon::Monitor, hue::BLUE, "Picture", picture));
     let mut effects = column![switch_row("Motion blur", "Blends frames for smooth motion", x.motion_blur.enabled, ExportSet::Blur)].spacing(skin.sp(1.0));
-    if app.editor.has_keys() {
-        effects = effects.push(switch_row("Keystroke overlay", "The keys you pressed, as laid out in Settings", x.keys, ExportSet::Keys));
-    }
     if x.motion_blur.enabled {
         let k = render::blur_factor(tl);
         let n = render::blur_frames(tl);
@@ -1075,6 +1091,146 @@ fn export_panel(app: &Cinder) -> El<'_> {
             .push(text(note).size(skin.type_size(Type::Caption)).style(Skin::colored(if x.motion_blur.quality == BlurQuality::Blend && k < 2 { skin.warning } else { skin.muted })));
     }
     col.push(group(skin, Icon::WandSparkles, hue::PINK, "Effects", effects)).push(export_btn).into()
+}
+
+/// The Save popup: as a new clip (name and folder) or over the one edited.
+pub fn save_layer(app: &Cinder) -> Option<El<'_>> {
+    let d = app.editor.save.as_ref()?;
+    let skin = app.skin;
+    let tl = &app.editor.timeline;
+    let target = crate::editor::over_target(app);
+    let problem = crate::editor::save_problem(app);
+    let label = |s: &'static str| text(s.to_uppercase()).size(skin.type_size(Type::Overline)).font(skin.weight(Weight::Semibold)).style(skin.muted_text());
+    let caption = |s: String| text(s).size(skin.type_size(Type::Caption)).style(skin.muted_text());
+
+    let choice = |glyph: Icon, name: &'static str, about: &'static str, over: bool, can: bool| -> El<'_> {
+        let ink = if can { skin.text } else { skin.faint() };
+        pressable(
+            row![
+                icon(glyph, 18.0, if d.over == over { skin.accent } else { ink }),
+                column![
+                    text(name).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Semibold)).style(Skin::colored(ink)),
+                    text(about).size(skin.type_size(Type::Caption)).style(Skin::colored(if can { skin.muted } else { skin.faint() })),
+                ]
+                .spacing(2),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .on_press_maybe(can.then_some(ed(EdMsg::SaveOver(over))))
+        .selected(d.over == over)
+        .padding([12.0, 14.0])
+        .width(Length::FillPortion(1))
+        .speed(skin.motion)
+        .style(skin.status_tile_i(skin.accent))
+        .into()
+    };
+    let mut body = column![
+        row![
+            text("Save edit").size(skin.type_size(Type::Heading)).font(skin.type_font(Type::Heading)).width(Length::Fill),
+            icon_button(skin, Icon::X, Some(ed(EdMsg::SaveClose))),
+        ]
+        .align_y(Alignment::Center),
+        row![
+            choice(Icon::Plus, "New clip", "The original stays as it is", false, true),
+            choice(Icon::RefreshCw, "Overwrite", "The edit takes its place", true, target.is_ok()),
+        ]
+        .spacing(10),
+    ]
+    .spacing(skin.sp(2.0));
+
+    if d.over {
+        let name = target.as_ref().map(|p| crate::library::file_name(p)).unwrap_or_default();
+        body = body.push(
+            container(
+                column![
+                    text(name).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)),
+                    caption("The original goes to the trash, so you can still get it back. The Editor then goes on from the saved clip.".into()),
+                ]
+                .spacing(4),
+            )
+            .padding(skin.sp(1.5))
+            .width(Length::Fill)
+            .style(skin.well()),
+        );
+    } else {
+        body = body.push(
+            column![
+                label("Name"),
+                iced::widget::text_input("Name of the clip", &d.name)
+                    .id(iced::widget::Id::new("save-name"))
+                    .on_input(|s| ed(EdMsg::SaveName(s)))
+                    .on_submit(ed(EdMsg::Export))
+                    .padding([10, 12])
+                    .size(skin.type_size(Type::Body))
+                    .style(skin.input()),
+            ]
+            .spacing(6),
+        );
+        let chip = |glyph: Icon, name: String, on: bool, msg: EdMsg| -> El<'_> {
+            pressable(row![icon(glyph, 14.0, if on { skin.accent } else { skin.muted }), text(name).size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium))].spacing(7).align_y(Alignment::Center))
+                .on_press(ed(msg))
+                .selected(on)
+                .padding([6.0, 12.0])
+                .speed(skin.motion)
+                .style(skin.chip_i())
+                .into()
+        };
+        let making = d.new_folder.is_some();
+        let mut places = vec![chip(Icon::Film, "All Clips".into(), !making && d.folder.is_none(), EdMsg::SaveFolder(None))];
+        places.extend(app.folders.iter().map(|f| chip(Icon::Folder, f.clone(), !making && d.folder.as_ref() == Some(f), EdMsg::SaveFolder(Some(f.clone())))));
+        places.push(chip(Icon::FolderPlus, "New folder".into(), making, EdMsg::SaveNewFolder(Some(d.new_folder.clone().unwrap_or_default()))));
+        let places = iced::widget::scrollable(Row::with_children(places).spacing(6).wrap().vertical_spacing(6)).style(skin.scroll());
+        let mut place = column![label("Folder"), container(places).max_height(120.0)].spacing(6);
+        if let Some(n) = &d.new_folder {
+            place = place.push(
+                iced::widget::text_input("Name of the new folder", n)
+                    .id(iced::widget::Id::new("save-folder"))
+                    .on_input(|s| ed(EdMsg::SaveNewFolder(Some(s))))
+                    .on_submit(ed(EdMsg::Export))
+                    .padding([10, 12])
+                    .size(skin.type_size(Type::Body))
+                    .style(skin.input()),
+            );
+        }
+        body = body.push(place);
+    }
+
+    if app.editor.has_keys() && tl.export.preset != ExportPreset::AudioOnly {
+        body = body.push(
+            row![
+                column![
+                    text("Show my keys").size(skin.type_size(Type::Label)).font(skin.weight(Weight::Medium)),
+                    caption("Keyboard, mouse and key history, burned into the video".into()),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                switch(skin, tl.export.keys, |v| ed(EdMsg::Set(ExportSet::Keys(v)))),
+            ]
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let (w, h) = tl.output_size();
+    let what = if tl.export.preset == ExportPreset::AudioOnly { "Sound only".to_string() } else { format!("{} · {w}×{h}", tl.export.preset.label()) };
+    let note: El<'_> = match problem {
+        Some(p) => text(p).size(skin.type_size(Type::Caption)).style(Skin::colored(skin.warning)).into(),
+        None => caption(format!("{what} · {}{}", fmt_time(tl.duration()), if d.over { "" } else { " · shows up in Clips" })).into(),
+    };
+    body = body.push(
+        row![
+            container(note).width(Length::Fill),
+            button(skin, Kind::Ghost, None, "Cancel", Some(ed(EdMsg::SaveClose)), BtnSize::Md),
+            button(skin, Kind::Primary, Some(Icon::Check), if d.over { "Overwrite" } else { "Save" }, problem.is_none().then_some(ed(EdMsg::Export)), BtnSize::Md),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    );
+    let t = app.anim_progress(crate::app::Anim::Modal);
+    let dialog = container(body).padding(skin.sp(2.5)).width(560).style(skin.popover());
+    let backdrop = iced::widget::mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(skin.fill(Color { a: skin.alpha(0.5) * t, ..Color::BLACK }, 0.0))).on_press(ed(EdMsg::SaveClose));
+    let dialog = super::reveal(dialog, t, 14.0, skin.popover_bg(), skin.radius);
+    Some(iced::widget::stack![backdrop, container(iced::widget::opaque(dialog)).center(Length::Fill)].into())
 }
 
 // ---- timeline --------------------------------------------------------------------

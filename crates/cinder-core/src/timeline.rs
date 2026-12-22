@@ -1314,8 +1314,8 @@ mod tests {
         assert_eq!(tl.mix_lanes(), vec![1, 2, 3]);
         tl.lanes[2].muted = true; // drop the mic from the mix
         assert_eq!(tl.mix_lanes(), vec![1, 3]);
-        for k in 1..4 {
-            tl.lanes[k].muted = true;
+        for l in &mut tl.lanes[1..4] {
+            l.muted = true;
         }
         assert!(tl.mix_lanes().is_empty(), "every track muted is silence, never Master instead");
         let mut one = Timeline::default();

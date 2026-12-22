@@ -740,34 +740,38 @@ fn hotkeys(app: &Cinder) -> El<'_> {
     let h = &app.config.hotkeys;
     let st = &app.hotkeys;
     let clip_note = format!("Saves {}", if app.config.capture.clip_seconds.is_some() { format!("the last {}", fmt_duration(Duration::from_secs(app.config.capture.clip_length() as u64))) } else { "the whole buffer".into() });
-    let rows_def: Vec<(&str, Action, &String, fn(&mut Config, String))> = vec![
-        ("Save clip", Action::SaveClip, &h.save_clip, |c, v| c.hotkeys.save_clip = v),
-        ("Start / stop recording", Action::ToggleRecording, &h.toggle_recording, |c, v| c.hotkeys.toggle_recording = v),
-        ("Pause / resume recording", Action::TogglePause, &h.pause_recording, |c, v| c.hotkeys.pause_recording = v),
-        ("Screenshot", Action::Screenshot, &h.screenshot, |c, v| c.hotkeys.screenshot = v),
-        ("Screenshot a region", Action::ScreenshotRegion, &h.screenshot_region, |c, v| c.hotkeys.screenshot_region = v),
-        ("Mute / unmute mic", Action::ToggleMic, &h.toggle_mic, |c, v| c.hotkeys.toggle_mic = v),
+    let rows_def: Vec<(&str, Action, &String)> = vec![
+        ("Save clip", Action::SaveClip, &h.save_clip),
+        ("Start / stop recording", Action::ToggleRecording, &h.toggle_recording),
+        ("Pause / resume recording", Action::TogglePause, &h.pause_recording),
+        ("Screenshot", Action::Screenshot, &h.screenshot),
+        ("Screenshot a region", Action::ScreenshotRegion, &h.screenshot_region),
+        ("Mute / unmute mic", Action::ToggleMic, &h.toggle_mic),
     ];
     let bound_for = |a: Action| st.bound.iter().find(|(b, _)| *b == a).map(|(_, t)| t.clone()).filter(|t| !t.is_empty());
     let list = rows(
         skin,
         rows_def
             .iter()
-            .map(|(label, action, value, set)| {
-                let set = *set;
+            .map(|(label, action, value)| {
                 let valid = value.trim().is_empty() || Combo::parse(value).is_some();
                 // What the desktop actually bound, when it says.
                 let bound = bound_for(*action);
-                let hint: &str = if !valid { "Not a valid shortcut. Try something like Alt+F10." } else { "" };
+                let hint: &str = if !h.is_on(*action) {
+                    match action {
+                        Action::ToggleRecording => "Off. Recording and Sessions are greyed out.",
+                        Action::ToggleMic => "Off. The mic can't be muted by accident.",
+                        _ => "Off, and greyed out elsewhere.",
+                    }
+                } else if !valid { "Not a valid shortcut. Try something like Alt+F10." } else { "" };
                 let mut right = Row::new().spacing(12).align_y(Alignment::Center);
-                if *action == Action::SaveClip {
+                if *action == Action::SaveClip && h.is_on(*action) {
                     right = right.push(text(clip_note.clone()).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
                 }
                 if let Some(b) = bound {
                     right = right.push(text(format!("Desktop: {b}")).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
                 }
-                let _ = set;
-                right = right.push(super::shortcut_picker(skin, value, crate::app::KeyTarget::Action(*action)));
+                right = right.push(super::shortcut_picker(app, crate::app::KeyTarget::Action(*action)));
                 setting(skin, label, hint, right)
             })
             .collect(),
@@ -793,7 +797,7 @@ fn hotkeys(app: &Cinder) -> El<'_> {
             if let Some(b) = bound_for(Action::SaveClipFor(k.seconds)) {
                 r = r.push(text(format!("Desktop: {b}")).size(skin.type_size(Type::Caption)).style(skin.muted_text()));
             }
-            r = r.push(super::shortcut_picker(skin, &k.keys, crate::app::KeyTarget::Extra(i)));
+            r = r.push(super::shortcut_picker(app, crate::app::KeyTarget::Extra(i)));
             r = r.push(super::icon_button(skin, Icon::Trash2, Some(edit(move |c| {
                 if i < c.hotkeys.extra_clips.len() {
                     c.hotkeys.extra_clips.remove(i);
@@ -824,7 +828,7 @@ fn hotkeys(app: &Cinder) -> El<'_> {
             // Suggest a length not taken yet: 15 s, 30 s, 60 s, 90 s…
             let taken: Vec<u32> = c.hotkeys.extra_clips.iter().map(|k| k.seconds).collect();
             let seconds = [15, 30, 60, 90, 180, 300].into_iter().find(|s| !taken.contains(s)).unwrap_or(45);
-            c.hotkeys.extra_clips.push(cinder_core::config::ClipKey { keys: String::new(), seconds });
+            c.hotkeys.extra_clips.push(cinder_core::config::ClipKey { keys: String::new(), seconds, off: false });
         })),
         Size::Sm,
     );
@@ -923,7 +927,7 @@ fn hotkeys(app: &Cinder) -> El<'_> {
 }
 
 /// "Alt+Shift+F12" drawn as key caps.
-pub(super) fn keycaps<'a>(skin: Skin, combo: &str) -> El<'a> {
+pub(super) fn keycaps<'a>(skin: Skin, combo: &str, on: bool) -> El<'a> {
     let keys: Vec<String> = combo.split('+').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
     if keys.is_empty() {
         return text("Not set").size(skin.type_size(Type::Caption)).style(skin.faint_text()).into();
@@ -935,7 +939,7 @@ pub(super) fn keycaps<'a>(skin: Skin, combo: &str) -> El<'a> {
                 background: Some(mix(skin.raised, skin.text, 0.05).into()),
                 border: Border { color: skin.hairline(), width: 1.0, radius: skin.r_sm().into() },
                 shadow: iced::Shadow { color: Color { a: 0.35, ..Color::BLACK }, offset: iced::Vector::new(0.0, 2.0), blur_radius: 0.0 },
-                text_color: Some(skin.text),
+                text_color: Some(if on { skin.text } else { skin.faint() }),
                 ..Default::default()
             })
             .into()

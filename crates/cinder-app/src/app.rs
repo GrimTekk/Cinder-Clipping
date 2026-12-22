@@ -425,7 +425,8 @@ pub enum Message {
     /// Files moved to the trash, and what went wrong with the others.
     Trashed(Vec<PathBuf>, Result<(Vec<library::Trashed>, Vec<String>), String>),
     /// How many came back from it, and what went wrong with the others.
-    Restored(Result<(usize, Vec<String>), String>),
+    /// And whether one was the clip the Editor saved over.
+    Restored(Result<(usize, Vec<String>), String>, bool),
     /// Modifier keys, so a click knows about Ctrl and Shift.
     Modifiers(iced::keyboard::Modifiers),
     /// Open the shortcut popup for one shortcut.
@@ -505,6 +506,7 @@ pub enum Message {
     OpenGamesSettings,
     /// Settings › Hotkeys.
     OpenHotkeySettings,
+    OpenOverlaySettings,
 
     /// Games: pick an executable to add as a game.
     PickGameExecutable,
@@ -1079,9 +1081,29 @@ impl Cinder {
             many => format!("{} captures", many.len()),
         };
         let before = self.next_toast;
-        self.toast(ToastKind::Info, "Moved to trash", &body, None);
+        if self.last_trashed.iter().any(|t| t.replaced) {
+            self.toast(ToastKind::Clip, "Clip overwritten", &format!("{body}. The original is in the trash."), None);
+        } else {
+            self.toast(ToastKind::Info, "Moved to trash", &body, None);
+        }
         if let Some(t) = self.toasts.last_mut().filter(|t| t.id > before) {
             t.undo = true;
+        }
+    }
+
+    /// An edit was saved over `original`: say so, and offer it back.
+    pub fn overwritten(&mut self, original: library::Trashed) {
+        self.forget_picture(&original.original);
+        self.last_trashed = vec![original];
+        self.undo_toast();
+    }
+
+    /// The file at `path` is another one now: its stills are made again.
+    fn forget_picture(&mut self, path: &std::path::Path) {
+        self.thumbs.remove(path);
+        self.filmstrips.remove(path);
+        if self.poster.as_ref().is_some_and(|(p, _)| p == path) {
+            self.poster = None;
         }
     }
 
@@ -1133,6 +1155,7 @@ impl Cinder {
             replay_on: s.replay_enabled,
             mic_on: self.config.audio.mic_enabled && !s.mic_muted,
             actions: self.config.general.tray_actions.clone(),
+            off: self.config.hotkeys.off.clone(),
         });
     }
 
@@ -1677,12 +1700,16 @@ impl Cinder {
                 if items.is_empty() {
                     return Task::none();
                 }
+                let edited = items.iter().any(|t| t.replaced);
+                for t in items.iter().filter(|t| t.replaced) {
+                    self.forget_picture(&t.original);
+                }
                 return Task::perform(
                     blocking(move || {
                         let failed: Vec<String> = items.iter().filter_map(|t| library::restore_from_trash(t).err().map(|e| format!("{}: {e}", library::file_name(&t.original)))).collect();
                         Ok((items.len() - failed.len(), failed))
                     }),
-                    Message::Restored,
+                    move |res| Message::Restored(res, edited),
                 );
             }
             Message::Trashed(all, res) => {
@@ -1698,13 +1725,16 @@ impl Cinder {
                 }
                 return self.refresh_library();
             }
-            Message::Restored(res) => {
+            Message::Restored(res, edited) => {
                 let (back, failed) = res.unwrap_or_else(|e| (0, vec![e]));
                 if back > 0 {
                     self.toast(ToastKind::Info, "Restored from trash", &format!("{back} item{} put back", if back == 1 { "" } else { "s" }), None);
                 }
                 if !failed.is_empty() {
                     self.toast(ToastKind::Error, "Could not restore", &failed.join("\n"), None);
+                } else if edited {
+                    let back = crate::editor::original_is_back(self);
+                    return Task::batch([back, self.refresh_library()]);
                 }
                 return self.refresh_library();
             }
@@ -2014,6 +2044,13 @@ impl Cinder {
                     self.new_folder = None;
                     return Task::none();
                 }
+                if self.editor.save.is_some() {
+                    return match key.as_ref() {
+                        Key::Named(Named::Escape) => crate::editor::update(self, EdMsg::SaveClose),
+                        Key::Named(Named::Enter) => crate::editor::update(self, EdMsg::Export),
+                        _ => Task::none(),
+                    };
+                }
                 if matches!(key.as_ref(), Key::Named(Named::Escape)) && (self.renaming_track.is_some() || self.renaming_folder.is_some() || self.editor.renaming.is_some()) {
                     self.renaming_track = None;
                     self.renaming_folder = None;
@@ -2076,6 +2113,7 @@ impl Cinder {
                     (Key::Character(","), false, _) => EdMsg::Step(-1.0),
                     (Key::Character("."), false, _) => EdMsg::Step(1.0),
                     (Key::Character("0"), false, _) => EdMsg::Zoom(1.0),
+                    (Key::Character("s"), true, _) => EdMsg::SaveOpen,
                     (Key::Character("s"), false, _) => EdMsg::Split,
                     (Key::Character("q"), false, false) => EdMsg::TrimStartToPlayhead,
                     (Key::Character("w"), false, false) => EdMsg::TrimEndToPlayhead,
@@ -2197,6 +2235,10 @@ impl Cinder {
             Message::ReselectScreen => self.send(Command::ReselectSource),
             Message::OpenGamesSettings => {
                 self.settings_page = SettingsPage::Games;
+                return self.update(Message::SelectTab(Tab::Settings));
+            }
+            Message::OpenOverlaySettings => {
+                self.settings_page = SettingsPage::Overlay;
                 return self.update(Message::SelectTab(Tab::Settings));
             }
             Message::OpenHotkeySettings => {
@@ -2477,6 +2519,9 @@ impl Cinder {
             return Task::none();
         }
         self.last_hotkey.insert(action, now);
+        if !self.config.hotkeys.is_on(action) {
+            return Task::none();
+        }
         // Exactly what the in-app buttons do.
         self.run(action)
     }
@@ -2791,6 +2836,16 @@ fn engine_worker() -> impl iced::futures::Stream<Item = Message> {
     })
 }
 
+/// Whether a page's captures can be made: false while the shortcuts for them
+/// are off, and its place in the sidebar is greyed out.
+pub fn tab_on(c: &Config, tab: Tab) -> bool {
+    match tab {
+        Tab::Sessions => c.hotkeys.is_on(Action::ToggleRecording),
+        Tab::Screenshots => c.hotkeys.is_on(Action::Screenshot) || c.hotkeys.is_on(Action::ScreenshotRegion),
+        _ => true,
+    }
+}
+
 /// Which shortcut the key-capture popup is changing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyTarget {
@@ -2800,6 +2855,24 @@ pub enum KeyTarget {
 }
 
 impl KeyTarget {
+    pub fn is_on(self, c: &Config) -> bool {
+        match self {
+            KeyTarget::Action(a) => c.hotkeys.is_on(a),
+            KeyTarget::Extra(i) => c.hotkeys.extra_clips.get(i).is_some_and(|k| !k.off),
+        }
+    }
+
+    pub fn set_on(self, c: &mut Config, on: bool) {
+        match self {
+            KeyTarget::Action(a) => c.hotkeys.set_on(a, on),
+            KeyTarget::Extra(i) => {
+                if let Some(k) = c.hotkeys.extra_clips.get_mut(i) {
+                    k.off = !on;
+                }
+            }
+        }
+    }
+
     /// The shortcut's name, as Settings shows it.
     pub fn label(self, c: &Config) -> String {
         match self {

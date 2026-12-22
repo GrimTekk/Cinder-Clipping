@@ -482,7 +482,7 @@ fn clip(app: &Cinder) -> El<'_> {
             edit(move |c| {
                 c.hotkeys.extra_clips.retain(|k| k.seconds != 15);
                 if v {
-                    c.hotkeys.extra_clips.push(ClipKey { keys: "Alt+Shift+F10".into(), seconds: 15 });
+                    c.hotkeys.extra_clips.push(ClipKey { keys: "Alt+Shift+F10".into(), seconds: 15, off: false });
                 }
             })
         }),
@@ -551,17 +551,16 @@ fn mic(app: &Cinder) -> El<'_> {
 
 fn keys(app: &Cinder) -> El<'_> {
     let skin = app.skin;
-    let h = &app.config.hotkeys;
     use cinder_core::ipc::Action;
-    let key_row = |label: &'static str, value: &String, action: Action| -> El<'_> { setting(skin, label, "", super::shortcut_picker(skin, value, crate::app::KeyTarget::Action(action))) };
+    let key_row = |label: &'static str, action: Action| -> El<'_> { setting(skin, label, "", super::shortcut_picker(app, crate::app::KeyTarget::Action(action))) };
     let mut col: Column<'_, Message> = column![rows(
         skin,
         vec![
-            key_row("Save clip", &h.save_clip, Action::SaveClip),
-            key_row("Start / stop recording", &h.toggle_recording, Action::ToggleRecording),
-            key_row("Screenshot", &h.screenshot, Action::Screenshot),
-            key_row("Screenshot a region", &h.screenshot_region, Action::ScreenshotRegion),
-            key_row("Mute / unmute mic", &h.toggle_mic, Action::ToggleMic),
+            key_row("Save clip", Action::SaveClip),
+            key_row("Start / stop recording", Action::ToggleRecording),
+            key_row("Screenshot", Action::Screenshot),
+            key_row("Screenshot a region", Action::ScreenshotRegion),
+            key_row("Mute / unmute mic", Action::ToggleMic),
         ],
     )]
     .spacing(skin.sp(1.5));
@@ -604,7 +603,7 @@ fn links(app: &Cinder) -> El<'_> {
 fn done(app: &Cinder) -> El<'_> {
     let skin = app.skin;
     let cap = &app.config.capture;
-    let key = if app.config.hotkeys.save_clip.trim().is_empty() { "the Save clip button".to_string() } else { app.config.hotkeys.save_clip.clone() };
+    let key = app.config.hotkeys.clip_key().unwrap_or("the Save clip button");
     let what = fmt_duration(Duration::from_secs(cap.clip_length() as u64));
     let hero = container(
         column![

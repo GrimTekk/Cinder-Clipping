@@ -485,14 +485,25 @@ pub fn plan_with(tl: &Timeline, output: &Path, burn: Option<&Burn>) -> Result<Re
     let mut tracks: Vec<(String, String)> = Vec::new();
     match tl.export.audio {
         AudioMode::Mix | AudioMode::MixAndTracks => {
+            // With the tracks beside it, it is their Master, as in Cinder's
+            // own recordings: opened again, nothing is heard twice. Music
+            // is then a track too, or it would only be in the Master.
+            let title = if own.is_empty() { "Mix" } else { cinder_core::timeline::MASTER };
+            if !own.is_empty()
+                && let Some(m) = &mut music_label
+            {
+                g.push(format!("{m}asplit=2[mm][ms]"));
+                *m = "[mm]".into();
+                own.push(("[ms]".into(), "Music".into()));
+            }
             let mut ins = mix_ins;
             ins.extend(music_label.clone());
             match ins.len() {
                 0 => {}
-                1 => tracks.push((ins[0].clone(), "Mix".into())),
+                1 => tracks.push((ins[0].clone(), title.into())),
                 n => {
                     g.push(format!("{}amix=inputs={n}:normalize=0:duration=longest,atrim=duration={}[mix]", ins.concat(), secs(total)));
-                    tracks.push(("[mix]".into(), "Mix".into()));
+                    tracks.push(("[mix]".into(), title.into()));
                 }
             }
             tracks.extend(own);
@@ -776,6 +787,12 @@ mod tests {
         assert!(p.graph.contains("[lm1][lm2][lm3]amix=inputs=3"), "{}", p.graph);
         // Video, the mix, then the three separate lanes (not Master).
         assert_eq!(p.args.iter().filter(|a| *a == "-map").count(), 5);
+        // Opened again, the first is known to be the others mixed, and the
+        // music is a track, so none of it is lost or heard twice.
+        t.add_music("/tmp/song.mp3".into(), 3.0, 0.0);
+        let p = plan(&t, Path::new("/tmp/out.mp4")).unwrap();
+        let titles: Vec<String> = p.args.iter().filter_map(|a| a.to_str()?.strip_prefix("title=").map(String::from)).collect();
+        assert_eq!(titles, ["Master", "Game", "Mic", "External", "Music"], "{}", p.graph);
     }
 
     #[test]

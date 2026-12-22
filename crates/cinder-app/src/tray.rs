@@ -33,6 +33,8 @@ pub struct TrayView {
     pub replay_on: bool,
     pub mic_on: bool,
     pub actions: Vec<Action>,
+    /// Turned off in Settings › Hotkeys: greyed out.
+    pub off: Vec<Action>,
 }
 
 static VIEW: LazyLock<watch::Sender<TrayView>> = LazyLock::new(|| watch::channel(TrayView::default()).0);
@@ -94,9 +96,16 @@ fn icon_name(a: Action) -> &'static str {
 
 impl CinderTray {
     fn item(&self, action: Action) -> MenuItem<Self> {
+        let recording = matches!(self.view.state, TrayState::Recording | TrayState::Paused);
+        let off = |a: Action| self.view.off.contains(&a);
         let enabled = match action {
-            Action::SaveClip => self.view.replay_on,
-            Action::TogglePause => matches!(self.view.state, TrayState::Recording | TrayState::Paused),
+            Action::SaveClip => self.view.replay_on && !off(action),
+            Action::TogglePause => recording && !off(action),
+            // What is running can always be stopped.
+            Action::ToggleRecording | Action::StartRecording => recording || !off(Action::ToggleRecording),
+            Action::Screenshot | Action::ScreenshotWindow => !off(Action::Screenshot),
+            Action::ScreenshotRegion => !off(action),
+            Action::ToggleMic => !self.view.mic_on || !off(action),
             _ => true,
         };
         StandardItem {
@@ -169,6 +178,7 @@ impl Tray for CinderTray {
             CheckmarkItem {
                 label: "Microphone".into(),
                 checked: self.view.mic_on,
+                enabled: !self.view.mic_on || !self.view.off.contains(&Action::ToggleMic),
                 activate: Box::new(|t: &mut Self| {
                     let _ = t.tx.send(Action::ToggleMic);
                 }),
