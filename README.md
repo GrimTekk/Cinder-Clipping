@@ -17,7 +17,7 @@ Rust with [Iced](https://iced.rs).
 - **Hardware encoding** with VAAPI on AMD and Intel and NVENC on NVIDIA, plus x264, x265 and SVT-AV1 in software. Up to 4K and 240 fps.
 - **Game detection** for Steam (native and Proton), Wine, Lutris, Heroic and Bottles games, Flatpak and Snap games (Sober / Roblox included), and anything installed as a game. Add any other game from a list of running apps, by picking its program, or by name.
 - **Library** on SQLite: thumbnails, kinds and folders, search, stars, and editable title, game, tags and notes. Clips and recordings are sorted into a folder per game. Automatic cleanup never removes starred captures, and tells you when it can't get under your storage limit because of them. One-click MKV to MP4, MP4 for sharing, or MOV, all without re-encoding.
-- **Timeline editor**: a video lane, one lane per audio track and a music lane. Split, reorder, trim, duplicate, 0.25x to 4x speed, import any video or audio, undo and redo, real-time preview, and export to H.264, HEVC or AV1 in MP4 or MKV, with separate tracks or one mix.
+- **Timeline editor**: a video lane, one lane per audio track and a music lane. Click a track or clip to select it and change it from the side panel, toolbar, keys or right-click menu. Split, reorder, trim, duplicate, 0.25x to 4x speed, import any video or audio, undo and redo, real-time preview, and export to H.264, HEVC or AV1 in MP4 or MKV, with separate tracks or one mix.
 - **Motion blur** on export: blends the frames inside each output frame's shutter (45° to 360°). Record with the Motion blur source preset (240 fps) for the smoothest result, or use Interpolated mode on any footage.
 - **Tray control centre** with live status and the actions you choose.
 - **First-run setup** for the screen, quality and buffer, microphone and shortcuts, and a daily check for new releases on GitHub.
@@ -173,7 +173,6 @@ Spilled buffer files are deleted when Cinder closes.
 
 - Capture copies frames through shared memory. Zero-copy DMA-BUF capture needs real GPU hardware to build and test, so it is not in this build.
 - Editor exports encode in software (x264, x265, SVT-AV1). Hardware export encoding is planned.
-- The editor preview is silent. Exports have full audio.
 - Settings that change a file's streams (video settings, or adding a track)
   wait for a recording in progress to finish.
 - Window screenshots need Hyprland. Region screenshots work on any desktop with `slurp`.

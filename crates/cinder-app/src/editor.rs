@@ -18,7 +18,7 @@ use iced::futures::SinkExt;
 use iced::widget::image::Handle;
 use iced::{Subscription, Task};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -85,6 +85,15 @@ pub struct TrimPreview {
     pub d0: f64,
 }
 
+/// A track of the timeline, as selected by its header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Track {
+    Video,
+    /// Index into the timeline's lanes.
+    Audio(usize),
+    Music,
+}
+
 pub struct EditorState {
     pub timeline: Timeline,
     undo: Vec<Timeline>,
@@ -94,6 +103,12 @@ pub struct EditorState {
     pub selected: Option<u64>,
     /// Everything selected (Ctrl or Shift click), the inspector's clip included.
     pub selection: BTreeSet<u64>,
+    /// The track selected instead of clips.
+    pub track: Option<Track>,
+    /// The last header click, to tell a double click.
+    track_click: Option<(Track, Instant)>,
+    /// The slider being moved and when it last did: one undo step per move.
+    slide: Option<(Slide, Instant)>,
     /// 1 fits the whole timeline in view.
     pub zoom: f32,
     /// Timeline time at the left edge of the lanes, in seconds.
@@ -157,6 +172,9 @@ impl Default for EditorState {
             playhead: 0.0,
             selected: None,
             selection: BTreeSet::new(),
+            track: None,
+            track_click: None,
+            slide: None,
             zoom: 1.0,
             scroll: 0.0,
             view_w: std::cell::Cell::new(800.0),
@@ -200,6 +218,7 @@ impl EditorState {
     /// Select one clip (or nothing), dropping any other selection.
     pub fn select_only(&mut self, id: Option<u64>) {
         self.selection.clear();
+        self.track = None;
         self.selected = id;
         if let Some(id) = id {
             self.selection.insert(id);
@@ -212,6 +231,45 @@ impl EditorState {
         self.selection.retain(|id| tl.index_of(*id).is_some() || tl.music.iter().any(|m| m.id == *id));
         if self.selected.is_some_and(|id| !self.selection.contains(&id)) {
             self.selected = self.selection.iter().next_back().copied();
+        }
+        if let Some(Track::Audio(i)) = self.track
+            && !self.timeline.shown_lanes().contains(&i) {
+                self.track = None;
+            }
+    }
+
+    fn select_track(&mut self, track: Track) {
+        self.select_only(None);
+        self.track = Some(track);
+        self.panel = Panel::Clip;
+    }
+
+    /// Something was added to the selection by hand.
+    fn selection_grew(&mut self) {
+        self.track = None;
+        if self.panel == Panel::Export {
+            self.panel = Panel::Clip;
+        }
+    }
+
+    fn lane_mut(&mut self, track: Track) -> Option<&mut cinder_core::timeline::Lane> {
+        match track {
+            Track::Video => None,
+            Track::Audio(i) => self.timeline.lanes.get_mut(i),
+            Track::Music => Some(&mut self.timeline.music_lane),
+        }
+    }
+
+    /// Whether a track is heard while listening: not muted, or soloed when
+    /// any track is.
+    pub fn heard(&self, track: Track) -> bool {
+        let tl = &self.timeline;
+        let any_solo = tl.music_lane.solo || tl.lanes.iter().any(|l| l.solo);
+        let live = |l: &cinder_core::timeline::Lane| if any_solo { l.solo } else { !l.muted };
+        match track {
+            Track::Video => true,
+            Track::Audio(i) => tl.lanes.get(i).is_some_and(live),
+            Track::Music => live(&tl.music_lane),
         }
     }
 
@@ -449,6 +507,14 @@ pub enum EdMsg {
     /// Select it unless it's already part of the selection (right-click).
     Focus(u64),
     SelectAll,
+    SelectTrack(Track),
+    /// A track's header was clicked: select it, or rename it on a double click.
+    ClickTrack(Track),
+    TrackMute(Track),
+    TrackSolo(Track),
+    /// The M and Shift M keys: the selected track, or the preview's sound.
+    MuteKey,
+    SoloKey,
     SetListen(f32),
     ToggleListen,
     Panel(Panel),
@@ -466,17 +532,14 @@ pub enum EdMsg {
     TrimOut(u64, f64),
     MusicAt(u64, f64),
     MusicGain(u64, f32),
-    LaneMute(usize),
     /// Rename a lane (shown and exported; the file's name is kept).
     LaneRename(usize),
     LaneRenameInput(String),
     LaneRenameDone,
-    LaneRenameCancel,
     /// Resizing the side panel: grabbed, the cursor's x, let go.
     PanelGrab,
     PanelMove(f32),
     PanelRelease,
-    LaneSolo(usize),
     LaneGain(usize, f32),
     /// Balance, -1 to 1.
     LanePan(usize, f32),
@@ -484,8 +547,6 @@ pub enum EdMsg {
     LaneOffset(usize, i32),
     /// Volume, balance and offset back to neutral.
     ResetLane(usize),
-    MusicMute,
-    MusicSolo,
     MusicLaneGain(f32),
     Undo,
     Redo,
@@ -516,12 +577,9 @@ fn edits(msg: &EdMsg) -> bool {
             | EdMsg::Delete
             | EdMsg::Duplicate
             | EdMsg::MoveClip(..)
-            | EdMsg::Speed(_)
-            | EdMsg::LaneMute(_)
-            | EdMsg::LaneSolo(_)
+            | EdMsg::TrackMute(_)
+            | EdMsg::TrackSolo(_)
             | EdMsg::ResetLane(_)
-            | EdMsg::MusicMute
-            | EdMsg::MusicSolo
             | EdMsg::Clear
             | EdMsg::Preset(_)
             | EdMsg::Set(_)
@@ -546,11 +604,37 @@ fn restarts(msg: &EdMsg) -> bool {
     )
 }
 
-/// Edits sent continuously while dragging: autosaved, but the undo point was
-/// taken when the drag began.
+/// Edits sent continuously while dragging on the timeline: autosaved, but
+/// the undo point was taken when the drag began.
 fn drags(msg: &EdMsg) -> bool {
-    matches!(msg, EdMsg::TrimIn(..) | EdMsg::TrimOut(..) | EdMsg::MusicAt(..) | EdMsg::MusicGain(..) | EdMsg::LaneGain(..) | EdMsg::LanePan(..) | EdMsg::LaneOffset(..) | EdMsg::MusicLaneGain(_))
+    matches!(msg, EdMsg::TrimIn(..) | EdMsg::TrimOut(..) | EdMsg::MusicAt(..))
 }
+
+/// Edits a slider sends continuously, by what they change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slide {
+    Speed,
+    MusicGain(u64),
+    Gain(Track),
+    Pan(usize),
+    Offset(usize),
+}
+
+fn slides(msg: &EdMsg) -> Option<Slide> {
+    Some(match msg {
+        EdMsg::Speed(_) => Slide::Speed,
+        EdMsg::MusicGain(id, _) => Slide::MusicGain(*id),
+        EdMsg::LaneGain(i, _) => Slide::Gain(Track::Audio(*i)),
+        EdMsg::MusicLaneGain(_) => Slide::Gain(Track::Music),
+        EdMsg::LanePan(i, _) => Slide::Pan(*i),
+        EdMsg::LaneOffset(i, _) => Slide::Offset(*i),
+        _ => return None,
+    })
+}
+
+/// A pause this long in moving a slider starts a new undo step.
+const SLIDE_PAUSE: Duration = Duration::from_millis(900);
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 fn ed(msg: EdMsg) -> Message {
     Message::Ed(msg)
@@ -578,11 +662,32 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         }
         _ => {}
     }
+    let msg = match (msg, app.editor.track) {
+        (EdMsg::MuteKey, Some(t)) if t != Track::Video => EdMsg::TrackMute(t),
+        (EdMsg::MuteKey, _) => EdMsg::ToggleListen,
+        (EdMsg::SoloKey, Some(t)) if t != Track::Video => EdMsg::TrackSolo(t),
+        (EdMsg::SoloKey, _) => return Task::none(),
+        (msg, _) => msg,
+    };
+    // Clicking elsewhere keeps the name being typed.
+    if app.editor.renaming.is_some() && matches!(msg, EdMsg::Select(_) | EdMsg::SelectToggle(_) | EdMsg::SelectRange(_) | EdMsg::Focus(_) | EdMsg::SelectTrack(_) | EdMsg::ClickTrack(_) | EdMsg::Seek(_)) {
+        let _ = update(app, EdMsg::LaneRenameDone);
+    }
     let e = &mut app.editor;
+    let slide = slides(&msg);
+    if let Some(s) = slide {
+        let now = Instant::now();
+        if !e.slide.is_some_and(|(was, at)| was == s && now - at < SLIDE_PAUSE) {
+            e.checkpoint();
+        }
+        e.slide = Some((s, now));
+    } else if edits(&msg) || matches!(msg, EdMsg::Checkpoint | EdMsg::Undo | EdMsg::Redo | EdMsg::LaneRenameDone) {
+        e.slide = None;
+    }
     if edits(&msg) {
         e.checkpoint();
     }
-    let changed = edits(&msg) || drags(&msg);
+    let changed = edits(&msg) || drags(&msg) || slide.is_some();
     let restart = restarts(&msg) && e.playing.is_some();
     // Playback and seeking only move the playhead, which the lanes' overlay
     // draws; everything else may change what the lanes show.
@@ -755,9 +860,7 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
                 e.selection.insert(id);
                 e.selected = Some(id);
             }
-            if e.panel == Panel::Export {
-                e.panel = Panel::Clip;
-            }
+            e.selection_grew();
             Task::none()
         }
         EdMsg::SelectRange(id) => {
@@ -775,9 +878,7 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
                     e.selected = Some(id);
                 }
             }
-            if e.panel == Panel::Export {
-                e.panel = Panel::Clip;
-            }
+            e.selection_grew();
             Task::none()
         }
         EdMsg::Focus(id) => {
@@ -791,11 +892,38 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             if e.selected.is_none() {
                 e.selected = e.timeline.clips.first().map(|c| c.id);
             }
-            if e.panel == Panel::Export {
-                e.panel = Panel::Clip;
+            e.selection_grew();
+            Task::none()
+        }
+        EdMsg::SelectTrack(t) => {
+            e.select_track(t);
+            Task::none()
+        }
+        EdMsg::ClickTrack(t) => {
+            let now = Instant::now();
+            let twice = e.track_click.take().is_some_and(|(was, at)| was == t && now - at < DOUBLE_CLICK);
+            e.select_track(t);
+            e.revision += 1;
+            if let (true, Track::Audio(i)) = (twice, t) {
+                return update(app, EdMsg::LaneRename(i));
+            }
+            e.track_click = Some((t, now));
+            Task::none()
+        }
+        EdMsg::TrackMute(t) => {
+            if let Some(l) = e.lane_mut(t) {
+                l.muted = !l.muted;
             }
             Task::none()
         }
+        EdMsg::TrackSolo(t) => {
+            if let Some(l) = e.lane_mut(t) {
+                l.solo = !l.solo;
+            }
+            Task::none()
+        }
+        // Turned into other messages above.
+        EdMsg::MuteKey | EdMsg::SoloKey => Task::none(),
         EdMsg::SetListen(v) => {
             app.config.editor.preview_volume = v.clamp(0.0, 1.0);
             app.config.editor.preview_muted = false;
@@ -827,6 +955,10 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
         EdMsg::DragEnd => {
             // The cut is made: the clips after it close up.
             e.trim_preview = None;
+            // Let go where it was: nothing to undo.
+            if e.undo.last() == Some(&e.timeline) {
+                e.undo.pop();
+            }
             if std::mem::take(&mut e.resume_after_drag) && e.playhead < e.timeline.duration() - 0.05 {
                 start_play(e);
             }
@@ -852,6 +984,7 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
                 for id in ids {
                     e.timeline.remove(id);
                 }
+                e.prune_selection();
                 e.clamp_playhead();
                 want_frame(e, e.playhead)
             }
@@ -929,29 +1062,15 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
             }
             Task::none()
         }
-        EdMsg::LaneRenameCancel => {
-            e.renaming = None;
-            Task::none()
-        }
         EdMsg::LaneRenameDone => {
             if let Some((i, name)) = e.renaming.take() {
-                e.checkpoint();
-                if let Some(l) = e.timeline.lanes.get_mut(i) {
-                    let name = name.trim();
-                    l.label = (!name.is_empty() && name != l.name).then(|| name.to_string());
+                let name = name.trim();
+                let label = e.timeline.lanes.get(i).and_then(|l| (!name.is_empty() && name != l.name).then(|| name.to_string()));
+                if e.timeline.lanes.get(i).is_some_and(|l| l.label != label) {
+                    e.checkpoint();
+                    e.timeline.lanes[i].label = label;
+                    save(&e.timeline);
                 }
-            }
-            Task::none()
-        }
-        EdMsg::LaneMute(i) => {
-            if let Some(l) = e.timeline.lanes.get_mut(i) {
-                l.muted = !l.muted;
-            }
-            Task::none()
-        }
-        EdMsg::LaneSolo(i) => {
-            if let Some(l) = e.timeline.lanes.get_mut(i) {
-                l.solo = !l.solo;
             }
             Task::none()
         }
@@ -980,14 +1099,6 @@ pub fn update(app: &mut Cinder, msg: EdMsg) -> Task<Message> {
                 l.pan = 0.0;
                 l.offset_ms = 0;
             }
-            Task::none()
-        }
-        EdMsg::MusicMute => {
-            e.timeline.music_lane.muted = !e.timeline.music_lane.muted;
-            Task::none()
-        }
-        EdMsg::MusicSolo => {
-            e.timeline.music_lane.solo = !e.timeline.music_lane.solo;
             Task::none()
         }
         EdMsg::MusicLaneGain(g) => {

@@ -24,6 +24,7 @@ pub enum MenuTarget {
     LibraryItem(PathBuf),
     EditorClip(u64),
     EditorMusic(u64),
+    EditorTrack(crate::editor::Track),
     /// A Library video offered in the Editor's "Add from Library".
     EditorSource(PathBuf),
     /// A Library folder.
@@ -185,6 +186,32 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
                 danger(Icon::Trash2, "Delete folder", "Captures stay", Message::DeleteFolder(name.clone())),
             ]
         }
+        MenuTarget::EditorTrack(track) => {
+            use crate::editor::Track;
+            let tl = &app.editor.timeline;
+            let (name, lane) = match *track {
+                Track::Video => return vec![Entry::Header("Video".into()), keyed(Icon::Film, "Select everything", "Ctrl A", (!tl.is_empty()).then(|| ed(EdMsg::SelectAll)))],
+                Track::Audio(i) => match tl.lanes.get(i) {
+                    Some(l) => (l.title().to_string(), l),
+                    None => return vec![Entry::Header("That track is gone".into())],
+                },
+                Track::Music => ("Music".into(), &tl.music_lane),
+            };
+            let mut v = vec![
+                Entry::Header(name),
+                keyed(if lane.muted { Icon::Volume2 } else { Icon::VolumeX }, if lane.muted { "Unmute" } else { "Mute" }, "M", Some(ed(EdMsg::TrackMute(*track)))),
+                keyed(Icon::Headphones, if lane.solo { "Stop soloing" } else { "Solo" }, "Shift M", Some(ed(EdMsg::TrackSolo(*track)))),
+                Entry::Separator,
+            ];
+            match *track {
+                Track::Audio(i) => {
+                    v.push(keyed(Icon::Pencil, "Rename", "2× click", Some(ed(EdMsg::LaneRename(i)))));
+                    v.push(keyed(Icon::Undo2, "Reset mix and sync", "", (!lane.is_neutral()).then(|| ed(EdMsg::ResetLane(i)))));
+                }
+                _ => v.push(item(Icon::Upload, "Import music…", ed(EdMsg::Import))),
+            }
+            v
+        }
         MenuTarget::EditorMusic(id) => {
             let tl = &app.editor.timeline;
             let Some(m) = tl.music.iter().find(|m| m.id == *id) else { return vec![Entry::Header("That clip is gone".into())] };
@@ -194,7 +221,7 @@ fn entries(app: &Cinder, target: &MenuTarget) -> Vec<Entry> {
             vec![
                 Entry::Header(if many { format!("{n} selected") } else { m.name() }),
                 item(Icon::Music, "Select", ed(EdMsg::Select(Some(*id)))),
-                item(if tl.music_lane.muted { Icon::Volume2 } else { Icon::VolumeX }, if tl.music_lane.muted { "Unmute music" } else { "Mute music" }, ed(EdMsg::MusicMute)),
+                item(if tl.music_lane.muted { Icon::Volume2 } else { Icon::VolumeX }, if tl.music_lane.muted { "Unmute music" } else { "Mute music" }, ed(EdMsg::TrackMute(crate::editor::Track::Music))),
                 Entry::Separator,
                 danger(Icon::Trash2, if many { format!("Delete {n}") } else { "Delete".to_string() }, "Del", sel(EdMsg::Delete)),
             ]

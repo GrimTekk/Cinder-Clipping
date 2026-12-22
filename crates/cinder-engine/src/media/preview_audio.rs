@@ -64,7 +64,9 @@ impl MixParams {
     /// The preview's mix of `tl`: the single-track mix rule with solo
     /// honoured, lane volume and balance, and the music lane.
     pub fn of(tl: &Timeline) -> Self {
-        let mix = mix_lanes_of(&tl.lanes, true);
+        // Soloing only the music leaves the tracks out as well.
+        let only_music = tl.music_lane.solo && !tl.lanes.iter().any(|l| l.solo);
+        let mix = if only_music { Vec::new() } else { mix_lanes_of(&tl.lanes, true) };
         let lanes = tl
             .lanes
             .iter()
@@ -816,6 +818,12 @@ mod tests {
         assert_eq!(m.lanes[1], (0.0, 0.0));
         assert_eq!(m.lanes[2], (0.0, 1.0));
         assert_eq!(m.music[0].1, 0.0);
+        // Only the music soloed: no lanes.
+        tl.lanes[2].solo = false;
+        tl.music_lane.solo = true;
+        let m = MixParams::of(&tl);
+        assert!(m.lanes.iter().all(|l| *l == (0.0, 0.0)) && m.music[0].1 > 0.1);
+        tl.music_lane.solo = false;
         // Changing the live mix is seen by a plan that shares it.
         let live = LiveMix::new(MixParams::default());
         let p = AudioPlan::with_live(&tl, 1.0, live.clone());

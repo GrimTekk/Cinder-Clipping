@@ -64,7 +64,6 @@ impl Stage {
     }
 
     /// Give the interface these events, with the cursor at `at`.
-    #[allow(dead_code)]
     pub fn input(&mut self, at: Point, events: &[Event]) {
         let mut messages = Vec::new();
         {
@@ -77,11 +76,30 @@ impl Stage {
         }
     }
 
-    #[allow(dead_code)]
+    pub fn event(&mut self, at: Point, e: mouse::Event) {
+        self.input(at, &[Event::Mouse(e)]);
+    }
+
+    pub fn to(&mut self, at: Point) {
+        self.event(at, mouse::Event::CursorMoved { position: at });
+    }
+
+    pub fn press(&mut self, at: Point) {
+        self.to(at);
+        self.event(at, mouse::Event::ButtonPressed(mouse::Button::Left));
+    }
+
+    pub fn release(&mut self, at: Point) {
+        self.event(at, mouse::Event::ButtonReleased(mouse::Button::Left));
+    }
+
+    pub fn key(&mut self, k: &str, m: iced::keyboard::Modifiers) {
+        self.send(Message::KeyPressed(iced::keyboard::Key::Character(k.into()), m));
+    }
+
     pub fn click(&mut self, at: Point) {
-        self.input(at, &[Event::Mouse(mouse::Event::CursorMoved { position: at })]);
-        self.input(at, &[Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))]);
-        self.input(at, &[Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))]);
+        self.press(at);
+        self.release(at);
     }
 
     /// Let every animation finish, then draw the window to `name`.png.
@@ -136,4 +154,68 @@ fn qa_screens_links() {
     s.shoot("share-live");
     s.app.links.insert(clip, LinkUi::Failed("Cloudflare can't be reached. Check your internet connection and try again.".into()));
     s.shoot("share-failed");
+}
+
+/// Two clips, music from one of them, and a few cuts, in the Editor.
+fn editor_stage() -> Stage {
+    use crate::editor::EdMsg;
+    let clip = library_with_clip();
+    let mut s = Stage::new(Size::new(1440.0, 960.0));
+    s.send(Message::WizardClose);
+    s.send(Message::Ed(EdMsg::Add(clip.clone())));
+    for t in [2.0, 5.0] {
+        s.send(Message::Ed(EdMsg::Seek(t)));
+        s.send(Message::Ed(EdMsg::Split));
+    }
+    s.app.editor.timeline.add_music(clip, 4.0, 1.0);
+    s.send(Message::Ed(EdMsg::Select(None)));
+    s.app.toasts.clear();
+    s
+}
+
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_editor() {
+    use crate::editor::{EdMsg, Track};
+    use iced::keyboard::Modifiers;
+    let mut s = editor_stage();
+    s.shoot("editor");
+    // Where things are: the timeline is at the bottom of the page.
+    let (x0, video) = (430.0, 740.0);
+    let lane = Point::new(300.0, video + 50.0);
+    s.click(lane);
+    assert_eq!(s.app.editor.track, Some(Track::Audio(0)), "clicking a header selects its track");
+    let undo = |s: &mut Stage| s.send(Message::Ed(EdMsg::Undo));
+    s.key("m", Modifiers::empty());
+    assert!(s.app.editor.timeline.lanes[0].muted && !s.app.config.editor.preview_muted);
+    s.shoot("editor-track");
+    // A slider moved in many steps is one undo; the mute is another.
+    for g in 1..20 {
+        s.send(Message::Ed(EdMsg::LaneGain(0, -(g as f32))));
+    }
+    undo(&mut s);
+    assert!(s.app.editor.timeline.lanes[0].gain_db == 0.0 && s.app.editor.timeline.lanes[0].muted);
+    undo(&mut s);
+    assert!(!s.app.editor.timeline.lanes[0].muted);
+    s.click(lane);
+    s.click(lane);
+    assert!(s.app.editor.renaming.is_some(), "a double click renames");
+    s.send(Message::Ed(EdMsg::LaneRenameInput("Teammates".into())));
+    s.shoot("editor-rename");
+    s.click(Point::new(x0, video));
+    assert_eq!(s.app.editor.timeline.lanes[0].title(), "Teammates");
+    assert!(s.app.editor.track.is_none() && s.app.editor.selected_count() == 1);
+    // On its sound, the same clip.
+    let id = s.app.editor.selected;
+    s.click(Point::new(x0, video + 50.0));
+    assert_eq!(s.app.editor.selected, id);
+    let first = s.app.editor.timeline.clips[0].id;
+    s.press(Point::new(x0, video));
+    s.to(Point::new(x0 + 40.0, video));
+    s.to(Point::new(x0 + 640.0, video));
+    s.shoot("editor-drag");
+    s.release(Point::new(x0 + 640.0, video));
+    assert_ne!(s.app.editor.timeline.clips[0].id, first, "dropped further along");
+    s.send(Message::Ed(EdMsg::Panel(crate::editor::Panel::Audio)));
+    s.shoot("editor-mixer");
 }
