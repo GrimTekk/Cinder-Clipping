@@ -5,6 +5,7 @@ pkgver=2.0.0
 pkgrel=1
 pkgdesc="Replay buffer, screen recording, screenshots and a timeline editor for Linux"
 arch=('x86_64')
+url='https://github.com/GrimTekk/Cinder-Clipping'
 license=('MIT')
 depends=('ffmpeg' 'pipewire' 'xdg-desktop-portal' 'dbus' 'gcc-libs' 'glibc' 'libxkbcommon' 'vulkan-icd-loader')
 optdepends=(
@@ -21,7 +22,7 @@ provides=('cinder-clipping')
 conflicts=('cinder-clipping')
 replaces=('cinder-clipping')
 makedepends=('cargo' 'clang' 'pkgconf')
-options=('!lto')
+options=('!lto' '!debug')
 
 _root="$(realpath "$startdir/../..")"
 
@@ -55,6 +56,7 @@ package() {
     install -Dm644 "$_root/assets/icons/hicolor/${size}x${size}/apps/cinder.png" \
       "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/cinder.png"
   done
+  install -Dm644 "$_root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "$_root/assets/fonts/OFL.txt" "$pkgdir/usr/share/licenses/$pkgname/Geist-OFL.txt"
   install -Dm644 "$_root/assets/icons/ui/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/Lucide-LICENSE"
   install -Dm644 "$_root/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"

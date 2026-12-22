@@ -1,0 +1,82 @@
+# Push a tag like v2.0.0 and this builds the Arch package and publishes it on
+# the Releases page, where Cinder's update check looks.
+#
+# Nothing is left behind: the package goes straight to the release (release
+# files don't count towards the Actions storage limit), there are no caches
+# or artifacts, and a release that fails half way is deleted again.
+#
+# "Run workflow" on the Actions page is a rehearsal: it builds the package and
+# publishes nothing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Install what Cinder builds with
+        run: pacman -Syu --noconfirm --needed git github-cli rust clang pkgconf ffmpeg pipewire xdg-desktop-portal libxkbcommon vulkan-icd-loader ttf-dejavu
+      - uses: actions/checkout@v7
+
+      - name: Check the version
+        shell: bash
+        run: |
+          app=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          pkg=$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)
+          echo "Cargo.toml $app, PKGBUILD $pkg, building from $TAG"
+          [ "$app" = "$pkg" ] || { echo "::error::Cargo.toml says $app but the PKGBUILD says $pkg"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$TAG" != "v$app" ]; then
+            echo "::error::The tag is $TAG but Cargo.toml says $app"; exit 1
+          fi
+          # This version's part of the changelog becomes the release notes.
+          awk -v v="$app" '/^## /{on = ($2 == v); next} on' CHANGELOG.md > /tmp/notes.md
+          grep -q '^- ' /tmp/notes.md || { echo "::error::CHANGELOG.md has no list under \"## $app\""; exit 1; }
+
+      - name: Build and test the package
+        shell: bash
+        run: |
+          # makepkg won't run as root.
+          useradd -m builder
+          chown -R builder: .
+          runuser -u builder -- bash -ec 'cd packaging/arch && makepkg --noconfirm'
+          cd packaging/arch
+          sha256sum ./*.pkg.tar.zst | tee SHA256SUMS
+          pacman -U --noconfirm ./*.pkg.tar.zst
+          if ldd /usr/bin/cinder | grep 'not found'; then echo "::error::a library is missing"; exit 1; fi
+          cinder-ctl --help > /dev/null
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          pre=(); [[ "$TAG" == *-* ]] && pre=(--prerelease)
+          # Hidden until the files are up.
+          gh release create "$TAG" --verify-tag --draft "${pre[@]}" --title "Cinder ${TAG#v}" --notes-file /tmp/notes.md
+          gh release upload "$TAG" packaging/arch/*.pkg.tar.zst packaging/arch/SHA256SUMS
+          gh release edit "$TAG" --draft=false
+
+      - name: Delete a half-made release
+        if: (failure() || cancelled()) && github.ref_type == 'tag'
+        shell: bash
+        run: |
+          # Only ever a draft: one that is out stays out.
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)" = true ]; then
+            gh release delete "$TAG" --yes
+          fi

@@ -1,112 +1,99 @@
-# Cinder Capture
+<div align="center">
 
-A fast clipping, screen recording and editing app for Linux (GNOME, KDE
-Plasma, Hyprland, Sway and other Wayland compositors, and X11), written in
-Rust with [Iced](https://iced.rs).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/cinder-lockup.svg">
+  <img src="assets/brand/cinder-lockup-light.svg" alt="Cinder Capture" width="400">
+</picture>
 
-- **Replay buffer**: always keeps the last 15 s to 30 min. Press a key and it is saved as a clip. The newest footage stays in RAM up to your limit, and older footage spills to disk instead of being dropped. A live estimate shows the RAM, disk and video memory your settings will use.
-- **Clip keys**: set the clip length apart from the buffer length, and add extra keys that save their own lengths (say the last 15 s or the last minute). Optionally clear the buffer after each save so clips never overlap.
-- **Save feedback**: a chime (or your own sound) and a desktop notification with a picture of the clip, a Play button, and Copy for Discord, which makes a copy that fits your upload limit first when the clip needs one.
-- **Public links**: share a clip in full quality with anyone, without uploading it. Cinder serves it from your PC through a free Cloudflare tunnel, only while Cinder is open and until you stop the link. Needs the optional `cloudflared` package.
-- **Recording**: start and stop manually, or let Cinder record whole game sessions automatically.
-- **Screenshots** of a monitor, a region or a window, copied to the clipboard.
-- **Separate audio tracks**: Master (everything, for any player), Game (only detected and added games, several at once, each with its own mute), Mic, and one track per app you choose (Discord, Spotify…). Every sound is on exactly one track, and in Master once; apps that are none of these aren't recorded, and the Audio page lists them with a one-click "Give it a track". Changes made while recording start with the next file, so nothing moves halfway. Noise suppression (RNNoise) is built in.
-- **Keystroke overlay**: optional. Keys and mouse buttons are noted while capturing (memory only, saved only with your clips), shown in the Editor and burned into the video when you turn on **Show my keys** while saving; lay out a keyboard, mouse and key history on a canvas in Settings › Overlay.
-- **10-bit and HDR10**: 10-bit HEVC and AV1, 10-bit screen capture where the desktop offers it, HDR10 files with mastering metadata, and tone mapping when an HDR screen is saved as SDR.
-- **Games-only capture and a never-record list**: buffer only while a game is in front, and pause (with the app's sound never recorded) whenever an app you list comes to the front.
-- **Hardware encoding** with VAAPI on AMD and Intel and NVENC on NVIDIA, plus x264, x265 and SVT-AV1 in software. Up to 4K and 240 fps.
-- **Game detection** for Steam (native and Proton), Wine, Lutris, Heroic and Bottles games, Flatpak and Snap games (Sober / Roblox included), and anything installed as a game. Add any other game from a list of running apps, by picking its program, or by name. Right-click a game's name to exclude something that isn't one, or list it in Settings › Games.
-- **Library** on SQLite: thumbnails, kinds and folders, search, stars, and editable title, game, tags and notes. Clips and recordings are sorted into a folder per game. Automatic cleanup never removes starred captures, and tells you when it can't get under your storage limit because of them. One-click MKV to MP4, MP4 for sharing, or MOV, all without re-encoding.
-- **Timeline editor**: a video lane, one lane per audio track and a music lane. Click a clip, or just one track's sound under it, to split, trim, mute, fade or delete only that, from the side panel, toolbar, keys or right-click menu. Split, reorder, trim, duplicate, 0.25x to 4x speed, text you drag and resize on the picture, transitions on cuts (crossfade, fade to black, slide, wipe, zoom), import any video or audio, undo and redo, real-time preview, and export to H.264, HEVC or AV1 in MP4 or MKV, with separate tracks or one mix.
-- **Motion blur** on export: blends the frames inside each output frame's shutter (45° to 360°). Record with the Motion blur source preset (240 fps) for the smoothest result, or use Interpolated mode on any footage.
-- **Tray control centre** with live status and the actions you choose.
-- **First-run setup** for the screen, quality and buffer, microphone and shortcuts, and a daily check for new releases on GitHub.
-- **Seven themes**, plus your own accent colour, corner radius, density, font size and motion settings.
+**Press a key and keep the moment that just happened.**<br>
+Instant replays, recordings, screenshots and a real editor for Linux.
 
-Status: **2.0.0**. Everything above is built and covered by tests. Screen
-capture, hardware encoders, hardware decoding and global shortcuts depend on
-your desktop and GPU: please run the doctor (below) and report what it says.
+[![Release](https://img.shields.io/github/v/release/GrimTekk/Cinder-Clipping?color=FF5A2C&label=release)](https://github.com/GrimTekk/Cinder-Clipping/releases/latest)
+[![Check](https://github.com/GrimTekk/Cinder-Clipping/actions/workflows/check.yml/badge.svg)](https://github.com/GrimTekk/Cinder-Clipping/actions/workflows/check.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-E8336E)](LICENSE)
 
-### New in 2.0.0
+[Install](#install) · [First run](#first-run) · [Shortcuts](#shortcuts) · [Changelog](CHANGELOG.md)
 
-- **The screen-share prompt appears once.** Changing settings (microphone,
-  audio routing, encoder) restarts only the part that changed; the share
-  stays open. Turning the replay buffer off pauses the share instead of
-  closing it.
-- **Global shortcuts on every desktop**: the Global Shortcuts portal, X11
-  key grabs, or reading the keyboard directly, picked automatically, with a
-  status page that says what works and what to do if nothing does.
-- **Sharp, smooth previews.** Home and Editor previews are drawn at native
-  resolution from reused GPU textures (no flicker, no blank frames), the
-  Editor decodes on the GPU (VA-API, NVDEC or Vulkan) and plays at up to 60
-  fps, and both stop using CPU, GPU and memory when their tab isn't shown.
-- **Exact replay length.** A 2:00 buffer holds at most 2:00 (and at least
-  2:00 minus one keyframe interval), on every encoder.
-- **Better game detection** and a manual game picker.
-- **Editor**: trim to playhead (Q / W), tooltips with keys, a timecode while
-  trimming, right-click menus on clips; **Library**: right-click and ⋮ menus
-  on every capture; cleaner audio meters with the mic gate shown on them.
+<img src="docs/images/home.webp" alt="Cinder's Home page with recent clips and the replay buffer running" width="900">
 
-## Install on Arch
+</div>
+
+## What it does
+
+- **Instant replay.** Cinder always keeps the last 15 seconds to 30 minutes. One key saves it as a clip, even from a fullscreen game.
+- **Recording.** Start and stop by hand, or have whole game sessions recorded for you.
+- **Screenshots** of a screen, a region or a window, straight to your clipboard.
+- **Knows your games.** Steam and Proton, Wine, Lutris, Heroic, Bottles, Flatpak and Snap games are found on their own, and clips are sorted into a folder for each.
+- **Light on your PC.** Hardware encoding on AMD, Intel and NVIDIA (H.264, HEVC and AV1, 10-bit and HDR10), up to 4K and 240 fps.
+- **Yours.** No account and no uploads. Your clips are ordinary video files in your own folders.
+
+### A library that keeps itself tidy
+
+Search by title, game or tag, rest the pointer on a clip to play it, and change several at once: tags, game, folder, favourites.
+
+<img src="docs/images/library.webp" alt="The Library with three clips selected and the action bar open" width="900">
+
+### A proper editor
+
+Cut, reorder, speed up or slow down, and add text, music and transitions, with an undoable timeline and a lane for every sound. Save in H.264, HEVC or AV1, with motion blur or your keystrokes on screen if you like.
+
+<img src="docs/images/editor.webp" alt="The Editor with three clips, a transition, a title and music" width="900">
+
+### Every sound on its own track
+
+Game, microphone, Discord and music are recorded separately, so you can turn one down or cut it out later. Noise suppression is built in.
+
+<img src="docs/images/audio.webp" alt="The Audio page with a level meter for each track" width="900">
+
+### Quick to share
+
+Trim a clip where you watch it. Make a copy that fits Discord's limit at up to 60 fps, or share a public link to the full-quality file: it plays from your PC through a free Cloudflare tunnel, and only until you stop it.
+
+<img src="docs/images/clip.webp" alt="Trimming a clip in its popup" width="900">
+
+<sub>The games in these pictures are made up.</sub>
+
+## Install
+
+### Arch Linux, and anything based on it
+
+1. Download the `.pkg.tar.zst` file from the [latest release](https://github.com/GrimTekk/Cinder-Clipping/releases/latest).
+2. Install it:
+
+   ```sh
+   sudo pacman -U ~/Downloads/cinder-capture-*-x86_64.pkg.tar.zst
+   ```
+
+Cinder tells you when there is a new version. If it stops starting after a big FFmpeg update, install the newest release or build it yourself.
+
+Screen capture goes through your desktop's portal: `xdg-desktop-portal-hyprland`, `-kde`, `-gnome` or `-wlr`. Two more packages are optional: `slurp` for region screenshots, and `cloudflared` for public links.
+
+### From source
 
 ```sh
-sudo pacman -S --needed base-devel rust clang ffmpeg pipewire xdg-desktop-portal-hyprland slurp
-cd packaging/arch
+sudo pacman -S --needed base-devel git rust clang ffmpeg pipewire
+git clone https://github.com/GrimTekk/Cinder-Clipping
+cd Cinder-Clipping/packaging/arch
 makepkg -si
 ```
 
-Or run it straight from the source tree:
-
-```sh
-cargo run --release -p cinder-app
-```
+On other distributions, install Rust, clang and the development packages of FFmpeg and PipeWire, then run `cargo run --release -p cinder-app`. Cinder is built and tested on Arch with FFmpeg 9.
 
 ## First run
 
-1. Start **Cinder Capture** from your launcher, or run `cinder`.
-2. The first time the replay buffer starts, your desktop asks which screen to
-   share. Pick one and allow it to be remembered. Cinder keeps the permission,
-   so you are not asked again.
-3. Press **Alt+F10** to save the last 2 minutes.
+1. Open **Cinder Capture** from your launcher, or run `cinder`. A short setup covers the screen, quality, microphone and shortcuts.
+2. Your desktop asks which screen to share. Pick one and allow it to be remembered, so it only asks once.
+3. Press **Alt+F10** to save the last minute.
 
-Closing the window keeps Cinder running in the tray. Use **Quit** in the tray
-menu to stop it.
+Closing the window keeps Cinder in the tray. Choose **Quit** there to stop it.
 
-### Check your setup
+If something isn't working, this checks your graphics card, encoders, portals and folders:
 
 ```sh
-cinder doctor              # GPUs, encoders, portals and folders
-cinder doctor --record 5   # also records 5 s of your screen to a test file
+cinder doctor              # add --record 5 to also record a 5-second test
 ```
 
-## Editing
-
-Open the **Editor** and add clips from your Library, import files, or drop
-them onto the window. Audio files land on the music lane at the playhead.
-
-| Key | Does |
-| --- | --- |
-| Space | Play or pause |
-| S | Split at the playhead: the selected sound or track, else the clip |
-| Delete, Backspace | Remove what is selected |
-| Ctrl+S | Save as a new clip, or over this one |
-| Ctrl+D | Duplicate |
-| Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
-| ← → | Step one frame |
-| Shift+← → | Jump between cuts |
-| Ctrl+wheel | Zoom the timeline |
-
-Drag a clip to reorder it, drag its edges to trim, and drag music to place it.
-Edges and music snap to cuts and the playhead (toggle with Snap). The timeline
-saves itself as you work, so it is still there next time.
-
-**Save** (Ctrl+S) makes a new clip, with a name and a folder (or a new one), or
-saves over the clip you are editing. The original then goes to the trash, and
-Undo brings it back with your edit. New clips are in your Clips folder and show
-up in the Library. Rendering uses the `ffmpeg` program from the same FFmpeg that
-Cinder links.
-
-## Hotkeys
+## Shortcuts
 
 | Action | Default |
 | --- | --- |
@@ -147,7 +134,40 @@ bind = ALT SHIFT, F12, exec, cinder-ctl screenshot-region
 `cinder-ctl --help` lists every action, including `screenshot-window`,
 `toggle-replay`, `show` and `quit`.
 
-## Where things go
+<details>
+<summary><b>Editor keys</b></summary>
+
+Open the **Editor** and add clips from your Library, import files, or drop
+them onto the window. Audio files land on the music lane at the playhead.
+
+| Key | Does |
+| --- | --- |
+| Space | Play or pause |
+| S | Split at the playhead: the selected sound or track, else the clip |
+| Delete, Backspace | Remove what is selected |
+| Ctrl+S | Save as a new clip, or over this one |
+| Ctrl+D | Duplicate |
+| Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
+| ← → | Step one frame |
+| Shift+← → | Jump between cuts |
+| Ctrl+wheel | Zoom the timeline |
+
+Drag a clip to reorder it, drag its edges to trim, and drag music to place it.
+Edges and music snap to cuts and the playhead (toggle with Snap). The timeline
+saves itself as you work, so it is still there next time.
+
+**Save** (Ctrl+S) makes a new clip, with a name and a folder (or a new one), or
+saves over the clip you are editing. The original then goes to the trash, and
+Undo brings it back with your edit. New clips are in your Clips folder and show
+up in the Library. Rendering uses the `ffmpeg` program from the same FFmpeg that
+Cinder links.
+
+</details>
+
+## More
+
+<details>
+<summary><b>Where things go</b></summary>
 
 | What | Where |
 | --- | --- |
@@ -162,7 +182,10 @@ bind = ALT SHIFT, F12, exec, cinder-ctl screenshot-region
 All folders and file name templates can be changed in Settings > Storage.
 Spilled buffer files are deleted when Cinder closes.
 
-## Environment variables
+</details>
+
+<details>
+<summary><b>Environment variables</b></summary>
 
 | Variable | Effect |
 | --- | --- |
@@ -173,7 +196,10 @@ Spilled buffer files are deleted when Cinder closes.
 | `CINDER_HWDEC=off\|vaapi\|cuda\|vulkan` | Editor preview decoding (default: the best this GPU has) |
 | `RUST_LOG=cinder=debug` | More logging |
 
-## Known limits
+</details>
+
+<details>
+<summary><b>Known limits</b></summary>
 
 - Capture stays on the graphics card (DMA-BUF) where the desktop and encoder allow it, and otherwise copies frames through memory. If your driver misbehaves, turn it off in Settings.
 - Editor exports encode in software (x264, x265, SVT-AV1). Hardware export encoding is planned.
@@ -181,11 +207,14 @@ Spilled buffer files are deleted when Cinder closes.
   wait for a recording in progress to finish.
 - Window screenshots need Hyprland. Region screenshots work on any desktop with `slurp`.
 
-## Building and testing
+</details>
+
+<details>
+<summary><b>Working on Cinder</b></summary>
 
 ```sh
-sudo pacman -S clang ffmpeg pipewire   # headers come with the packages on Arch
 cargo test --workspace
+cargo clippy --workspace --all-targets
 ```
 
 The workspace has four crates:
@@ -195,11 +224,24 @@ The workspace has four crates:
 - `cinder-app`: the Iced UI, tray, hotkeys, Library database and control socket. The binary is `cinder`.
 - `cinder-ctl`: a small client for scripts and compositor binds.
 
+Every push to `main` is built and tested on GitHub. To release a version:
+
+1. Set it in `Cargo.toml` (`version`) and `packaging/arch/PKGBUILD` (`pkgver`), and run `cargo check` to update `Cargo.lock`.
+2. List what changed under `## <version>` in `CHANGELOG.md`. The first few lines are what Cinder shows people when it finds the update.
+3. Commit, then tag and push: `git tag v2.1.0 && git push origin main v2.1.0`.
+
+GitHub builds the package and publishes it with those notes.
+
+The pictures above are drawn by the `qa_screens_readme` test in `crates/cinder-app/src/qa_screens.rs`.
+
+</details>
+
 ## Credits
 
-- [Geist and Geist Mono](https://vercel.com/font) fonts, SIL Open Font License (`assets/fonts/OFL.txt`).
-- [Lucide](https://lucide.dev) icons, ISC License (`assets/icons/ui/LICENSE`).
+- [Iced](https://iced.rs), [FFmpeg](https://ffmpeg.org) and [PipeWire](https://pipewire.org), which Cinder is built on.
+- [Geist and Geist Mono](https://vercel.com/font), under the SIL Open Font License (`assets/fonts/OFL.txt`).
+- [Lucide](https://lucide.dev) icons, under the ISC License (`assets/icons/ui/LICENSE`).
 
 ## License
 
-MIT
+[MIT](LICENSE)

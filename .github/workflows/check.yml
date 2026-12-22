@@ -1,0 +1,31 @@
+# Builds and tests every change. Keeps nothing: no caches, no artifacts.
+name: Check
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**"]
+
+permissions:
+  contents: read
+
+# A newer push stops the run of the one before it.
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 45
+    steps:
+      - name: Install what Cinder builds with
+        run: pacman -Syu --noconfirm --needed git rust clang ffmpeg pipewire libxkbcommon vulkan-icd-loader ttf-dejavu
+      - uses: actions/checkout@v7
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked
+      - name: Test
+        run: cargo test --workspace --locked

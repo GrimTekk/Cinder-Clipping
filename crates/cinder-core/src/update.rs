@@ -4,7 +4,7 @@
 use serde::Deserialize;
 
 /// Where releases are published.
-pub const REPO: &str = "43Grim/Cinder-Clipping";
+pub const REPO: &str = "GrimTekk/Cinder-Clipping";
 
 pub fn latest_release_api() -> String {
     format!("https://api.github.com/repos/{REPO}/releases/latest")
@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn reads_github_answers() {
-        let json = r###"{"tag_name":"v2.1.0","html_url":"https://github.com/43Grim/Cinder-Clipping/releases/tag/v2.1.0",
+        let json = r###"{"tag_name":"v2.1.0","html_url":"https://github.com/GrimTekk/Cinder-Clipping/releases/tag/v2.1.0",
             "body":"## What's new\n- **Clip keys** for clips.\n- Faster `saves`\n* Per-game folders\n- Fourth","draft":false}"###;
         let r = parse_latest(json).unwrap();
         assert_eq!(r.version, "2.1.0");

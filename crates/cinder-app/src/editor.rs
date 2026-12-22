@@ -110,7 +110,7 @@ pub struct Saved {
 
 /// The previewer thread, shared with the UI as a cheap handle.
 #[derive(Clone)]
-pub struct PreviewerHandle(Arc<player::Previewer>);
+pub struct PreviewerHandle(pub(crate) Arc<player::Previewer>);
 
 impl std::fmt::Debug for PreviewerHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

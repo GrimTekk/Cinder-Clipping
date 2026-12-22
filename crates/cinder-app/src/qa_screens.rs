@@ -22,6 +22,8 @@ pub struct Stage {
     renderer: iced::Renderer,
     cache: Option<Cache>,
     size: Size,
+    /// Pixels per point in the pictures.
+    scale: f32,
     out: PathBuf,
 }
 
@@ -38,7 +40,7 @@ impl Stage {
         app.window = Some(iced::window::Id::unique());
         app.booting = None;
         (app.window_width, app.window_height) = (size.width, size.height);
-        let mut s = Self { app, rt, renderer, cache: Some(Cache::new()), size, out };
+        let mut s = Self { app, rt, renderer, cache: Some(Cache::new()), size, scale: 1.0, out };
         s.run(boot);
         s
     }
@@ -153,8 +155,8 @@ impl Stage {
         if name.is_empty() {
             return;
         }
-        let size = Size::new(self.size.width as u32, self.size.height as u32);
-        let px = self.renderer.screenshot(size, 1.0, self.app.skin.bg);
+        let size = Size::new((self.size.width * self.scale) as u32, (self.size.height * self.scale) as u32);
+        let px = self.renderer.screenshot(size, self.scale, self.app.skin.bg);
         image::RgbaImage::from_raw(size.width, size.height, px).unwrap().save(self.out.join(format!("{name}.png"))).unwrap();
         // Pictures that came on screen ask for sharp stills.
         for m in asked.into_iter().filter(|m| matches!(m, Message::Pic(_))) {
@@ -1779,4 +1781,98 @@ fn qa_screens_icons_whole() {
     eprintln!("differing: {} the old way, {} now", broken[0], broken[1]);
     assert!(broken[0] > 0, "this would notice");
     assert_eq!(broken[1], 0);
+}
+
+/// The pictures in the README, from the clips in `CINDER_QA_SHOW` (made-up
+/// games: `Name_2026-12-20_10-08-34_clip.mkv`). Does nothing without it.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn qa_screens_readme() {
+    use crate::app::Tab;
+    use crate::editor::EdMsg;
+    use crate::viewer::{Pane, ViewMsg};
+    use cinder_core::timeline::TransitionKind;
+    use cinder_engine::protocol::{Level, TrackLevels};
+    use cinder_engine::Event as Engine;
+    let Some(from) = std::env::var_os("CINDER_QA_SHOW") else { return };
+    let dir = cinder_core::Config::default().storage.clips_dir;
+    assert!(dir.starts_with(std::env::var_os("CINDER_QA_OUT").unwrap()), "{}", dir.display());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut clips: Vec<PathBuf> = std::fs::read_dir(from).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "mkv")).collect();
+    clips.sort_by_key(|p| p.to_string_lossy().rsplit('/').next().unwrap().split_once('_').unwrap().1.to_owned());
+    let count = clips.len();
+    for (i, c) in clips.iter_mut().enumerate() {
+        let to = dir.join(format!("{}.mkv", c.file_name().unwrap().to_string_lossy().split('_').next().unwrap()));
+        std::fs::copy(&*c, &to).unwrap();
+        // Saved over the last days, the last one a while ago.
+        let ago = Duration::from_secs(60 * 24 + 3600 * 9 * (count - 1 - i) as u64);
+        std::fs::File::options().write(true).open(&to).unwrap().set_modified(std::time::SystemTime::now() - ago).unwrap();
+        *c = to;
+    }
+    let mut s = Stage::new(Size::new(1440.0, 900.0));
+    s.scale = 1.5;
+    s.send(Message::WizardClose);
+    s.send(Message::RefreshLibrary);
+    let about = [("Emberfall", "Last one standing", "clutch, ranked"), ("Hollow Pines", "The long way home", "co-op"), ("Neon Circuit", "Photo finish", "race, win"), ("Deep Orbit", "Ring run, no shields", "speedrun"), ("Skyward Isles", "Leap of faith", "funny"), ("Frostline", "Four in a row", "ace, ranked")];
+    let path = |game: &str| clips.iter().find(|p| p.to_string_lossy().contains(game)).unwrap().clone();
+    for (game, title, tags) in about {
+        let t = s.app.change_meta(&[path(game)], |m| (m.game, m.title, m.tags) = (game.into(), title.into(), tags.into()));
+        s.run(t);
+    }
+    let mut status = s.app.status.clone();
+    (status.replay_enabled, status.buffer_full, status.capture) = (true, true, cinder_engine::protocol::CaptureState::Live);
+    (status.buffered, status.buffer_target, status.buffer_bytes) = (Duration::from_secs(120), Duration::from_secs(120), 310 << 20);
+    (status.resolution, status.fps, status.game) = ((2560, 1440), 60, Some("Emberfall".into()));
+    status.backend = "PipeWire";
+    status.audio_tracks = vec!["Master".into(), "Game".into(), "Mic".into(), "Discord".into(), "Spotify".into()];
+    s.app.config.audio.app_tracks_enabled = true;
+    s.app.config.audio.app_tracks = vec!["discord".into(), "spotify".into()];
+    s.app.config.audio.mic_enabled = true;
+    let shoot = |s: &mut Stage, name: &str| {
+        s.send(Message::Engine(Engine::Status(status.clone())));
+        s.send(Message::Engine(Engine::Levels(TrackLevels { tracks: [0.62, 0.55, 0.3, 0.24, 0.16].map(|p| Level { peak: p, rms: p * 0.55 }).to_vec(), mic_input: Level { peak: 0.3, rms: 0.16 } })));
+        s.app.toasts.clear();
+        s.app.inputs = Some(Ok(vec![]));
+        // Once for the sharp stills to be asked for, and the meters to rise.
+        s.shoot(name);
+        for i in 0..30 {
+            s.send(Message::Frame(s.app.now + Duration::from_millis(16 * i)));
+        }
+        s.app.toasts.clear();
+        s.shoot(name);
+    };
+    for (tab, name) in [(Tab::Home, "home"), (Tab::Clips, "library"), (Tab::Audio, "audio")] {
+        s.send(Message::SelectTab(tab));
+        shoot(&mut s, name);
+    }
+    s.send(Message::SelectTab(Tab::Clips));
+    for game in ["Neon Circuit", "Frostline", "Emberfall"] {
+        s.send(Message::Mark(path(game)));
+    }
+    shoot(&mut s, "select");
+    s.send(Message::ClearMarks);
+    s.send(Message::View(ViewMsg::OpenWith(path("Neon Circuit"), Pane::Trim)));
+    shoot(&mut s, "trim");
+    s.send(Message::View(ViewMsg::Close));
+    s.send(Message::SelectTab(Tab::Editor));
+    let (tx, shown) = std::sync::mpsc::channel();
+    let previewer = cinder_engine::media::player::Previewer::spawn(1080, 60.0, move |o| tx.send(o).is_ok());
+    s.send(Message::Ed(EdMsg::PreviewerReady(crate::editor::PreviewerHandle(std::sync::Arc::new(previewer)))));
+    for game in ["Emberfall", "Neon Circuit", "Frostline"] {
+        s.send(Message::Ed(EdMsg::Add(path(game))));
+    }
+    s.app.editor.timeline.add_music(path("Deep Orbit"), 46.0, 3.0);
+    let second = s.app.editor.timeline.clips[1].id;
+    s.send(Message::Ed(EdMsg::TransitionKind(TransitionKind::Crossfade)));
+    s.send(Message::Ed(EdMsg::AddTransition(second)));
+    s.send(Message::Ed(EdMsg::Seek(24.0)));
+    s.send(Message::Ed(EdMsg::AddText));
+    for c in "PHOTO FINISH".chars() {
+        s.send(Message::Ed(EdMsg::Typed(iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Insert(c)))));
+    }
+    while let Ok(o) = shown.recv_timeout(Duration::from_secs(2)) {
+        s.send(Message::Ed(EdMsg::Preview(o)));
+    }
+    assert!(s.app.editor.frame.is_some(), "a picture in the viewer");
+    shoot(&mut s, "editor");
 }
